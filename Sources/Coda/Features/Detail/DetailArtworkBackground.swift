@@ -32,9 +32,9 @@ final class DetailArtworkAssets: @unchecked Sendable {
     }
 
     static func fallback(dark: Bool) -> DetailArtworkAssets {
-        let value = dark ? 0.16 : 0.88
+        let value = dark ? 0.11 : 0.88
         return DetailArtworkAssets(red: value, green: value, blue: value,
-                                   darkRed: 0.16, darkGreen: 0.16, darkBlue: 0.16,
+                                   darkRed: 0.11, darkGreen: 0.11, darkBlue: 0.11,
                                    isDark: dark, blurredImage: nil)
     }
 
@@ -58,14 +58,14 @@ actor DetailArtworkProvider {
         let assets: DetailArtworkAssets
         init(_ assets: DetailArtworkAssets) { self.assets = assets }
     }
-    private let cache: NSCache<NSURL, Box> = {
+    private nonisolated(unsafe) let cache: NSCache<NSURL, Box> = {
         let cache = NSCache<NSURL, Box>()
         cache.countLimit = 80
         cache.totalCostLimit = 12 * 1_024 * 1_024
         return cache
     }()
 
-    func cachedAssets(for url: URL) -> DetailArtworkAssets? {
+    nonisolated func cachedAssets(for url: URL) -> DetailArtworkAssets? {
         cache.object(forKey: url as NSURL)?.assets
     }
 
@@ -149,7 +149,12 @@ struct DetailArtworkBackground: ViewModifier {
     @State private var foregroundScheme: ColorScheme?
 
     private var palette: DetailArtworkAssets {
-        assets ?? .fallback(dark: systemScheme == .dark)
+        if let assets { return assets }
+        if let url = artworkURL.flatMap(URL.init(string:)),
+           let cached = DetailArtworkProvider.shared.cachedAssets(for: url) {
+            return cached
+        }
+        return .fallback(dark: systemScheme == .dark)
     }
 
     var phoneLayout = PhonePageLayout()
@@ -198,7 +203,7 @@ struct DetailArtworkBackground: ViewModifier {
                 guard usesArtworkBackground,
                       let url = artworkURL.flatMap(URL.init(string:)) else { return }
                 let provider = DetailArtworkProvider.shared
-                let cached = await provider.cachedAssets(for: url)
+                let cached = provider.cachedAssets(for: url)
                 let loaded: DetailArtworkAssets?
                 if let cached { loaded = cached }
                 else { loaded = await provider.assets(for: url) }

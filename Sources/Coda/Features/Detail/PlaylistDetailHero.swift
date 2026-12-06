@@ -94,6 +94,7 @@ struct PlaylistDetailHero<Actions: View>: View {
     var bottomPadding: CGFloat = Theme.Spacing.small
     @ViewBuilder var actions: () -> Actions
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var availableWidth: CGFloat = 320
     @ScaledMetric(relativeTo: .title2) private var titleLineHeight: CGFloat = 26
     @ScaledMetric(relativeTo: .title3) private var subtitleLineHeight: CGFloat = 24
@@ -113,24 +114,38 @@ struct PlaylistDetailHero<Actions: View>: View {
     }
 
     private var fullBleedPhoneHero: some View {
-        let width = max(availableWidth, 1)
-        let heroHeight = max(width * 1.26, 480)
+        let heroHeight = max(availableWidth * 1.26, 480)
         return ZStack(alignment: .bottom) {
             GeometryReader { geo in
+                let coverWidth = max(geo.size.width, 1)
                 // Pin the cover's top edge to the top of the screen when pulling down
                 // or when the pull-to-reveal search bar pushes scroll content downward.
                 let pullDown = max(0, geo.frame(in: .global).minY)
-                let stretchedHeight = heroHeight + pullDown
+                let stretchedHeight = max(geo.size.height, 1) + pullDown
                 Group {
                     if isLoading {
                         SkeletonView(cornerRadius: 0)
-                            .frame(width: width, height: stretchedHeight)
+                            .frame(width: coverWidth, height: stretchedHeight)
                     } else {
-                        fullBleedCover(width: width, height: stretchedHeight)
+                        fullBleedCover(width: coverWidth, height: stretchedHeight)
                     }
                 }
-                .frame(width: width, height: stretchedHeight, alignment: .top)
+                .frame(width: coverWidth, height: stretchedHeight, alignment: .top)
                 .clipped()
+                .overlay(alignment: .bottom) {
+                    if colorScheme == .dark {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black.opacity(0.24), location: 0.45),
+                                .init(color: .black.opacity(0.45), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: stretchedHeight * 0.48)
+                    }
+                }
                 .mask(
                     LinearGradient(
                         stops: [
@@ -153,7 +168,8 @@ struct PlaylistDetailHero<Actions: View>: View {
                 }
                 .offset(y: -pullDown)
             }
-            .frame(width: width, height: heroHeight)
+            .frame(maxWidth: .infinity)
+            .frame(height: heroHeight)
             .accessibilityHidden(true)
 
             VStack(spacing: 0) {
@@ -178,18 +194,20 @@ struct PlaylistDetailHero<Actions: View>: View {
 
     private func fullBleedCover(width: CGFloat, height: CGFloat) -> some View {
         let imageURL = artworkURL?.resizedImageURL(1536)
-        let mirrorScaleY = max(2.3, (height - width * 0.55) / max(width * 0.45, 1))
+        let mirrorTop = width * 0.70
+        let mirrorHeight = max(width, height - mirrorTop)
         return ZStack(alignment: .top) {
             // Mirror and blur the square artwork below its lower edge so tall heroes
-            // keep the full 1:1 cover width uncropped (matching FeaturedCard).
+            // keep the full 1:1 cover width uncropped without using .drawingGroup(),
+            // which can clip or drop under the outer gradient mask on iOS.
             CachedAsyncImage(url: imageURL, animated: false)
-                .frame(width: width / 2, height: width / 2)
+                .frame(width: width, height: mirrorHeight)
                 .clipped()
-                .blur(radius: 10, opaque: true)
-                .drawingGroup()
-                .scaleEffect(x: 2.3, y: -mirrorScaleY)
-                .frame(width: width, height: width)
-                .offset(y: width * 0.66)
+                .scaleEffect(x: 1, y: -1)
+                .blur(radius: 24, opaque: true)
+                .frame(width: width, height: mirrorHeight)
+                .clipped()
+                .offset(y: mirrorTop)
 
             CachedAsyncImage(url: imageURL, animated: false)
                 .frame(width: width, height: width)
@@ -198,7 +216,7 @@ struct PlaylistDetailHero<Actions: View>: View {
                     LinearGradient(
                         stops: [
                             .init(color: .black, location: 0),
-                            .init(color: .black, location: 0.78),
+                            .init(color: .black, location: 0.72),
                             .init(color: .clear, location: 1)
                         ],
                         startPoint: .top,

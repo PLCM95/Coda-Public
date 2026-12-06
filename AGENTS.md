@@ -5,6 +5,27 @@
 - 在本项目中，除非用户明确要求编译、构建、测试或部署，否则修改代码后只完成文件修改，不要自行执行任何编译、构建、打包或安装命令（包括 `swift build`、`swift test`、`xcodebuild`、`Scripts/deploy-mac-dev.sh`、`xcrun devicectl`、`xcrun simctl`、`ios-deploy` 等）。
 - 仅当用户明确要求编译、构建或部署时，才按下方对应平台的部署约定执行。
 
+## UI 界面与代码文件索引（修改 UI 先查此表，直接定位目标文件，避免全局扫描）
+
+| 中文界面 / 区域 | 文件路径 | 关键组件 / 说明 |
+| --- | --- | --- |
+| 底部 Tab 栏 & 迷你播放栏 | `Sources/Coda/Features/GlassTabBar.swift` | `IOSMiniPlayerBar`（封面/歌名/按钮对齐） |
+| 正在播放全屏页 | `Sources/Coda/Features/Player/NowPlayingView.swift` | `NowPlayingTrackInfoRow`、`NowPlayingTrackMoreMenu` |
+| 全幅头图（通用） | `Sources/Coda/Features/Detail/PlaylistDetailHero.swift` | `PlaylistHeader`、`PlaylistDetailHero`、`fullBleedCover`（1:1 封面 + 底部镜像模糊延展） |
+| 详情页封面取色背景 | `Sources/Coda/Features/Detail/DetailArtworkBackground.swift` | `DetailArtworkBackground`、`DetailArtworkAssets`（暗色模式浅色封面亮度钳制） |
+| 通用歌曲行 | `Sources/Coda/Features/Shared/TrackList.swift` | 副标题/歌手名、已喜欢爱心图标、`...` 菜单 |
+| 通用列表容器 & 骨架屏 | `Sources/Coda/Features/Shared/TrackListScrollView.swift` | `MusicLibraryHeader`、`MusicLibraryHeaderSkeleton`、`MusicLibraryCardLoadingView` |
+| 歌单 / 专辑 / 艺人详情页 | `Sources/Coda/Features/Detail/PlaylistDetailView.swift` / `AlbumDetailView.swift` / `ArtistDetailView.swift` | 专辑页含整张专辑单/多歌手判断 `hidesTrackArtist` |
+| 首页推荐大卡片 | `Sources/Coda/Features/Home/FeaturedCard.swift` | 1:1 封面 + 底部镜像模糊延展参考实现 |
+| 聚合首页 & 每日 30 首 | `Sources/Coda/Features/Home/AggregateHomeView.swift` | `AggregateSongsPage`（QQ 音乐每日 30 首等） |
+| 每日推荐 / 喜欢 / 下载 / 最近播放 / 云盘 | `Sources/Coda/Features/Pages/DailySongsView.swift` / `LikedSongsView.swift` / `DownloadedMusicView.swift` / `LibraryPages.swift` | 统一全幅头图 + `PullToSearchModifier` |
+| 音乐库 / 收藏歌手网格 | `Sources/Coda/Features/Pages/CollectionsView.swift`、`Sources/Coda/DesignSystem/Cards.swift` | `CardGrid(compactColumns: 3)` |
+| 账号详情 & 播放排行页 | `Sources/Coda/Features/SidebarView.swift` | `AccountDetailsView(rankingOnly: true)` |
+| 滚动壳 & 下拉搜索 | `Sources/Coda/Features/Shared/ScenePreservingScrollView.swift` | `PullToSearchModifier`、iOS 16 `fingerTouchClearance` |
+| iPhone 横屏 Cover Flow 模式 | `Sources/Coda/Features/Shared/PhoneCoverFlow.swift`、`Sources/Coda/Features/Shared/CoverFlowView.swift`、`Sources/Coda/Features/Shared/CoverFlowFlip.swift`、`Sources/Coda/Features/IOSMainWindow.swift` | `PhoneCoverFlow`、`CoverFlowView`、`CoverFlowFlip`、`LandscapeChromeBar`（横屏挂载与旋转切换） |
+
+- 搜索工具提示：本机未安装 `rg`，检索代码直接使用 `grep -rn`。
+
 ## iOS 16 点击命中（标题无法点击的反复问题）
 
 - 根因：`ScenePreservingScrollView` 横向滚动在 iOS 16 上为修复手指接触半径问题（`fingerTouchClearance`）会把滚动视图上下各撑大 44pt，再用负 padding 抵消布局。撑大的区域覆盖其上方的兄弟视图（分区标题“xx >”、搜索框等），且滚动视图后绘制、层级更高，会吞掉这些区域的点击，表现为标题点不开二级页面。iOS 17+ 不撑大，因此只在低版本复现。
