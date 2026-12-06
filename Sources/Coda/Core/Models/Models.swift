@@ -566,6 +566,18 @@ extension String {
         ["douyinpic.com", "byteimg.com", "byteacctimg.com", "douyincdn.com", "bytecdn.cn", "pstatp.com"]
             .contains { host == $0 || host.hasSuffix("." + $0) }
     }
+
+    static func isQQImageHost(_ host: String) -> Bool {
+        host == "y.gtimg.cn" || host == "qpic.y.qq.com" || host.hasSuffix(".qpic.cn")
+    }
+
+    /// Standard square sizes served by QQ Music's `y.gtimg.cn` CDN (`T001`/`T002`).
+    /// Requests above the largest tier fall back to the original `T00xM000` resource.
+    static let qqImageTiers = [150, 300, 500, 800]
+
+    static func qqImageTier(for size: Int) -> Int? {
+        qqImageTiers.first { $0 >= size }
+    }
     func resizedImageURL(_ size: Int) -> URL? {
         // A liked-playlist cover keeps its local marker across CDN resizing.
         if let marked = URL(string: self), marked.isLikedPlaylistCover {
@@ -581,11 +593,18 @@ extension String {
                 components.path = segments.joined(separator: "/")
             }
             components.path = components.path.replacingOccurrences(of: "{size}", with: String(size))
-        } else if host == "y.gtimg.cn" || host.hasSuffix(".qpic.cn") {
-            // QQ CDN supports the original T00xM000 resource; bound the local
-            // decode rather than asking for unsupported arbitrary R sizes.
+        } else if Self.isQQImageHost(host) {
+            // Map requested pixel sizes to the smallest QQ CDN tier that covers
+            // them (150/300/500/800), reserving the original T00xM000 asset for
+            // hero/full-screen artwork above 800px.
+            let replacement = Self.qqImageTier(for: size).map { "$1R\($0)x\($0)$2" } ?? "$1$2"
             components.path = components.path.replacingOccurrences(
-                of: #"(T00[12])R\d+x\d+(M000)"#, with: "$1$2", options: .regularExpression)
+                of: #"(T00[12])(?:R\d+x\d+)?(M000)"#, with: replacement, options: .regularExpression)
+            // QQ CDN ignores NetEase's `param=` query and treats different query
+            // strings as distinct URLs. Use the local fragment so surfaces in the
+            // same tier share one network fetch and disk cache entry.
+            components.fragment = "coda-image-pixels=\(size)"
+            return components.url
         }
         if Self.isByteDanceImageHost(host) {
             #if os(macOS)
@@ -633,7 +652,8 @@ extension URL {
 
     var localImagePixelLimit: Int? {
         let prefix = "coda-image-pixels="
-        guard String.isByteDanceImageHost(host?.lowercased() ?? ""),
+        let host = host?.lowercased() ?? ""
+        guard String.isByteDanceImageHost(host) || String.isQQImageHost(host),
               let token = localFragmentTokens.first(where: { $0.hasPrefix(prefix) }),
               let limit = Int(token.dropFirst(prefix.count)), limit > 0 else { return nil }
         return limit

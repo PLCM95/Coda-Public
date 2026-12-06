@@ -324,7 +324,6 @@ struct NowPlayingView: View {
                 usesPortraitHeaderSizing: true,
                 movesMoreToDeviceRow: true,
                 showsMoreBesideFavorite: true,
-                showsAddToPlaylist: false,
                 metadataWidth: max(0, width - 72 - 12 - actionsWidth),
                 onAddToPlaylist: togglePlaylistPanel
             )
@@ -630,7 +629,7 @@ struct NowPlayingView: View {
     }
 
     private var portraitMetadataActionsWidth: CGFloat {
-        player.currentTrack == nil ? 0 : 132 + 3 * Theme.Spacing.small
+        player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small
     }
 
     private var usesPortraitLyricsInterface: Bool {
@@ -1441,7 +1440,6 @@ private struct NowPlayingTrackInfoRow: View {
     var usesPortraitHeaderSizing = false
     var movesMoreToDeviceRow = false
     var showsMoreBesideFavorite = false
-    var showsAddToPlaylist = true
     var metadataWidth: CGFloat? = nil
     /// Split player: metadata text follows the cover scale (Dynamic Type included).
     var metadataScale: CGFloat? = nil
@@ -1468,7 +1466,7 @@ private struct NowPlayingTrackInfoRow: View {
                     HStack {
                         favoriteButton(for: track)
                         Spacer()
-                        NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
+                        NowPlayingTrackMoreMenu(track: track, onAddToPlaylist: triggerAddToPlaylist, onOpenDestination: onOpenDestination)
                     }
                 }
             } else {
@@ -1479,12 +1477,9 @@ private struct NowPlayingTrackInfoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if let track = player.currentTrack {
-                        if movesMoreToDeviceRow && showsAddToPlaylist {
-                            addToPlaylistButton(for: track)
-                        }
                         favoriteButton(for: track)
                         if !movesMoreToDeviceRow || showsMoreBesideFavorite {
-                            NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
+                            NowPlayingTrackMoreMenu(track: track, onAddToPlaylist: triggerAddToPlaylist, onOpenDestination: onOpenDestination)
                         }
                     }
                 }
@@ -1522,30 +1517,9 @@ private struct NowPlayingTrackInfoRow: View {
         .accessibilityIdentifier("immersiveTrackMetadata")
     }
 
-    private func addToPlaylistButton(for track: Track) -> some View {
-        Button {
-            if let onAddToPlaylist { onAddToPlaylist() }
-            else { showAddToPlaylist = true }
-        } label: {
-            Image(track.provider.addToPlaylistIcon)
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 22, height: 22)
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .background {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(.white.opacity((playlistPanelSelected || showAddToPlaylist) ? 0.16 : 0))
-                        .padding(3)
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .accessibilityAddTraits((playlistPanelSelected || showAddToPlaylist) ? .isSelected : [])
-        .accessibilityLabel("添加到歌单")
-        .accessibilityValue(track.provider.name)
-        .accessibilityIdentifier("iPadAddToPlaylistButton")
+    private func triggerAddToPlaylist() {
+        if let onAddToPlaylist { onAddToPlaylist() }
+        else { showAddToPlaylist = true }
     }
 
     private func favoriteButton(for track: Track) -> some View {
@@ -1659,6 +1633,17 @@ struct NowPlayingTrackMoreMenu: View {
             playbackControls
             Divider()
         }
+        if let onAddToPlaylist {
+            Button {
+                #if os(macOS)
+                showsMorePopover = false
+                #endif
+                onAddToPlaylist()
+            } label: {
+                Label("添加到歌单", systemImage: "text.badge.plus")
+            }
+            Divider()
+        }
         PlaybackPlatformMenu(track: track)
         playbackSourceButton
         LyricsSourceMenu()
@@ -1705,6 +1690,17 @@ struct NowPlayingTrackMoreMenu: View {
     private var standardMenuContents: some View {
         if showsPlaybackControls {
             playbackControls
+            Divider()
+        }
+        if let onAddToPlaylist {
+            Button {
+                #if os(macOS)
+                showsMorePopover = false
+                #endif
+                onAddToPlaylist()
+            } label: {
+                Label("添加到歌单", systemImage: "text.badge.plus")
+            }
             Divider()
         }
         Button {

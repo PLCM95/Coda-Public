@@ -218,10 +218,11 @@ struct MusicTrackPanel: View {
 
     private var horizontalShelf: some View {
         let rows = min(max(1, horizontalRowLimit), tracks.count)
+        let usesSingleLineAlbumRow = style == .albumTrack && omittedArtistName != nil
         #if os(iOS)
-        let rowHeight: CGFloat = style == .albumTrack ? 50 : (denseRows ? denseRowHeight : compactRowHeight)
+        let rowHeight: CGFloat = usesSingleLineAlbumRow ? 50 : (denseRows ? denseRowHeight : compactRowHeight)
         #else
-        let rowHeight: CGFloat = style == .albumTrack ? 50 : (denseRows ? Theme.Layout.denseTrackRowHeight : Theme.Layout.trackRowHeight)
+        let rowHeight: CGFloat = usesSingleLineAlbumRow ? 50 : (denseRows ? Theme.Layout.denseTrackRowHeight : Theme.Layout.trackRowHeight)
         #endif
         let panelInset: CGFloat = showsHorizontalPanel ? Theme.Spacing.component : 0
         return GeometryReader { geometry in
@@ -498,7 +499,7 @@ struct MusicLibraryHeaderSkeleton: View {
     var circularCover = false
     var collectionHeader = false
     var showsSaveButton = true
-    var fullBleedArtwork = false
+    var fullBleedArtwork = true
 
     var body: some View {
         Group {
@@ -526,7 +527,9 @@ struct MusicLibraryHeaderSkeleton: View {
                                     subtitle: "正在加载", avatarURL: nil,
                                     metadataText: "正在加载歌曲信息",
                                     filter: .constant(""), searchFocused: .constant(false),
-                                    isLoading: true) {
+                                    isLoading: true,
+                                    fullBleedArtwork: fullBleedArtwork,
+                                    showsInlineSearch: !fullBleedArtwork) {
                     MusicLibraryActionSkeleton(showsSaveButton: showsSaveButton)
                 }
             }
@@ -543,7 +546,7 @@ struct MusicLibraryCardLoadingView: View {
     var circularCover = false
 
     var body: some View {
-        CardGrid {
+        CardGrid(compactColumns: circularCover ? 3 : 2) {
             ForEach(0..<6, id: \.self) { _ in
                 VStack(alignment: .leading, spacing: Theme.Spacing.small) {
                     SkeletonView(cornerRadius: circularCover ? 1000 : Theme.Radius.cover)
@@ -593,7 +596,9 @@ struct MusicLibraryHeader: View {
             avatarURL: account.profile?.avatarUrl,
             metadataText: subtitle.map { "\(tracks.count) 首歌曲 · \($0)" } ?? "\(tracks.count) 首歌曲",
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "搜索歌曲")
+            searchPlaceholder: String(localized: "搜索歌曲"),
+            fullBleedArtwork: true,
+            showsInlineSearch: false
         ) {
             playlistActions()
         }

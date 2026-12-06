@@ -48,6 +48,9 @@ struct DailySongsView: View {
                         tracks: displayed,
                         source: .daily,
                         context: .daily,
+                        showsLikeButton: true,
+                        showsAlbumSubtitle: !usesPhoneHeader,
+                        showsMoreMenu: true,
                         recommendationContext: account.provider.supports(.recommendationFeedback) ? .daily : nil,
                         onRecommendationReduced: { rejected, replacement in
                             replacements[rejected.id] = replacement
@@ -57,6 +60,9 @@ struct DailySongsView: View {
                 PlayerClearanceSpacer()
             }
         }
+        #if os(iOS)
+        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
+        #endif
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: pageTitle, tracks: errorMessage == nil ? tracks : [], isLoading: isLoading && errorMessage == nil,
                         cover: nil, source: .daily, context: .daily)
@@ -68,6 +74,7 @@ struct DailySongsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .modifier(PullToSearchModifier(enabled: usesPhoneHeader, text: $filter, prompt: String(localized: "在推荐中搜索")))
         #endif
         .panelRefresh(key: "daily") { await load(force: $0, afresh: $0) }
         .safeAreaInset(edge: .top) {
@@ -93,7 +100,9 @@ struct DailySongsView: View {
             avatarURL: nil,
             metadataText: account.provider == .netease ? "\(tracks.count) 首歌曲 · 每天 6:00 更新" : "\(tracks.count) 首歌曲",
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "在推荐中搜索")
+            searchPlaceholder: String(localized: "在推荐中搜索"),
+            fullBleedArtwork: true,
+            showsInlineSearch: false
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty,

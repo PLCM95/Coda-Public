@@ -58,8 +58,11 @@ struct DownloadedMusicView: View {
                 }
             }
         } rows: { layout in
+            let usesPhoneHeader = trackLayout.phoneLayout.isEnabled
             TrackListView(tracks: visible, style: trackLayout.usesPanel ? .likedMusic : .full,
-                          showsLikeButton: !trackLayout.usesPanel, showsAlbumSubtitle: trackLayout.usesPanel,
+                          showsLikeButton: !trackLayout.usesPanel,
+                          showsAlbumSubtitle: trackLayout.usesPanel && !usesPhoneHeader,
+                          showsMoreMenu: !isSelecting,
                           columns: trackLayout.columns, source: .none, selection: isSelecting ? $selectedIDs : nil,
                           layout: layout)
                 .disabled(isRemoving)
@@ -67,6 +70,9 @@ struct DownloadedMusicView: View {
         } footer: {
             PlayerClearanceSpacer()
         }
+        #if os(iOS)
+        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled && !isSelecting ? .top : [])
+        #endif
         .loadingCrossfade(!downloads.isReady && downloads.errorMessage == nil)
         .phoneCoverFlow(title: collection?.name ?? String(localized: "已下载"), tracks: displayed, isLoading: !downloads.isReady && downloads.errorMessage == nil,
                         cover: nil, source: .none, context: nil)
@@ -77,6 +83,8 @@ struct DownloadedMusicView: View {
         .musicLibraryNavigationTitle(collection?.name ?? String(localized: "已下载"), enabled: trackLayout.usesPanel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(trackLayout.usesPanel || collectionID != nil ? .inline : .large)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(PullToSearchModifier(enabled: trackLayout.phoneLayout.isEnabled && !isSelecting, text: $filter, prompt: String(localized: "搜索歌曲")))
         #endif
         .panelRefresh(key: "downloads") { force in
             await downloads.start()

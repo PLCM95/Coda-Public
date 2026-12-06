@@ -49,9 +49,63 @@ struct ImageThumbnailTests {
                 "https://p1.music.126.net/cover.jpg?\(pipeline)&param=96y96")
     }
 
-    @Test func qqCoverResizingFetchesOriginalResource() throws {
-        let url = try #require("https://y.gtimg.cn/music/photo_new/T002R300x300M000fixture.jpg".resizedImageURL(1536))
-        #expect(url.path == "/music/photo_new/T002M000fixture.jpg")
+    @Test func qqCoverResizingMapsToCDNTiersWithoutNeteaseParam() throws {
+        let source = "https://y.gtimg.cn/music/photo_new/T002R300x300M000fixture.jpg"
+
+        let row = try #require(source.resizedImageURL(96))
+        #expect(row.imageSourceURL.absoluteString == "https://y.gtimg.cn/music/photo_new/T002R150x150M000fixture.jpg")
+        #expect(row.localImagePixelLimit == 96)
+
+        let miniPlayer = try #require(source.resizedImageURL(128))
+        #expect(miniPlayer.imageSourceURL == row.imageSourceURL)
+        #expect(miniPlayer.localImagePixelLimit == 128)
+
+        let medium = try #require(source.resizedImageURL(160))
+        #expect(medium.imageSourceURL.absoluteString == "https://y.gtimg.cn/music/photo_new/T002R300x300M000fixture.jpg")
+
+        let card = try #require(source.resizedImageURL(384))
+        #expect(card.imageSourceURL.absoluteString == "https://y.gtimg.cn/music/photo_new/T002R500x500M000fixture.jpg")
+
+        let coverFlow = try #require(source.resizedImageURL(768))
+        #expect(coverFlow.imageSourceURL.absoluteString == "https://y.gtimg.cn/music/photo_new/T002R800x800M000fixture.jpg")
+
+        let hero = try #require(source.resizedImageURL(1536))
+        #expect(hero.path == "/music/photo_new/T002M000fixture.jpg")
+        #expect(hero.imageSourceURL.absoluteString == "https://y.gtimg.cn/music/photo_new/T002M000fixture.jpg")
+        #expect(hero.localImagePixelLimit == 1536)
+
+        // Original T002M000 URLs should also map down to a tier for small surfaces.
+        let fromOriginal = try #require("https://y.gtimg.cn/music/photo_new/T002M000fixture.jpg".resizedImageURL(96))
+        #expect(fromOriginal.imageSourceURL.absoluteString == "https://y.gtimg.cn/music/photo_new/T002R150x150M000fixture.jpg")
+
+        // Non-T001/T002 QQ cover hosts should not receive NetEase's `param=` query.
+        let playlist = try #require("https://qpic.y.qq.com/music_cover/abc/300?n=1".resizedImageURL(384))
+        #expect(playlist.imageSourceURL.absoluteString == "https://qpic.y.qq.com/music_cover/abc/300?n=1")
+        #expect(playlist.localImagePixelLimit == 384)
+    }
+
+    @Test func qqThumbnailsInSameTierShareDiskCacheAndPreviewAcrossTiers() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = "https://y.gtimg.cn/music/photo_new/T002R300x300M000fixture.jpg"
+        let row = try #require(source.resizedImageURL(96))
+        let miniPlayer = try #require(source.resizedImageURL(128))
+        let hero = try #require(source.resizedImageURL(1536))
+        try seed(largeCover(width: 150, height: 150), url: row.imageSourceURL, root: root)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ThumbnailFailureProtocol.self]
+        let cache = ImageCache(directory: root, session: URLSession(configuration: config), offlineArtwork: { _ in nil })
+
+        let rowImage = try #require(await cache.image(for: row))
+        let miniImage = try #require(await cache.image(for: miniPlayer))
+        #expect(try cgImage(rowImage).width == 96)
+        #expect(try cgImage(miniImage).width == 128)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).count == 1)
+
+        // Hero request falls back to the cached 150x150 tier when offline.
+        let heroFallback = try #require(await cache.image(for: hero))
+        #expect(try cgImage(heroFallback).width == 150)
     }
 
     #if os(macOS)

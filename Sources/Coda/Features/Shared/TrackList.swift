@@ -188,10 +188,10 @@ struct TrackRow: View {
         guard style == .albumTrack else { return true }
         if showsPlatformMarks && !versions.isEmpty { return true }
         let trackArtist = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trackArtist.isEmpty,
-              let albumArtist = omittedArtistName?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard !trackArtist.isEmpty else { return false }
+        guard let albumArtist = omittedArtistName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !albumArtist.isEmpty else {
-            return false
+            return true
         }
         return trackArtist.caseInsensitiveCompare(albumArtist) != .orderedSame
     }
@@ -470,7 +470,7 @@ struct TrackRow: View {
             #else
             TrackDownloadButton(track: track, isVisible: false)
             #endif
-            if showsLikeButton && account.provider(for: track).supportsFavoriteChanges {
+            if !showsMoreMenu && showsLikeButton && account.provider(for: track).supportsFavoriteChanges {
                 let liked = account.isLiked(track.id)
                 PlayerHeartIcon(liked: liked, size: 18)
                     .frame(width: 24, height: 24)
@@ -502,6 +502,13 @@ struct TrackRow: View {
                     PlayingIndicator(animating: playback.snapshot.isPlaying && !playback.snapshot.showNowPlaying)
                         .foregroundStyle(Theme.accent)
                         .accessibilityLabel(playback.snapshot.isPlaying ? "正在播放" : "已暂停")
+                }
+                if showsLikeButton && account.provider(for: track).supportsFavoriteChanges && account.isLiked(track.id) {
+                    PlayerHeartIcon(liked: true, size: 16)
+                        .frame(width: 22, height: 22)
+                        .allowsHitTesting(false)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("已喜欢")
                 }
                 moreMenuButton
             } else if showsDuration {

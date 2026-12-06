@@ -505,6 +505,8 @@ private struct AggregateSongsPage: View {
     @State private var filter = ""
     @State private var sort: MusicLibrarySort = .original
     @State private var searchFocused = false
+    private var phoneLayout = PhonePageLayout()
+    private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
     private let player = PlayerService.shared
 
     init(page: AggregatePage, home: AggregateProviderHome?, tracks: [Track]) {
@@ -556,6 +558,8 @@ private struct AggregateSongsPage: View {
                         MusicTrackPanel(
                             tracks: displayed,
                             showsLikeButton: true,
+                            showsAlbumSubtitle: !usesPhoneHeader,
+                            showsMoreMenu: true,
                             recommendationContext: isDaily && page.provider.supports(.recommendationFeedback) ? .daily : nil,
                             onRecommendationReduced: { home?.replaceDaily($0, with: $1) }
                         )
@@ -564,6 +568,9 @@ private struct AggregateSongsPage: View {
                 PlayerClearanceSpacer()
             }
         }
+        #if os(iOS)
+        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
+        #endif
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: page.title, tracks: tracks, isLoading: isLoading && error == nil, cover: nil, source: .none, context: nil)
         .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
@@ -571,6 +578,7 @@ private struct AggregateSongsPage: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .modifier(PullToSearchModifier(enabled: usesPhoneHeader, text: $filter, prompt: String(localized: "在推荐中搜索")))
         #endif
     }
 
@@ -582,7 +590,9 @@ private struct AggregateSongsPage: View {
             avatarURL: nil,
             metadataText: isDaily && page.provider == .netease ? "\(tracks.count) 首歌曲 · 每天 6:00 更新" : "\(tracks.count) 首歌曲",
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "在推荐中搜索")
+            searchPlaceholder: String(localized: "在推荐中搜索"),
+            fullBleedArtwork: true,
+            showsInlineSearch: false
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty, isSaving: false,

@@ -124,19 +124,19 @@ struct PlaylistDetailHero<Actions: View>: View {
                 Group {
                     if isLoading {
                         SkeletonView(cornerRadius: 0)
+                            .frame(width: width, height: stretchedHeight)
                     } else {
-                        CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
-                            .scaledToFill()
+                        fullBleedCover(width: width, height: stretchedHeight)
                     }
                 }
-                .frame(width: width, height: stretchedHeight)
+                .frame(width: width, height: stretchedHeight, alignment: .top)
                 .clipped()
                 .mask(
                     LinearGradient(
                         stops: [
                             .init(color: .black, location: 0.0),
-                            .init(color: .black, location: 0.48),
-                            .init(color: .black.opacity(0.62), location: 0.72),
+                            .init(color: .black, location: 0.56),
+                            .init(color: .black.opacity(0.68), location: 0.78),
                             .init(color: .clear, location: 1.0)
                         ],
                         startPoint: .top,
@@ -174,6 +174,39 @@ struct PlaylistDetailHero<Actions: View>: View {
                     .onChange(of: geometry.size.width) { availableWidth = $0 }
             }
         }
+    }
+
+    private func fullBleedCover(width: CGFloat, height: CGFloat) -> some View {
+        let imageURL = artworkURL?.resizedImageURL(1536)
+        let mirrorScaleY = max(2.3, (height - width * 0.55) / max(width * 0.45, 1))
+        return ZStack(alignment: .top) {
+            // Mirror and blur the square artwork below its lower edge so tall heroes
+            // keep the full 1:1 cover width uncropped (matching FeaturedCard).
+            CachedAsyncImage(url: imageURL, animated: false)
+                .frame(width: width / 2, height: width / 2)
+                .clipped()
+                .blur(radius: 10, opaque: true)
+                .drawingGroup()
+                .scaleEffect(x: 2.3, y: -mirrorScaleY)
+                .frame(width: width, height: width)
+                .offset(y: width * 0.66)
+
+            CachedAsyncImage(url: imageURL, animated: false)
+                .frame(width: width, height: width)
+                .clipped()
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.78),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+        }
+        .frame(width: width, height: height, alignment: .top)
     }
 
     private var heroTitleBlock: some View {

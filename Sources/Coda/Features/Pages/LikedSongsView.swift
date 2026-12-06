@@ -96,8 +96,11 @@ struct LikedSongsView: View {
                 }
             }
         } rows: { layout in
+            let usesPhoneHeader = trackLayout.phoneLayout.isEnabled
             TrackListView(tracks: displayed, style: trackLayout.usesPanel ? .likedMusic : .compact,
-                          showsLikeButton: !trackLayout.usesPanel, showsAlbumSubtitle: trackLayout.usesPanel,
+                          showsLikeButton: !trackLayout.usesPanel,
+                          showsAlbumSubtitle: trackLayout.usesPanel && !usesPhoneHeader,
+                          showsMoreMenu: true,
                           columns: trackLayout.columns,
                           source: single.map { .playlist($0.summary.id) } ?? .none,
                           context: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) },
@@ -107,6 +110,9 @@ struct LikedSongsView: View {
         } footer: {
             PlayerClearanceSpacer()
         }
+        #if os(iOS)
+        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
+        #endif
         .environment(\.trackVersions, provider == nil && shown.count > 1 ? Self.platforms(tracks) : [:])
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: String(localized: "我喜欢的音乐"), tracks: queue, isLoading: isLoading, cover: nil,
@@ -116,6 +122,8 @@ struct LikedSongsView: View {
         .musicLibraryNavigationTitle(String(localized: "我喜欢的音乐"), enabled: trackLayout.usesPanel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(PullToSearchModifier(enabled: trackLayout.phoneLayout.isEnabled, text: $filter, prompt: String(localized: "搜索歌曲")))
         #endif
         .panelRefresh(key: "liked:\(account.libraryRevision):" + shown.map { "\($0.provider.rawValue):\($0.summary.id)" }.joined(separator: ",")) { _ in
             await load(shown)

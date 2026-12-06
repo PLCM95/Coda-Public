@@ -93,12 +93,14 @@ private struct RecentsList: View {
                 }
             }
         } rows: { layout in
+            let usesPhoneHeader = trackLayout.phoneLayout.isEnabled
             TrackListView(
                 tracks: displayed.map(\.song),
                 rowIDs: displayed.map(\.id),
                 style: trackLayout.usesPanel ? .likedMusic : .compact,
                 showsLikeButton: !trackLayout.usesPanel,
-                showsAlbumSubtitle: trackLayout.usesPanel,
+                showsAlbumSubtitle: trackLayout.usesPanel && !usesPhoneHeader,
+                showsMoreMenu: true,
                 columns: trackLayout.columns,
                 context: .recents,
                 layout: layout)
@@ -106,6 +108,9 @@ private struct RecentsList: View {
         } footer: {
             PlayerClearanceSpacer()
         }
+        #if os(iOS)
+        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
+        #endif
         .environment(\.trackVersions, platforms)
         .phoneCoverFlow(title: String(localized: "最近播放"), tracks: displayed.map(\.song), isLoading: isLoading && error == nil, cover: nil,
                         source: .none, context: .recents)
@@ -114,6 +119,8 @@ private struct RecentsList: View {
         .musicLibraryNavigationTitle(String(localized: "最近播放"), enabled: trackLayout.usesPanel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(PullToSearchModifier(enabled: trackLayout.phoneLayout.isEnabled, text: $filter, prompt: String(localized: "搜索歌曲")))
         #endif
         .panelRefresh(key: "recents:\(provider?.rawValue ?? "local"):\(userID)") { await load(force: $0) }
         .alert("清空本地播放记录？", isPresented: $confirmsClear) {
@@ -258,8 +265,11 @@ private struct CloudList: View {
                 }
             }
         } rows: { layout in
+            let usesPhoneHeader = trackLayout.phoneLayout.isEnabled
             TrackListView(tracks: displayed, style: trackLayout.usesPanel ? .likedMusic : .compact,
-                          showsLikeButton: !trackLayout.usesPanel, showsAlbumSubtitle: trackLayout.usesPanel,
+                          showsLikeButton: !trackLayout.usesPanel,
+                          showsAlbumSubtitle: trackLayout.usesPanel && !usesPhoneHeader,
+                          showsMoreMenu: true,
                           columns: trackLayout.columns, source: .cloud, context: .cloud,
                           onDeleteFromCloud: uploadTargets.isEmpty ? nil : { track in
                               guard deletingIDs.isEmpty, track.provider.supports(.cloudChanges) else { return }
@@ -281,6 +291,9 @@ private struct CloudList: View {
             }
             PlayerClearanceSpacer()
         }
+        #if os(iOS)
+        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
+        #endif
         .environment(\.trackVersions, platforms)
         .onReceive(Publishers.MergeMany(drives.map { $0.resource.objectWillChange })) { _ in revision &+= 1 }
         .phoneCoverFlow(title: String(localized: "音乐云盘"), tracks: displayed, isLoading: isLoading, cover: nil, source: .cloud, context: .cloud)
@@ -289,6 +302,8 @@ private struct CloudList: View {
         .musicLibraryNavigationTitle(String(localized: "音乐云盘"), enabled: trackLayout.usesPanel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(PullToSearchModifier(enabled: trackLayout.phoneLayout.isEnabled, text: $filter, prompt: String(localized: "搜索歌曲")))
         #endif
         .filePickerHost(filePicker)
         .alert("从云盘中删除？", isPresented: $showsDeleteConfirmation, presenting: pendingDeletion) { track in

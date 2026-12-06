@@ -39,6 +39,32 @@ struct AlbumDetailView: View {
         }
     }
 
+    /// Hide per-row artist subtitles only when every track in the album is
+    /// performed by the exact same single artist (no collaborations or multi-artist albums).
+    private var hidesTrackArtist: Bool {
+        guard !tracks.isEmpty else { return false }
+        var singleArtistKey: String?
+        for track in tracks {
+            guard track.artists.count == 1 else { return false }
+            let name = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return false }
+            if let existing = singleArtistKey {
+                if existing.caseInsensitiveCompare(name) != .orderedSame {
+                    return false
+                }
+            } else {
+                singleArtistKey = name
+            }
+        }
+        guard let singleArtistKey else { return false }
+        if let albumArtist = album?.artist?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+           !albumArtist.isEmpty,
+           albumArtist.caseInsensitiveCompare(singleArtistKey) != .orderedSame {
+            return false
+        }
+        return true
+    }
+
     /// Only a collection with songs to show may replace the online page,
     /// otherwise an empty list would hide the error and its retry button.
     private var savedCollectionID: String? {
@@ -103,9 +129,10 @@ struct AlbumDetailView: View {
                                     source: .album(albumID),
                                     context: album.map { .album(id: albumID, name: $0.name) },
                                     style: .albumTrack,
+                                    showsLikeButton: true,
                                     showsAlbumSubtitle: false,
                                     showsMoreMenu: true,
-                                    omittedArtistName: album?.artist?.name)
+                                    omittedArtistName: hidesTrackArtist ? tracks.first?.artistNames : nil)
                 }
                 VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                     if !otherAlbums.isEmpty {

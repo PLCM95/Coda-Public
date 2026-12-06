@@ -548,8 +548,8 @@ struct AccountDetailsView: View {
     var body: some View {
         Group {
             if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
-                ProfileDetailPage(artworkBackdropURL: rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL,
-                                  usesArtworkBackdrop: true) {
+                ProfileDetailPage(artworkBackdropURL: rankingOnly ? nil : libraryEntries.first?.avatarURL,
+                                  usesArtworkBackdrop: !rankingOnly) {
                     if !rankingOnly {
                         libraryHeader
                             .padding(.horizontal, layout.contentInset)

@@ -12,13 +12,21 @@ final class DetailArtworkAssets: @unchecked Sendable {
     let red: Double
     let green: Double
     let blue: Double
+    let darkRed: Double
+    let darkGreen: Double
+    let darkBlue: Double
     let isDark: Bool
     let blurredImage: CGImage?
 
-    init(red: Double, green: Double, blue: Double, isDark: Bool, blurredImage: CGImage?) {
+    init(red: Double, green: Double, blue: Double,
+         darkRed: Double, darkGreen: Double, darkBlue: Double,
+         isDark: Bool, blurredImage: CGImage?) {
         self.red = red
         self.green = green
         self.blue = blue
+        self.darkRed = darkRed
+        self.darkGreen = darkGreen
+        self.darkBlue = darkBlue
         self.isDark = isDark
         self.blurredImage = blurredImage
     }
@@ -26,10 +34,20 @@ final class DetailArtworkAssets: @unchecked Sendable {
     static func fallback(dark: Bool) -> DetailArtworkAssets {
         let value = dark ? 0.16 : 0.88
         return DetailArtworkAssets(red: value, green: value, blue: value,
-                                       isDark: dark, blurredImage: nil)
+                                   darkRed: 0.16, darkGreen: 0.16, darkBlue: 0.16,
+                                   isDark: dark, blurredImage: nil)
     }
 
-    var background: Color { Color(.sRGB, red: red, green: green, blue: blue, opacity: 1) }
+    func effectiveDark(for systemScheme: ColorScheme) -> Bool {
+        systemScheme == .dark || isDark
+    }
+
+    func background(for systemScheme: ColorScheme) -> Color {
+        if systemScheme == .dark && !isDark {
+            return Color(.sRGB, red: darkRed, green: darkGreen, blue: darkBlue, opacity: 1)
+        }
+        return Color(.sRGB, red: red, green: green, blue: blue, opacity: 1)
+    }
 }
 
 actor DetailArtworkProvider {
@@ -87,9 +105,17 @@ actor DetailArtworkProvider {
             let red = Double(pixel[0]) / 255
             let green = Double(pixel[1]) / 255
             let blue = Double(pixel[2]) / 255
-            let isDark = red * 0.2126 + green * 0.7152 + blue * 0.0722 < 0.52
+            let luminance = red * 0.2126 + green * 0.7152 + blue * 0.0722
+            let isDark = luminance < 0.52
             let sourceWeight = isDark ? 0.38 : 0.30
             let neutral = isDark ? 0.055 * 0.62 : 0.94 * 0.70
+            // When dark mode renders a light/white cover, clamp luminance while
+            // preserving hue so the page stays dark and legible.
+            let darkScale = luminance > 0.32 ? (0.32 / luminance) : 1.0
+            let darkNeutral = 0.055 * 0.62
+            let darkRed = red * darkScale * 0.38 + darkNeutral
+            let darkGreen = green * darkScale * 0.38 + darkNeutral
+            let darkBlue = blue * darkScale * 0.38 + darkNeutral
             let blur = CIFilter.gaussianBlur()
             blur.inputImage = image.clampedToExtent()
             blur.radius = 18
@@ -98,9 +124,12 @@ actor DetailArtworkProvider {
                                       format: .RGBA8, colorSpace: colorSpace)
             }
             let assets = DetailArtworkAssets(red: red * sourceWeight + neutral,
-                                                   green: green * sourceWeight + neutral,
-                                                   blue: blue * sourceWeight + neutral,
-                                                   isDark: isDark, blurredImage: blurred)
+                                             green: green * sourceWeight + neutral,
+                                             blue: blue * sourceWeight + neutral,
+                                             darkRed: darkRed,
+                                             darkGreen: darkGreen,
+                                             darkBlue: darkBlue,
+                                             isDark: isDark, blurredImage: blurred)
             cache.setObject(Box(assets), forKey: url as NSURL,
                             cost: blurred.map { $0.width * $0.height * 4 } ?? 0)
             return assets
@@ -128,6 +157,11 @@ struct DetailArtworkBackground: ViewModifier {
         enabled && phoneLayout.isEnabled
     }
 
+    private var resolvedForegroundScheme: ColorScheme {
+        if systemScheme == .dark { return .dark }
+        return foregroundScheme ?? systemScheme
+    }
+
     func body(content: Content) -> some View {
         content
             .background {
@@ -135,7 +169,7 @@ struct DetailArtworkBackground: ViewModifier {
                     GeometryReader { geometry in
                         ZStack {
                             // Keep the base opaque while complete background layers dissolve.
-                            DetailArtworkAssets.fallback(dark: systemScheme == .dark).background
+                            DetailArtworkAssets.fallback(dark: systemScheme == .dark).background(for: systemScheme)
                             artworkLayer(palette, size: geometry.size)
                                 .id(backgroundID)
                                 // Keep outgoing layers opaque until the incoming layer
@@ -151,13 +185,14 @@ struct DetailArtworkBackground: ViewModifier {
                     .ignoresSafeArea().accessibilityHidden(true)
                 } else {
                     Theme.LikedMusic.background(systemScheme)
+                        .ignoresSafeArea()
                 }
             }
             .preference(key: AppPageBackgroundKey.self,
-                        value: usesArtworkBackground ? palette.background : nil)
-            .environment(\.colorScheme, usesArtworkBackground ? (foregroundScheme ?? systemScheme) : systemScheme)
+                        value: usesArtworkBackground ? palette.background(for: systemScheme) : nil)
+            .environment(\.colorScheme, usesArtworkBackground ? resolvedForegroundScheme : systemScheme)
             #if os(iOS)
-            .toolbarColorScheme(usesArtworkBackground ? (foregroundScheme ?? systemScheme) : systemScheme, for: .navigationBar, .tabBar)
+            .toolbarColorScheme(usesArtworkBackground ? resolvedForegroundScheme : systemScheme, for: .navigationBar, .tabBar)
             #endif
             .task(id: "\(artworkURL ?? ""):\(usesArtworkBackground)") {
                 guard usesArtworkBackground,
@@ -187,17 +222,21 @@ struct DetailArtworkBackground: ViewModifier {
     }
 
     private func artworkLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
-        ZStack {
-            palette.background
+        let isDark = palette.effectiveDark(for: systemScheme)
+        let isDimmedLightCover = systemScheme == .dark && !palette.isDark
+        return ZStack {
+            palette.background(for: systemScheme)
             if let image = palette.blurredImage {
                 Image(decorative: image, scale: 1)
                     .resizable().scaledToFill()
                     .frame(width: size.width, height: size.height)
-                    .opacity(0.22)
+                    .opacity(isDimmedLightCover ? 0.08 : 0.22)
             }
-            LinearGradient(colors: palette.isDark
-                ? [.black.opacity(0.08), .black.opacity(0.24), .black.opacity(0.40)]
-                : [.white.opacity(0.06), .white.opacity(0.16), .white.opacity(0.30)],
+            LinearGradient(colors: isDimmedLightCover
+                ? [.black.opacity(0.22), .black.opacity(0.42), .black.opacity(0.58)]
+                : (isDark
+                    ? [.black.opacity(0.08), .black.opacity(0.24), .black.opacity(0.40)]
+                    : [.white.opacity(0.06), .white.opacity(0.16), .white.opacity(0.30)]),
                 startPoint: .top, endPoint: .bottom)
         }
         .frame(width: size.width, height: size.height)

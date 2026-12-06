@@ -73,7 +73,7 @@ actor ImageCache {
             if diskBytes == nil { try? trimDisk() }
             let resident = memory.object(forKey: url.absoluteString as NSString)
             let diskKey = Self.cacheKey(for: sourceURL)
-            let exact = diskImage(for: diskKey, requestedURL: url)
+            let exact = await diskImage(for: diskKey, requestedURL: url)
             let fileURL = directory.appendingPathComponent(diskKey)
             let fetchedAt = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             if let exact, let fetchedAt, isFresh(fetchedAt) {
@@ -83,10 +83,16 @@ actor ImageCache {
             }
             // Probe other sizes once per load; a failed network request can
             // reuse this decoded preview instead of repeating the disk probes.
-            let preview = resident?.image ?? exact ?? cachedVariant(for: url)
+            let preview: PlatformImage?
+            if let existing = resident?.image ?? exact {
+                preview = existing
+            } else {
+                preview = await cachedVariant(for: url)
+            }
             if inflight[key]?.generation == requestGeneration { inflight[key]?.preview = preview }
             if let onCachedImage, let preview { await onCachedImage(preview) }
-            let offline = await offlineArtwork(sourceURL).flatMap { Self.decode($0, for: url) }
+            let offlineData = await offlineArtwork(sourceURL)
+            let offline: PlatformImage? = if let offlineData { await Self.decodeAsync(offlineData, for: url) } else { nil }
             if exact == nil, resident == nil, let offline {
                 if Self.thumbnailLimit(for: url).map({ Self.longestPixelDimension(offline) >= $0 }) ?? true {
                     store(offline, url: url, fetchedAt: now(), generation: requestGeneration)
@@ -102,7 +108,7 @@ actor ImageCache {
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
             guard let (data, response) = try? await session.data(for: request),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                  let image = Self.decode(data, for: url) else { return stale }
+                  let image = await Self.decodeAsync(data, for: url) else { return stale }
             if generation == requestGeneration {
                 write(data, to: fileURL)
                 store(image, url: url, fetchedAt: now(), generation: requestGeneration)
@@ -220,9 +226,18 @@ actor ImageCache {
         diskBytes = bytes
     }
 
-    private func diskImage(for key: String, requestedURL: URL) -> PlatformImage? {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(key)) else { return nil }
-        return Self.decode(data, for: requestedURL)
+    private nonisolated static func decodeAsync(_ data: Data, for url: URL) async -> PlatformImage? {
+        await Task.detached(priority: .userInitiated) {
+            Self.decode(data, for: url)
+        }.value
+    }
+
+    private func diskImage(for key: String, requestedURL: URL) async -> PlatformImage? {
+        let fileURL = directory.appendingPathComponent(key)
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: fileURL) else { return nil }
+            return Self.decode(data, for: requestedURL)
+        }.value
     }
 
     private static func longestPixelDimension(_ image: PlatformImage) -> Int {
@@ -306,9 +321,24 @@ actor ImageCache {
         #endif
     }
 
-    private func cachedVariant(for url: URL) -> PlatformImage? {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              components.queryItems?.contains(where: { $0.name == "param" }) == true else { return nil }
+    private func cachedVariant(for url: URL) async -> PlatformImage? {
+        let sourceURL = url.imageSourceURL
+        guard var components = URLComponents(url: sourceURL, resolvingAgainstBaseURL: false) else { return nil }
+        let host = components.host?.lowercased() ?? ""
+        if String.isQQImageHost(host) {
+            let pattern = #"(T00[12])(?:R\d+x\d+)?(M000)"#
+            guard components.path.range(of: pattern, options: .regularExpression) != nil else { return nil }
+            let originalPath = components.path
+            for tier in [nil] + String.qqImageTiers.reversed().map(Optional.some) {
+                let replacement = tier.map { "$1R\($0)x\($0)$2" } ?? "$1$2"
+                components.path = originalPath.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+                guard let candidate = components.url, candidate != sourceURL else { continue }
+                let key = Self.cacheKey(for: candidate)
+                if let image = await diskImage(for: key, requestedURL: url) { return image }
+            }
+            return nil
+        }
+        guard components.queryItems?.contains(where: { $0.name == "param" }) == true else { return nil }
         let otherItems = components.queryItems?.filter { $0.name != "param" } ?? []
         // Sizes used by app surfaces, including existing on-disk caches from
         // before cross-size fallback. Probe largest first without a disk scan.
@@ -320,7 +350,7 @@ actor ImageCache {
             if let entry = memory.object(forKey: candidate.absoluteString as NSString),
                let preview = Self.preview(entry.image, for: url) { return preview }
             let key = Self.cacheKey(for: candidate)
-            if let image = diskImage(for: key, requestedURL: url) { return image }
+            if let image = await diskImage(for: key, requestedURL: url) { return image }
         }
         return nil
     }

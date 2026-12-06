@@ -995,3 +995,19 @@ struct SidebarDestinationView: View {
     }
 
 }
+
+#if DEBUG
+#Preview("主窗口") {
+    #if os(macOS)
+    MainWindow()
+        .environmentObject(PlayerService.shared)
+        .environmentObject(AccountStore.shared)
+        .environmentObject(SettingsManager.shared)
+        .environmentObject(ToastCenter.shared)
+        .tint(Theme.accent)
+        .frame(width: 1000, height: 680)
+    #else
+    IOSMainWindow()
+    #endif
+}
+#endif

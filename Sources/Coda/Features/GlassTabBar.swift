@@ -243,25 +243,25 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var trackSummary: some View {
-        HStack(spacing: presentation.isInline ? 8 : 7) {
+        HStack(spacing: presentation.isInline ? 8 : 9) {
             CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
                 .frame(
                     width: artworkSize,
                     height: artworkSize
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: presentation.isInline ? 5 : 6, style: .continuous))
                 .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 0) {
                 Text(player.currentTrack?.name ?? String(localized: "未在播放"))
-                    .font(presentation.isInline ? .footnote.weight(.semibold) : .caption.weight(.semibold))
+                    .font(presentation.isInline ? .footnote.weight(.semibold) : .system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
                 // The compact inline accessory has room for the title only.
                 if !presentation.isInline {
                     Text(player.currentTrack?.artistNames ?? "Coda")
-                        .font(.system(size: 10))
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -273,7 +273,7 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var artworkSize: CGFloat {
-        presentation.isInline ? 24 : 26
+        presentation.isInline ? 24 : 32
     }
 
     /// 32pt hit area with a 17pt symbol so controls sit comfortably inside the capsule radius.
