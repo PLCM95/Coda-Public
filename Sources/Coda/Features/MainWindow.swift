@@ -286,6 +286,7 @@ struct MainWindow: View {
             if compactLibraryVisible { return .library }
             switch selection {
             case .home: return .home
+            case .explore: return .explore
             case .search: return .search
             default: return .library
             }
@@ -294,7 +295,12 @@ struct MainWindow: View {
                 path = []
                 compactLibraryVisible = true
             } else {
-                selectSidebarItem(tab == .home ? .home : .search)
+                switch tab {
+                case .home: selectSidebarItem(.home)
+                case .explore: selectSidebarItem(.explore)
+                case .search: selectSidebarItem(.search)
+                case .library: break
+                }
             }
         })
     }
@@ -943,6 +949,8 @@ struct SidebarDestinationView: View {
             DownloadedMusicView()
         case .home:
             HomeView()
+        case .explore:
+            ExploreView().id(account.sessionRevision)
         case .fm:
             FMView()
         case .account:
@@ -951,7 +959,6 @@ struct SidebarDestinationView: View {
             SettingsView()
                 .navigationTitle("设置")
         case .search:
-            // 探索 (search plus the 精选 shelves) lives in the detail column on both Mac and iPad.
             SearchView(query: "", focusRequested: searchFocusRequested).id(account.sessionRevision)
         case .likedSongs:
             if account.likedSongsPlaylist != nil || !AggregateMode.shared.providers.isEmpty {

@@ -171,7 +171,11 @@ struct MusicTrackPanel: View {
     var context: PlayContext?
     /// Whole collection to queue when `tracks` is a filtered subset.
     var playbackQueue: [Track]?
+    var style: TrackRowStyle = .likedMusic
     var showsLikeButton = false
+    var showsAlbumSubtitle = true
+    var showsMoreMenu = false
+    var omittedArtistName: String? = nil
     var showsRowSeparators: Bool? = nil
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
@@ -198,8 +202,9 @@ struct MusicTrackPanel: View {
     }
 
     private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil) -> some View {
-        TrackListView(tracks: tracks, displayLimit: displayLimit, style: .likedMusic,
-                      showsLikeButton: showsLikeButton, showsAlbumSubtitle: true,
+        TrackListView(tracks: tracks, displayLimit: displayLimit, style: style,
+                      showsLikeButton: showsLikeButton, showsAlbumSubtitle: showsAlbumSubtitle,
+                      showsMoreMenu: showsMoreMenu, omittedArtistName: omittedArtistName,
                       columns: !isCompact && contentWidth >= 700 ? 2 : 1,
                       showsRowSeparators: showsRowSeparators,
                       source: source, context: context, playbackQueue: playbackQueue,
@@ -214,9 +219,9 @@ struct MusicTrackPanel: View {
     private var horizontalShelf: some View {
         let rows = min(max(1, horizontalRowLimit), tracks.count)
         #if os(iOS)
-        let rowHeight = denseRows ? denseRowHeight : compactRowHeight
+        let rowHeight: CGFloat = style == .albumTrack ? 50 : (denseRows ? denseRowHeight : compactRowHeight)
         #else
-        let rowHeight = denseRows ? Theme.Layout.denseTrackRowHeight : Theme.Layout.trackRowHeight
+        let rowHeight: CGFloat = style == .albumTrack ? 50 : (denseRows ? Theme.Layout.denseTrackRowHeight : Theme.Layout.trackRowHeight)
         #endif
         let panelInset: CGFloat = showsHorizontalPanel ? Theme.Spacing.component : 0
         return GeometryReader { geometry in
@@ -493,6 +498,7 @@ struct MusicLibraryHeaderSkeleton: View {
     var circularCover = false
     var collectionHeader = false
     var showsSaveButton = true
+    var fullBleedArtwork = false
 
     var body: some View {
         Group {
@@ -511,7 +517,8 @@ struct MusicLibraryHeaderSkeleton: View {
                 PlaylistDetailHero(artworkURL: nil, title: "正在加载歌手",
                                        subtitle: "歌手信息", avatarURL: nil,
                                        metadataText: "正在加载歌曲信息",
-                                       circularArtwork: true, showsAvatar: false, isLoading: true) {
+                                       circularArtwork: true, showsAvatar: false, isLoading: true,
+                                       fullBleedArtwork: fullBleedArtwork) {
                     MusicLibraryActionSkeleton()
                 }
             } else {

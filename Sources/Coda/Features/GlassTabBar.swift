@@ -1,15 +1,16 @@
 import SwiftUI
 
 enum IOSTab: Hashable {
-    case home, search, library
+    case home, explore, library, search
 }
 
 extension IOSTab {
     /// Bottom navigation order shared by iPhone and compact windows.
     static let barItems: [GlassTabBar.Item] = [
         .init(tab: .home, title: "推荐", icon: "house"),
-        .init(tab: .search, title: "探索", icon: "safari"),
+        .init(tab: .explore, title: "探索", icon: "safari"),
         .init(tab: .library, title: "音乐库", icon: NavigationSymbol.library),
+        .init(tab: .search, title: "搜索", icon: "magnifyingglass"),
     ]
 }
 
@@ -210,7 +211,7 @@ struct IOSMiniPlayerBar: View {
 
     // Cover, type, control sizes and spacing follow MeloX's iOS mini player.
     private var content: some View {
-        HStack(spacing: presentation.isInline ? 8 : 10) {
+        HStack(spacing: presentation.isInline ? 8 : 6) {
             Button(action: showNowPlaying) {
                 trackSummary
             }
@@ -235,31 +236,32 @@ struct IOSMiniPlayerBar: View {
                     .transition(presentation.drawsBackground ? .identity : .opacity)
             }
         }
-        .padding(.horizontal, presentation.isInline ? 8 : 12)
+        .padding(.leading, presentation.isInline ? 15 : 16)
+        .padding(.trailing, presentation.isInline ? 8 : 20)
         .padding(.vertical, presentation.isInline ? 3 : 6)
         .frame(maxWidth: .infinity)
     }
 
     private var trackSummary: some View {
-        HStack(spacing: presentation.isInline ? 8 : 10) {
+        HStack(spacing: presentation.isInline ? 8 : 7) {
             CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
                 .frame(
                     width: artworkSize,
                     height: artworkSize
                 )
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(player.currentTrack?.name ?? String(localized: "未在播放"))
-                    .font(.subheadline.weight(.semibold))
+                    .font(presentation.isInline ? .footnote.weight(.semibold) : .caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
                 // The compact inline accessory has room for the title only.
                 if !presentation.isInline {
                     Text(player.currentTrack?.artistNames ?? "Coda")
-                        .font(.caption)
+                        .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -271,12 +273,12 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var artworkSize: CGFloat {
-        presentation.isInline ? 30 : 40
+        presentation.isInline ? 24 : 26
     }
 
-    /// 36pt hit area with a `.title3`-sized (20pt) symbol.
-    private let controlSize: CGFloat = 36
-    private let controlIconSize: CGFloat = 20
+    /// 32pt hit area with a 17pt symbol so controls sit comfortably inside the capsule radius.
+    private let controlSize: CGFloat = 32
+    private let controlIconSize: CGFloat = 17
 
     private var nowPlayingAccessibilityLabel: String {
         let title = player.currentTrack?.name ?? String(localized: "正在播放")
@@ -323,14 +325,15 @@ enum LandscapeShortcut: Hashable {
     case tab(IOSTab)
     case library(Destination)
 
-    static let leading: [LandscapeShortcut] = [.tab(.home), .tab(.search), .tab(.library)]
+    static let leading: [LandscapeShortcut] = [.tab(.home), .tab(.explore), .tab(.library), .tab(.search)]
     static let trailing: [LandscapeShortcut] = [.library(.cloud), .library(.recents), .library(.downloaded), .library(.collections)]
 
     var icon: String {
         switch self {
         case .tab(.home): return "house"
-        case .tab(.search): return "safari"
+        case .tab(.explore): return "safari"
         case .tab(.library): return NavigationSymbol.library
+        case .tab(.search): return "magnifyingglass"
         case .library(.cloud): return "icloud"
         case .library(.recents): return "clock"
         case .library(.downloaded): return "arrow.down"
@@ -338,11 +341,19 @@ enum LandscapeShortcut: Hashable {
         }
     }
 
+    var iconSize: CGFloat {
+        switch self {
+        case .library(.downloaded): return 16
+        default: return 19
+        }
+    }
+
     var title: String {
         switch self {
         case .tab(.home): return String(localized: "推荐")
-        case .tab(.search): return String(localized: "探索")
+        case .tab(.explore): return String(localized: "探索")
         case .tab(.library): return String(localized: "音乐库")
+        case .tab(.search): return String(localized: "搜索")
         case .library(.cloud): return String(localized: "云盘")
         case .library(.recents): return String(localized: "最近")
         case .library(.downloaded): return String(localized: "下载")
@@ -388,8 +399,8 @@ struct LandscapeChromeBar: View {
                 let isCurrent = item == current
                 Button { onSelect(item) } label: {
                     NavigationIcon(name: item.icon)
-                        .frame(width: 19, height: 19)
-                        .font(.system(size: 19, weight: .semibold))
+                        .frame(width: item.iconSize, height: item.iconSize)
+                        .font(.system(size: item.iconSize, weight: .semibold))
                         .foregroundStyle(isCurrent ? Theme.accent : .primary)
                         .frame(width: side, height: side)
                         .compatGlass(interactive: true, in: Circle())

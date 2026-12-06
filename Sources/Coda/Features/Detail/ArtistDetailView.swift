@@ -33,7 +33,8 @@ struct ArtistDetailView: View {
     }
 
     var body: some View {
-        ProfileDetailPage(artworkBackdropURL: artist?.picUrl, usesArtworkBackdrop: true) {
+        ProfileDetailPage(artworkBackdropURL: artist?.picUrl, usesArtworkBackdrop: true,
+                          ignoresTopSafeArea: usesPhoneHeader) {
             if let artist {
                 profileHeader(artist)
                 if !hotSongs.isEmpty {
@@ -192,7 +193,7 @@ struct ArtistDetailView: View {
             subtitle: artist.alias.isEmpty ? String(localized: "歌手") : artist.alias.joined(separator: " / "),
             avatarURL: nil,
             metadataText: provider == .netease ? "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑" : "\(hotSongs.count) 首热门歌曲",
-            circularArtwork: true, showsAvatar: false
+            circularArtwork: true, showsAvatar: false, fullBleedArtwork: true
         ) {
             detailActions(artist)
         }
@@ -260,7 +261,7 @@ struct ArtistDetailView: View {
     }
 
     private var loadingHeader: some View {
-        MusicLibraryHeaderSkeleton(circularCover: true)
+        MusicLibraryHeaderSkeleton(circularCover: true, fullBleedArtwork: true)
     }
 }
 

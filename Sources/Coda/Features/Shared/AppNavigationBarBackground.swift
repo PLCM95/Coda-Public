@@ -174,10 +174,10 @@ private struct AppRootNavigationTitle: ViewModifier {
                     }
                 }
             }
-            // While the title shows under the bar, the bar draws nothing over
-            // it, like UIKit's large-title scroll edge; one API for every release.
-            .toolbarBackground(drawsTitle && !mainTitleHidden ? .hidden : .automatic,
-                               for: .navigationBar)
+            // On iOS 26+, keep `.automatic` so Liquid Glass soft scroll-edge blur
+            // covers the status bar and navigation bar smoothly. On older releases,
+            // keep the bar clear while the in-page title sits under it.
+            .modifier(TabRootToolbarBackground(hidesOnLegacy: drawsTitle && !mainTitleHidden))
             #else
             .navigationTitle(compactWindowLayout ? "" : title)
             .toolbar {
@@ -347,6 +347,19 @@ private final class NavigationGlassController: UIViewController {
                     end: CGPoint(x: 0, y: size.height), options: [])
             }
         }.resizableImage(withCapInsets: .zero, resizingMode: .stretch)
+    }
+}
+
+private struct TabRootToolbarBackground: ViewModifier {
+    let hidesOnLegacy: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.toolbarBackground(.automatic, for: .navigationBar)
+        } else {
+            content.toolbarBackground(hidesOnLegacy ? .hidden : .automatic, for: .navigationBar)
+        }
     }
 }
 

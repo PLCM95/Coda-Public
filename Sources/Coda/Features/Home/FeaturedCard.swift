@@ -55,22 +55,22 @@ struct FeaturedCard: View {
         .overlay(alignment: .topLeading) { mark }
         .foregroundStyle(.white)
         .frame(width: Self.width, height: Self.height)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.featured, style: .continuous))
         // No drawingGroup here: macOS draws a bitmap this large only inside the
         // scroll view's bounds, cutting the card where it slides under the sidebar.
         // Only the blurs are baked, as small bitmaps.
         .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.featured, style: .continuous)
                 .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
         }
         .background {
-            RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.featured, style: .continuous)
                 .fill(provider.palette[2])
                 // Its color must not fringe the card's antialiased edge.
                 .padding(1)
                 .shadow(color: .black.opacity(0.14), radius: 10, y: 5)
         }
-        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.featured, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(provider.name)，\(headline)，\(detail)")
     }

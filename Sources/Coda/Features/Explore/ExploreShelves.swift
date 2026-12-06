@@ -1,5 +1,28 @@
 import SwiftUI
 
+/// Dedicated Explore tab root: every enabled platform's charts and curated playlist shelves.
+struct ExploreView: View {
+    private var phoneLayout = PhonePageLayout()
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScenePreservingScrollView {
+            VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
+                AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
+                ExploreShelves()
+                    .pageHeaderTopPadding(8)
+                PlayerClearanceSpacer()
+            }
+            .pageHeaderTopPadding(phoneLayout.contentInset - 8)
+            .appTabRootTitleLift(pageTopPadding: phoneLayout.contentInset - 8)
+            .padding(.bottom, phoneLayout.contentInset - 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Theme.LikedMusic.background(colorScheme))
+        .appTabRootNavigationTitle(String(localized: "探索"))
+    }
+}
+
 /// The explore page's browse content: every enabled platform's charts, then one
 /// two-row cover shelf per playlist category with all platforms' playlists.
 struct ExploreShelves: View {

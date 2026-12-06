@@ -199,12 +199,16 @@ struct PlaylistDetailView: View {
             }
             .id("playlistTop")
         }
+        #if os(iOS)
+        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
+        #endif
         .loadingCrossfade(model.isLoading)
         .modifier(DetailArtworkBackground(artworkURL: displayedDetail?.coverURL))
         .musicLibraryNavigationTitle(displayedDetail?.name ?? String(localized: "歌单"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .modifier(PullToSearchModifier(enabled: usesPhoneHeader, text: $model.filter, prompt: String(localized: "在歌单中搜索")))
         #endif
     }
 
@@ -259,6 +263,8 @@ struct PlaylistDetailView: View {
                     context: .playlist(id: playlistID, name: detail.name),
                     playbackQueue: playable,
                     showsLikeButton: !isLikedPlaylist,
+                    showsAlbumSubtitle: !usesPhoneHeader,
+                    showsMoreMenu: true,
                     removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
                     onRemoved: { track in Task { await model.remove(track) } },
                     recommendationContext: recommendationContext,
@@ -317,7 +323,9 @@ struct PlaylistDetailView: View {
             subtitle: detail.creator?.nickname ?? provider.name,
             avatarURL: detail.creator?.avatarUrl,
             metadataText: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放",
-            filter: $model.filter, searchFocused: $searchFocused
+            filter: $model.filter, searchFocused: $searchFocused,
+            fullBleedArtwork: usesPhoneHeader,
+            showsInlineSearch: !usesPhoneHeader
         ) {
             detailActions(detail)
         }

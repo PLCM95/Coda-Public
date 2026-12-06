@@ -4516,5 +4516,46 @@ final class PlayerService: ObservableObject {
     private static var stateFileURL: URL {
         CodaDirectories.applicationSupport().appendingPathComponent("player-state.json")
     }
+
+    #if DEBUG
+    func configurePreviewIfNeeded() {
+        guard currentTrack == nil else { return }
+        let json = """
+        {
+            "id": 186016,
+            "name": "晴天",
+            "ar": [{"id": 6452, "name": "周杰伦"}],
+            "al": {
+                "id": 18905,
+                "name": "叶惠美",
+                "picUrl": "https://p2.music.126.net/9e2f3081639511936386538000/109951165560300513.jpg"
+            },
+            "dt": 269000,
+            "no": 3
+        }
+        """
+        guard let data = json.data(using: .utf8),
+              let sample = try? JSONDecoder().decode(Track.self, from: data) else { return }
+        queue = [sample]
+        currentIndex = 0
+        currentTrack = sample
+        duration = sample.duration
+        progress = 84
+        servedQuality = "SQ"
+        lyrics = ParsedLyrics(lines: [
+            LyricLine(id: 0, time: 28, text: "故事的小黄花"),
+            LyricLine(id: 1, time: 32, text: "从出生那年就飘着"),
+            LyricLine(id: 2, time: 36, text: "童年的荡秋千"),
+            LyricLine(id: 3, time: 40, text: "随记忆一直晃到现在"),
+            LyricLine(id: 4, time: 78, text: "为你翘课的那一天"),
+            LyricLine(id: 5, time: 82, text: "花落的那一天"),
+            LyricLine(id: 6, time: 86, text: "教室的那一间"),
+            LyricLine(id: 7, time: 90, text: "我怎么看不见"),
+            LyricLine(id: 8, time: 94, text: "消失的下雨天"),
+            LyricLine(id: 9, time: 98, text: "我好想再淋一遍")
+        ])
+        updateLyricsCursor(at: progress)
+    }
+    #endif
 }
 #endif

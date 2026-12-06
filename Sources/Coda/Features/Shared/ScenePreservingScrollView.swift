@@ -68,7 +68,8 @@ struct ScenePreservingScrollView<Content: View>: View {
                 #endif
         }
         #if os(iOS)
-        .padding(.vertical, -fingerTouchClearance)
+        .modifier(FingerTouchClearancePadding(clearance: fingerTouchClearance))
+        .modifier(TopScrollEdgeGlass(enabled: isPrimaryContent && axes.contains(.vertical)))
         .modifier(IPadScrollOverflow(enabled: allowsChromeOverflow))
         #elseif os(macOS)
         .modifier(DesktopScrollOverflow(enabled: mainColumnGeometry != nil && !compactWindowLayout))
@@ -94,6 +95,39 @@ private struct DesktopScrollOverflow: ViewModifier {
 #endif
 
 #if os(iOS)
+/// Only wrap horizontal iOS 16 scroll views in negative padding; wrapping a
+/// vertical `ScrollView` in `.padding(.vertical, 0)` prevents it from extending
+/// behind the top safe area for iOS 26 Liquid Glass scroll-edge blur.
+private struct FingerTouchClearancePadding: ViewModifier {
+    let clearance: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if clearance > 0 {
+            content.padding(.vertical, -clearance)
+        } else {
+            content
+        }
+    }
+}
+
+private struct TopScrollEdgeGlass: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), enabled {
+            content.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
 private struct IPadScrollOverflow: ViewModifier {
     let enabled: Bool
 

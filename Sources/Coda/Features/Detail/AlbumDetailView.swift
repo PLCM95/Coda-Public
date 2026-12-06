@@ -101,7 +101,11 @@ struct AlbumDetailView: View {
                                     scrollsHorizontally: !usesPlaylistStyle,
                                     showsHorizontalPanel: !usesPlaylistStyle,
                                     source: .album(albumID),
-                                              context: album.map { .album(id: albumID, name: $0.name) })
+                                    context: album.map { .album(id: albumID, name: $0.name) },
+                                    style: .albumTrack,
+                                    showsAlbumSubtitle: false,
+                                    showsMoreMenu: true,
+                                    omittedArtistName: album?.artist?.name)
                 }
                 VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                     if !otherAlbums.isEmpty {
@@ -124,11 +128,16 @@ struct AlbumDetailView: View {
                 }
             }
         }
+        #if os(iOS)
+        .ignoresSafeArea(edges: usesPlaylistStyle ? .top : [])
+        #endif
         .loadingCrossfade(album == nil && isLoading)
         .musicLibraryArtworkBackground(album?.picUrl)
         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(PullToSearchModifier(enabled: usesPlaylistStyle, text: $filter, prompt: String(localized: "在专辑中搜索")))
         #endif
     }
 
@@ -203,7 +212,9 @@ struct AlbumDetailView: View {
             avatarURL: album.artist?.picUrl,
             metadataText: album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)",
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "在专辑中搜索")
+            searchPlaceholder: String(localized: "在专辑中搜索"),
+            fullBleedArtwork: usesPlaylistStyle,
+            showsInlineSearch: !usesPlaylistStyle
         ) {
             PlaylistPrimaryActions(
                 isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,

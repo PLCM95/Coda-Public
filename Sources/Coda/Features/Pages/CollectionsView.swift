@@ -258,7 +258,7 @@ struct CollectionsView: View {
                 let item = page.version(of: album)
                 Button { open(album.id) } label: {
                     AlbumWallCard(album: item, fallbackCover: album.shown.picUrl, providers: album.providers,
-                                  cornerRadius: phoneLayout.isEnabled ? 16 : Theme.Radius.cover)
+                                  cornerRadius: Theme.Radius.cover)
                 }
                 .buttonStyle(.interactiveCard)
                 .contextMenu {

@@ -89,10 +89,6 @@ private struct AggregateFeaturedRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-            Text("专属精选推荐")
-                .font(Theme.Typography.sectionTitle.bold())
-                .accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, phoneLayout.contentInset)
             HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
                                        pageSize: 10, horizontalInset: phoneLayout.contentInset,
                                        spacing: Theme.Spacing.control) { visibleCount in
@@ -326,7 +322,7 @@ private struct AggregateSectionView: View {
                 NavigationLink(value: Destination.album(album.id)) {
                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
                                   subtitle: album.artistName, size: HomeLayout.coverSize,
-                                  cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
+                                  cornerRadius: HomeLayout.coverCornerRadius)
                 }
                 .buttonStyle(.interactiveCard)
             }

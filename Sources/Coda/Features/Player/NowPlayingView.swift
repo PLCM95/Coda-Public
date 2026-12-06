@@ -317,13 +317,15 @@ struct NowPlayingView: View {
             #else
             artworkView(size: 72, cornerRadius: 12)
             #endif
+            let actionsWidth: CGFloat = player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small
             NowPlayingTrackInfoRow(
                 onOpenDestination: openTrackDestination,
                 largeMetadata: true,
                 usesPortraitHeaderSizing: true,
                 movesMoreToDeviceRow: true,
                 showsMoreBesideFavorite: true,
-                metadataWidth: max(0, width - 72 - 12 - (player.currentTrack == nil ? 0 : 132 + 3 * Theme.Spacing.small)),
+                showsAddToPlaylist: false,
+                metadataWidth: max(0, width - 72 - 12 - actionsWidth),
                 onAddToPlaylist: togglePlaylistPanel
             )
             .frame(maxWidth: .infinity)
@@ -897,6 +899,7 @@ struct NowPlayingView: View {
                 NowPlayingTrackInfoRow(onOpenDestination: openTrackDestination,
                                        largeMetadata: true, movesMoreToDeviceRow: true,
                                        showsMoreBesideFavorite: true,
+                                       metadataLineSpacing: 1,
                                        onAddToPlaylist: togglePlaylistPanel)
                     .frame(width: coverSize, height: iPadMetadataHeight)
                     .offset(y: -rowBottomInset)
@@ -1438,9 +1441,11 @@ private struct NowPlayingTrackInfoRow: View {
     var usesPortraitHeaderSizing = false
     var movesMoreToDeviceRow = false
     var showsMoreBesideFavorite = false
+    var showsAddToPlaylist = true
     var metadataWidth: CGFloat? = nil
     /// Split player: metadata text follows the cover scale (Dynamic Type included).
     var metadataScale: CGFloat? = nil
+    var metadataLineSpacing: CGFloat? = nil
     var onAddToPlaylist: (() -> Void)? = nil
 
     private var titleFont: Font {
@@ -1474,7 +1479,7 @@ private struct NowPlayingTrackInfoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if let track = player.currentTrack {
-                        if movesMoreToDeviceRow {
+                        if movesMoreToDeviceRow && showsAddToPlaylist {
                             addToPlaylistButton(for: track)
                         }
                         favoriteButton(for: track)
@@ -1496,7 +1501,7 @@ private struct NowPlayingTrackInfoRow: View {
         alignment: HorizontalAlignment,
         textAlignment: TextAlignment
     ) -> some View {
-        VStack(alignment: alignment, spacing: usesPortraitHeaderSizing ? 2 : Theme.Spacing.tight) {
+        VStack(alignment: alignment, spacing: metadataLineSpacing ?? (usesPortraitHeaderSizing ? 2 : Theme.Spacing.tight)) {
             HStack(spacing: 6) {
                 Text(player.currentTrack?.name ?? "")
                     .font(titleFont)
@@ -2171,5 +2176,30 @@ private struct DesktopPlayerHandle: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { close() }
     }
+}
+#endif
+
+#if DEBUG
+#Preview("正在播放") {
+    let player = PlayerService.shared
+    let _ = player.configurePreviewIfNeeded()
+    #if os(macOS)
+    NowPlayingView(onOpenDestination: { _ in }, backgroundColorScheme: .dark)
+        .environmentObject(player)
+        .environmentObject(AccountStore.shared)
+        .environmentObject(SettingsManager.shared)
+        .environmentObject(ToastCenter.shared)
+        .environmentObject(NowPlayingArtworkStore())
+        .tint(Theme.accent)
+        .frame(width: 1000, height: 680)
+    #else
+    NowPlayingView(onOpenDestination: { _ in }, backgroundColorScheme: .dark)
+        .environmentObject(player)
+        .environmentObject(AccountStore.shared)
+        .environmentObject(SettingsManager.shared)
+        .environmentObject(ToastCenter.shared)
+        .environmentObject(NowPlayingArtworkStore())
+        .tint(Theme.accent)
+    #endif
 }
 #endif

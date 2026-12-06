@@ -16,6 +16,8 @@ struct PlaylistHeader<Actions: View>: View {
     @Binding var searchFocused: Bool
     var searchPlaceholder: String = String(localized: "在歌单中搜索")
     var isLoading = false
+    var fullBleedArtwork = false
+    var showsInlineSearch = true
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
@@ -28,17 +30,20 @@ struct PlaylistHeader<Actions: View>: View {
                                      isLoading: isLoading, actions: actions)
             } else {
                 VStack(spacing: 0) {
-                    // Search is static page chrome. Keep its actual geometry rather
-                    // than presenting it as the first, cover-like skeleton block.
-                    PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
-                                          placeholder: searchPlaceholder)
-                        .disabled(isLoading)
-                    .padding(.horizontal, phoneLayout.contentInset)
-                    .padding(.top, Theme.Spacing.small)
+                    if showsInlineSearch {
+                        // Search is static page chrome. Keep its actual geometry rather
+                        // than presenting it as the first, cover-like skeleton block.
+                        PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
+                                              placeholder: searchPlaceholder)
+                            .disabled(isLoading)
+                            .padding(.horizontal, phoneLayout.contentInset)
+                            .padding(.top, Theme.Spacing.small)
+                    }
 
                     PlaylistDetailHero(artworkURL: artworkURL, title: title,
                                            subtitle: subtitle, avatarURL: avatarURL,
                                            metadataText: metadataText, isLoading: isLoading,
+                                           fullBleedArtwork: fullBleedArtwork,
                                            bottomPadding: 0, actions: actions)
                 }
             }
@@ -85,6 +90,7 @@ struct PlaylistDetailHero<Actions: View>: View {
     var circularArtwork = false
     var showsAvatar = true
     var isLoading = false
+    var fullBleedArtwork = false
     var bottomPadding: CGFloat = Theme.Spacing.small
     @ViewBuilder var actions: () -> Actions
 
@@ -99,9 +105,138 @@ struct PlaylistDetailHero<Actions: View>: View {
                                  subtitle: subtitle, avatarURL: avatarURL,
                                  metadataText: metadataText, circularArtwork: circularArtwork,
                                  showsAvatar: showsAvatar, isLoading: isLoading, actions: actions)
+        } else if fullBleedArtwork {
+            fullBleedPhoneHero
         } else {
             phoneHero
         }
+    }
+
+    private var fullBleedPhoneHero: some View {
+        let width = max(availableWidth, 1)
+        let heroHeight = max(width * 1.26, 480)
+        return ZStack(alignment: .bottom) {
+            GeometryReader { geo in
+                // Pin the cover's top edge to the top of the screen when pulling down
+                // or when the pull-to-reveal search bar pushes scroll content downward.
+                let pullDown = max(0, geo.frame(in: .global).minY)
+                let stretchedHeight = heroHeight + pullDown
+                Group {
+                    if isLoading {
+                        SkeletonView(cornerRadius: 0)
+                    } else {
+                        CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
+                            .scaledToFill()
+                    }
+                }
+                .frame(width: width, height: stretchedHeight)
+                .clipped()
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black, location: 0.48),
+                            .init(color: .black.opacity(0.62), location: 0.72),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .overlay(alignment: .top) {
+                    LinearGradient(
+                        colors: [.black.opacity(0.26), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 110)
+                }
+                .offset(y: -pullDown)
+            }
+            .frame(width: width, height: heroHeight)
+            .accessibilityHidden(true)
+
+            VStack(spacing: 0) {
+                heroTitleBlock
+                heroSubtitleBlock
+                heroMetadataBlock
+                actions()
+                    .padding(.top, Theme.Spacing.component)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, bottomPadding)
+        }
+        .frame(maxWidth: .infinity)
+        .background {
+            GeometryReader { geometry in
+                Color.clear
+                    .onAppear { availableWidth = geometry.size.width }
+                    .onChange(of: geometry.size.width) { availableWidth = $0 }
+            }
+        }
+    }
+
+    private var heroTitleBlock: some View {
+        Group {
+            if isLoading {
+                SkeletonView(cornerRadius: 4)
+                    .frame(width: min(availableWidth - 48, 220), height: titleLineHeight)
+            } else {
+                Text(title)
+                    .font(Theme.Typography.detailTitle)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .accessibilityAddTraits(.isHeader)
+            }
+        }
+        .padding(.top, Theme.Spacing.page)
+        .padding(.horizontal, phoneLayout.contentInset)
+    }
+
+    private var heroSubtitleBlock: some View {
+        HStack(spacing: Theme.Spacing.small) {
+            if showsAvatar {
+                Group {
+                    if isLoading {
+                        SkeletonView(cornerRadius: 12)
+                    } else {
+                        CachedAsyncImage(url: avatarURL?.resizedImageURL(80), animated: false) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .resizable()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(width: 24, height: 24)
+                .clipShape(Circle())
+                .accessibilityHidden(true)
+            }
+            if isLoading {
+                SkeletonView(cornerRadius: 4).frame(width: 112, height: subtitleLineHeight)
+            } else {
+                Text(subtitle)
+                    .font(Theme.Typography.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.top, Theme.Spacing.small)
+        .padding(.horizontal, phoneLayout.contentInset)
+    }
+
+    private var heroMetadataBlock: some View {
+        Group {
+            if isLoading {
+                SkeletonView(cornerRadius: 4).frame(width: 180, height: metadataLineHeight)
+            } else {
+                Text(metadataText)
+                    .font(Theme.Typography.secondary.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .padding(.top, Theme.Spacing.small)
+        .padding(.horizontal, phoneLayout.contentInset)
     }
 
     private var phoneHero: some View {
@@ -110,62 +245,9 @@ struct PlaylistDetailHero<Actions: View>: View {
                 .shadow(color: .black.opacity(0.18), radius: 18, y: 10)
                 .accessibilityHidden(true)
 
-            Group {
-                if isLoading {
-                    SkeletonView(cornerRadius: 4)
-                        .frame(width: min(availableWidth - 48, 220), height: titleLineHeight)
-                } else {
-                    Text(title)
-                        .font(Theme.Typography.detailTitle)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .accessibilityAddTraits(.isHeader)
-                }
-            }
-            .padding(.top, Theme.Spacing.page)
-            .padding(.horizontal, phoneLayout.contentInset)
-
-            HStack(spacing: Theme.Spacing.small) {
-                if showsAvatar {
-                    Group {
-                        if isLoading {
-                            SkeletonView(cornerRadius: 12)
-                        } else {
-                            CachedAsyncImage(url: avatarURL?.resizedImageURL(80), animated: false) {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .resizable()
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .frame(width: 24, height: 24)
-                    .clipShape(Circle())
-                    .accessibilityHidden(true)
-                }
-                if isLoading {
-                    SkeletonView(cornerRadius: 4).frame(width: 112, height: subtitleLineHeight)
-                } else {
-                    Text(subtitle)
-                        .font(Theme.Typography.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.top, Theme.Spacing.small)
-            .padding(.horizontal, phoneLayout.contentInset)
-
-            Group {
-                if isLoading {
-                    SkeletonView(cornerRadius: 4).frame(width: 180, height: metadataLineHeight)
-                } else {
-                    Text(metadataText)
-                        .font(Theme.Typography.secondary.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-            }
-            .padding(.top, Theme.Spacing.small)
-            .padding(.horizontal, phoneLayout.contentInset)
+            heroTitleBlock
+            heroSubtitleBlock
+            heroMetadataBlock
 
             actions()
                 .padding(.top, Theme.Spacing.component)
@@ -212,6 +294,8 @@ private struct IPadDetailHeader<Actions: View>: View {
     var searchFocused: Binding<Bool>? = nil
     var searchPlaceholder: String = String(localized: "在歌单中搜索")
     var isLoading = false
+    var fullBleedArtwork = false
+    var showsInlineSearch = true
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
@@ -407,3 +491,22 @@ struct MusicLibraryActionSkeleton: View {
         .padding(.horizontal, usesWideDetailHeader ? 0 : phoneLayout.contentInset)
     }
 }
+
+#if os(iOS)
+/// Attaches a native navigation-bar search field that stays hidden at rest and
+/// appears when the user pulls down, keeping full-bleed detail covers unobstructed.
+struct PullToSearchModifier: ViewModifier {
+    let enabled: Bool
+    @Binding var text: String
+    let prompt: String
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.searchable(text: $text, placement: .navigationBarDrawer(displayMode: .automatic), prompt: prompt)
+        } else {
+            content
+        }
+    }
+}
+#endif

@@ -70,7 +70,7 @@ struct PlaylistCoverCard: View {
         CoverCardBody(coverURL: playlist.coverURL?.resizedImageURL(384),
                       playlistID: playlist.id, title: playlist.name, subtitle: subtitle,
                       playCount: playlist.playCount, size: size, cornerRadius: cornerRadius,
-                      reservesTitleSpace: true, badge: badge, onPlay: onPlay)
+                      badge: badge, onPlay: onPlay)
     }
 }
 
