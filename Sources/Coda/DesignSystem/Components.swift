@@ -449,19 +449,18 @@ struct PlayerArtworkFrame: ViewModifier {
     }
 }
 
-/// Lucide star for available subscriptions; native checkmark when selected.
+/// Outline star for available subscriptions; filled star when selected.
 struct CollectionStarIcon: View {
     let isSelected: Bool
 
     var body: some View {
         if isSelected {
-            Image(systemName: "checkmark")
+            Image(systemName: "star.fill")
         } else {
             Image("CollectionStar")
                 .resizable()
                 .scaledToFit()
                 .frame(width: 24, height: 24)
-
         }
     }
 }

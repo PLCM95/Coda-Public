@@ -222,7 +222,7 @@ final class AggregateMode: ObservableObject {
                 let uid = Int(userID) ?? 0
                 let playlists = try await NeteaseAPI.userPlaylists(uid: uid)
                 guard accepts(ticket, gate, provider, userID) else { return }
-                libraries[provider]?.playlists = playlists
+                libraries[provider]?.playlists = playlists.map(PlatformMusicAPI.shared.applyingLikedCover)
                 account.objectWillChange.send()
                 let liked: [Int]
                 if provider == .netease || provider == .qq {
@@ -232,7 +232,14 @@ final class AggregateMode: ObservableObject {
                 } else { liked = [] }
                 guard accepts(ticket, gate, provider, userID) else { return }
                 if pendingLikes.isEmpty { libraries[provider]?.likedIDs = Set(liked) }
-                if provider != .netease, let current = libraries[provider]?.playlists {
+                if provider == .netease,
+                   let list = playlists.first(where: \.isLikedSongsList),
+                   let firstID = liked.first,
+                   PlatformMusicAPI.shared.likedCover(for: list.id) == nil,
+                   let firstTrack = (try? await NeteaseAPI.songDetails(ids: [firstID]))?.songs.first {
+                    PlatformMusicAPI.shared.rememberLikedCover(id: list.id, firstTrack: firstTrack)
+                }
+                if let current = libraries[provider]?.playlists {
                     let covered = current.map(PlatformMusicAPI.shared.applyingLikedCover)
                     if covered != current { libraries[provider]?.playlists = covered }
                 }
@@ -263,7 +270,10 @@ final class AggregateMode: ObservableObject {
 
     func isCreated(_ playlist: PlaylistSummary, on provider: MusicProvider) -> Bool {
         if provider == account.provider {
-            return playlist.id == account.likedSongsPlaylist?.id || account.createdPlaylists.contains { $0.id == playlist.id }
+            if playlist.id == account.likedSongsPlaylist?.id || playlist.isLikedSongsList { return true }
+            if account.provider == .qishui { return !playlist.subscribed }
+            guard let uid = account.profile?.userId else { return false }
+            return playlist.creator?.userId == uid
         }
         if playlist.isLikedSongsList { return true }
         if playlist.subscribed { return false }

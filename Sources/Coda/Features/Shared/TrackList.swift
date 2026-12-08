@@ -366,9 +366,6 @@ struct TrackRow: View {
         if isCompact {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
                 .frame(width: artworkSize, height: artworkSize)
-                #if os(iOS)
-                .compositingGroup()
-                #endif
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
         } else {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false)
@@ -698,10 +695,16 @@ struct TrackRow: View {
 /// happened.
 struct PlayingIndicator: View {
     var animating: Bool
-    var color: Color = Theme.accent
+    var color: Color
+    @Environment(\.isMainTabVisible) private var isMainTabVisible
+
+    init(animating: Bool, color: Color = Theme.accent) {
+        self.animating = animating
+        self.color = color
+    }
 
     var body: some View {
-        SpectrumBars(animating: animating, color: color)
+        SpectrumBars(animating: animating && isMainTabVisible, color: color)
             .frame(width: SpectrumBarsView.width, height: SpectrumBarsView.maxHeight)
     }
 }
@@ -744,11 +747,13 @@ final class SpectrumBarsView: PlatformView {
     private var bars: [CALayer] = []
     private var timer: Timer?
     private var startedAt = CACurrentMediaTime()
+    private let spectrumConsumerID = UUID()
+    private var visibilitySubscription: AnyCancellable?
 
     var animating = false {
         didSet {
             guard animating != oldValue else { return }
-            animating ? start() : stop()
+            updateRunningState()
         }
     }
 
@@ -758,12 +763,22 @@ final class SpectrumBarsView: PlatformView {
         wantsLayer = true
         #endif
         buildBars(color: color)
+        visibilitySubscription = MainWindowVisibility.shared.$isVisible
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateRunningState() }
+            }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
+    }
 
     /// `NSView.layer` is optional; `UIView.layer` is not.
     private var hostLayer: CALayer? { layer }
@@ -789,10 +804,18 @@ final class SpectrumBarsView: PlatformView {
         super.layout()
         positionBars()
     }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateRunningState()
+    }
     #else
     override func layoutSubviews() {
         super.layoutSubviews()
         positionBars()
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateRunningState()
     }
     #endif
 
@@ -804,9 +827,19 @@ final class SpectrumBarsView: PlatformView {
         }
     }
 
+    private func updateRunningState() {
+        let shouldRun = animating && window != nil && MainWindowVisibility.shared.isVisible
+        if shouldRun {
+            start()
+        } else {
+            stop()
+        }
+    }
+
     private func start() {
         guard timer == nil else { return }
         startedAt = CACurrentMediaTime()
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: true)
         // Common mode so the bars keep moving while a list is being scrolled.
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -816,6 +849,8 @@ final class SpectrumBarsView: PlatformView {
     }
 
     private func stop() {
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
+        guard timer != nil else { return }
         timer?.invalidate()
         timer = nil
         apply(scaleForAll: Self.minHeight / Self.maxHeight)
@@ -921,6 +956,9 @@ struct TrackListView: View {
     // Playback state belongs to TrackRow; the list only starts playback.
     private let player = PlayerService.shared
     var libraryLayout = MusicLibraryTrackLayout()
+    #if os(iOS)
+    private static let bodyFontMetrics = UIFontMetrics(forTextStyle: .body)
+    #endif
 
     private var showsColumnSeparator: Bool {
         libraryLayout.usesPanel && (style == .likedMusic || style == .albumTrack) && columns == 2 && tracks.count > 1
@@ -968,9 +1006,32 @@ struct TrackListView: View {
         }
     }
 
+    private struct IndexedRowID: Hashable {
+        let custom: String?
+        let trackID: Int
+    }
+
+    private struct LazyIndexedRows: RandomAccessCollection {
+        struct Element: Identifiable {
+            let index: Int
+            let id: IndexedRowID
+        }
+        let tracks: [Track]
+        let rowIDs: [String]?
+        let range: Range<Int>
+        var startIndex: Int { range.lowerBound }
+        var endIndex: Int { range.upperBound }
+        subscript(position: Int) -> Element {
+            if let custom = rowIDs?[position] {
+                return Element(index: position, id: IndexedRowID(custom: custom, trackID: 0))
+            }
+            return Element(index: position, id: IndexedRowID(custom: nil, trackID: tracks[position].id))
+        }
+    }
+
     private func rows(in range: Range<Int>) -> some View {
-        ForEach(range.map { (index: $0, id: rowIDs?[$0] ?? String(tracks[$0].id)) }, id: \.id) { index, _ in
-            row(at: index)
+        ForEach(LazyIndexedRows(tracks: tracks, rowIDs: rowIDs, range: range)) { element in
+            row(at: element.index)
         }
     }
 
@@ -1036,7 +1097,7 @@ struct TrackListView: View {
             return Theme.Layout.trackRowHorizontalInset + 28 + Theme.Spacing.control
         }
         #if os(iOS)
-        return Theme.Layout.trackRowHorizontalInset + Theme.Layout.trackArtworkSize * UIFontMetrics(forTextStyle: .body).scaledValue(for: 1) + Theme.Spacing.control
+        return Theme.Layout.trackRowHorizontalInset + Theme.Layout.trackArtworkSize * Self.bodyFontMetrics.scaledValue(for: 1) + Theme.Spacing.control
         #else
         return 10 + 48 + 12
         #endif

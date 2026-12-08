@@ -796,7 +796,15 @@ private struct CoverRotationBackdrop: UIViewControllerRepresentable {
 
 public struct IOSMainWindow: View {
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var player = PlayerService.shared
+    // Observe only chrome flags (`hasCurrentTrack`, `showNowPlaying`) on the
+    // root window so buffering, duration, quality, queue and lyrics updates do
+    // not re-evaluate all mounted tabs or rebuild the iOS 16–17 player cover.
+    @ObservedObject private var playerChrome = PlayerChromeState.shared
+    private var player: PlayerService { PlayerService.shared }
+    private var showNowPlayingBinding: Binding<Bool> {
+        Binding(get: { PlayerService.shared.showNowPlaying },
+                set: { PlayerService.shared.showNowPlaying = $0 })
+    }
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
     @StateObject private var toasts = ToastCenter.shared
@@ -854,8 +862,8 @@ public struct IOSMainWindow: View {
     public var body: some View {
         presentationRoot
             .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
-            .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !player.showNowPlaying))
-            .modifier(MeteredDownloadAlert(enabled: !player.showNowPlaying))
+            .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !playerChrome.showNowPlaying))
+            .modifier(MeteredDownloadAlert(enabled: !playerChrome.showNowPlaying))
             .environmentObject(player)
             .environmentObject(account)
         .onChange(of: account.sessionRevision) { _ in
@@ -873,7 +881,7 @@ public struct IOSMainWindow: View {
             .environment(\.openLogin, { showLogin = true })
             .environment(\.openDestination, openDestination)
             .modifier(PlaybackLifecycle())
-            .modifier(ScreenAwake(enabled: settings.keepNowPlayingAwake && player.showNowPlaying))
+            .modifier(ScreenAwake(enabled: settings.keepNowPlayingAwake && playerChrome.showNowPlaying))
             .task {
                 // Prepare independently of authentication/download setup and page transitions.
                 _ = await ArtworkFlowRenderer.prepared()
@@ -899,20 +907,20 @@ public struct IOSMainWindow: View {
             .modifier(FirstLaunchOnboarding())
             .overlay(alignment: .top) {
                 VStack(spacing: 8) {
-                    if !player.showNowPlaying, let toast = toasts.current {
+                    if !playerChrome.showNowPlaying, let toast = toasts.current {
                         ToastView(toast: toast)
                             .frame(maxWidth: 460)
                             .padding(.horizontal, 16)
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
-                    if !player.hasCurrentTrack {
+                    if !playerChrome.hasCurrentTrack {
                         PlaybackHandoffBanner()
                     }
                 }
                 .padding(.top, 8)
             }
             .animation(.spring(duration: 0.3), value: toasts.current)
-            .animation(.spring(duration: 0.35), value: player.hasCurrentTrack)
+            .animation(.spring(duration: 0.35), value: playerChrome.hasCurrentTrack)
     }
 
     /// The player loads its own artwork; the shared copy serves the ambient background.
@@ -932,7 +940,7 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     private var zoomNowPlayingRoot: some View {
         appContent
-            .fullScreenCover(isPresented: $player.showNowPlaying, onDismiss: finishPlayerDismissal) {
+            .fullScreenCover(isPresented: showNowPlayingBinding, onDismiss: finishPlayerDismissal) {
                 systemNowPlayingPresentation
                     .navigationTransition(
                         .zoom(
@@ -960,7 +968,7 @@ public struct IOSMainWindow: View {
     private var coverNowPlayingRoot: some View {
         appContent
             .background(
-                OverFullScreenCover(isPresented: $player.showNowPlaying, onDismiss: finishPlayerDismissal) {
+                OverFullScreenCover(isPresented: showNowPlayingBinding, onDismiss: finishPlayerDismissal) {
                     systemNowPlayingPresentation
                         .transaction { transaction in
                             guard CoverRotation.isActive else { return }
@@ -1010,7 +1018,9 @@ public struct IOSMainWindow: View {
                 LegacyIPadRoot(path: $iPadPath)
             }
         } else {
+            let activeCoverFlow = PhoneCoverFlow.Page(tab: selectedTab, path: binding(for: selectedTab).wrappedValue) != nil
             tabInterface
+                .environment(\.isMainTabVisible, !activeCoverFlow && !playerChrome.showNowPlaying)
                 .overlay {
                     let path = binding(for: selectedTab)
                     Group {
@@ -1062,7 +1072,7 @@ public struct IOSMainWindow: View {
         showsDismissIndicator: Bool = true
     ) -> some View {
         IOSNowPlayingPresentation(
-            isPresented: $player.showNowPlaying,
+            isPresented: showNowPlayingBinding,
             showsDismissIndicator: showsDismissIndicator,
             deferDismissCompletion: { pendingPlayerDestination = $0 }
         ) {
@@ -1125,12 +1135,15 @@ public struct IOSMainWindow: View {
                     Text("音乐库")
                 } icon: {
                     Image(uiImage: LibraryStackIcon.tabBarImage)
+                        .renderingMode(.template)
                 }
             }
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 tabStack(.search) { SearchView(query: "").id(account.sessionRevision) }
             }
         }
+        .tint(Theme.accent)
+        .accentColor(Theme.accent)
         // A tap on the bar goes through `tabSelection`, so it still pushes the pages;
         // changes made from code (the landscape bar, Cover Flow) are mirrored back.
         .onChange(of: nativeTab) { tab in
@@ -1366,15 +1379,18 @@ public struct IOSMainWindow: View {
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         let isShown = pagerTab == tab
+        let isTabOnScreen = isShown || leavingTab == tab
+        let activeCoverFlow = PhoneCoverFlow.Page(tab: selectedTab, path: binding(for: selectedTab).wrappedValue) != nil
         let side: CGFloat = Self.order(of: tab) < Self.order(of: pagerTab) ? -1 : 1
         content()
+            .environment(\.isMainTabVisible, isTabOnScreen && !activeCoverFlow && !playerChrome.showNowPlaying)
             // Pages keep their last rows clear of the landscape bar.
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isPhoneLandscape { Color.clear.frame(height: LandscapeChromeBar.height) }
             }
             .offset(x: isShown ? 0 : side * width)
             // A tab passing behind the two in motion stays out of sight.
-            .opacity(isShown || leavingTab == tab ? 1 : 0)
+            .opacity(isTabOnScreen ? 1 : 0)
             .allowsHitTesting(selectedTab == tab)
             .zIndex(isShown ? 1 : 0)
     }
@@ -1630,12 +1646,14 @@ private struct NativeTabBarVisibility: UIViewRepresentable {
     func makeUIView(context: Context) -> Probe { Probe() }
 
     func updateUIView(_ probe: Probe, context: Context) {
+        guard probe.hidesBar != hidesBar || !probe.didApplyOnce else { return }
         probe.hidesBar = hidesBar
         probe.apply()
     }
 
     final class Probe: UIView {
         var hidesBar = false
+        var didApplyOnce = false
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -1645,6 +1663,17 @@ private struct NativeTabBarVisibility: UIViewRepresentable {
         func apply() {
             guard let root = window?.rootViewController,
                   let tabs = Self.tabBarController(in: root) else { return }
+            didApplyOnce = true
+            let accent = UIColor(Theme.accent)
+            if tabs.tabBar.tintColor != accent {
+                tabs.tabBar.tintColor = accent
+            }
+            if tabs.view.tintColor != accent {
+                tabs.view.tintColor = accent
+            }
+            if let window, window.tintColor != accent {
+                window.tintColor = accent
+            }
             if tabs.tabBarMinimizeBehavior != .onScrollDown {
                 tabs.tabBarMinimizeBehavior = .onScrollDown
             }
@@ -1691,17 +1720,26 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
 private struct IOSMiniPlayerAccessory: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
     let transitionNamespace: Namespace.ID
+    /// Preserve the last resolved placement across transient `nil` intervals
+    /// (such as dismissing the Now Playing zoom transition or expanding the
+    /// tab bar), so the artist line does not disappear and reappear a second
+    /// later and the tab bar does not relayout-flash.
+    @State private var lastKnownInline = false
 
     var body: some View {
         IOSMiniPlayerBar(presentation: presentation)
             .nowPlayingTransitionSource(in: transitionNamespace)
+            .onAppear {
+                if let placement { lastKnownInline = placement == .inline }
+            }
+            .onChange(of: placement) { next in
+                if let next { lastKnownInline = next == .inline }
+            }
     }
 
     private var presentation: IOSMiniPlayerBar.Presentation {
-        let placementIsInline = placement.map { $0 == .inline }
-        return NowPlayingPresentationMetrics.shouldUseInlineMiniPlayerLayout(
-            placementIsInline: placementIsInline
-        ) ? .inlineAccessory : .bottomAccessory
+        let isInline = placement.map { $0 == .inline } ?? lastKnownInline
+        return isInline ? .inlineAccessory : .bottomAccessory
     }
 }
 #endif

@@ -76,10 +76,18 @@ struct NowPlayingView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     #endif
     @State private var showLyricsOnMobile = false
-    private enum IPadPanel { case lyrics, queue, comments }
-    @State private var iPadPanel: IPadPanel = .lyrics
+    private enum IPadPanel: String { case lyrics, queue, comments }
+    @AppStorage("player.activePanel") private var iPadPanelRaw: String = IPadPanel.lyrics.rawValue
+    private var iPadPanel: IPadPanel {
+        get { IPadPanel(rawValue: iPadPanelRaw) ?? .lyrics }
+        nonmutating set { iPadPanelRaw = newValue.rawValue }
+    }
     @State private var iPadComments: SongCommentsStore?
     @State private var playlistTrack: Track?
+
+    #if os(iOS)
+    private static let portraitMiniArtworkSize: CGFloat = 48
+    #endif
 
     var body: some View {
         GeometryReader { geo in
@@ -137,6 +145,11 @@ struct NowPlayingView: View {
             await player.loadCurrentLyricsIfNeeded()
         }
         #endif
+        .onAppear {
+            if iPadPanel == .comments, let track = player.currentTrack, iPadComments?.trackID != track.id {
+                iPadComments = SongCommentsStore(trackID: track.id)
+            }
+        }
         .onChange(of: player.currentTrack?.id) { _ in
             if playlistTrack != nil { playlistTrack = player.currentTrack }
             iPadComments = iPadPanel == .comments
@@ -220,7 +233,12 @@ struct NowPlayingView: View {
         let image = await ImageCache.shared.image(for: url) { preview in
             applyArtwork(preview, for: url, cacheKey: urlString)
         }
-        if let image { applyArtwork(image, for: url, cacheKey: urlString) }
+        if let image {
+            let extracted = await ArtworkPalette.extractAsync(from: image, cacheKey: urlString)
+            guard !Task.isCancelled, currentArtworkURL == url else { return }
+            loadedArtwork.finish(image, for: url)
+            loadedArtworkColors = extracted
+        }
     }
 
     private func applyArtwork(_ image: PlatformImage, for url: URL, cacheKey: String) {
@@ -311,26 +329,32 @@ struct NowPlayingView: View {
     }
 
     private func singleColumnTrackHeader(width: CGFloat) -> some View {
-        HStack(spacing: 12) {
+        #if os(iOS)
+        let artworkSize = Self.portraitMiniArtworkSize
+        #else
+        let artworkSize: CGFloat = 72
+        #endif
+        return HStack(alignment: .center, spacing: Theme.Spacing.control) {
             #if os(iOS)
-            portraitArtworkLink(size: 72, expanded: false)
+            portraitArtworkLink(size: artworkSize, expanded: false)
             #else
-            artworkView(size: 72, cornerRadius: 12)
+            artworkView(size: artworkSize, cornerRadius: 12)
             #endif
             let actionsWidth: CGFloat = player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small
             NowPlayingTrackInfoRow(
                 onOpenDestination: openTrackDestination,
                 largeMetadata: true,
                 usesPortraitHeaderSizing: true,
+                usesQueueRowSizing: true,
                 movesMoreToDeviceRow: true,
                 showsMoreBesideFavorite: true,
-                metadataWidth: max(0, width - 72 - 12 - actionsWidth),
+                metadataWidth: max(0, width - artworkSize - Theme.Spacing.control - actionsWidth),
                 onAddToPlaylist: togglePlaylistPanel
             )
             .frame(maxWidth: .infinity)
         }
         .frame(width: width)
-        .frame(minHeight: max(72, iPadMetadataHeight))
+        .frame(minHeight: artworkSize)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -506,7 +530,10 @@ struct NowPlayingView: View {
         .onChange(of: contentPage) { page in
             if !showsArtwork { portraitPageBehindArtwork = page }
         }
-        .onAppear { portraitArtworkWasShown = showsArtwork }
+        .onAppear {
+            portraitArtworkWasShown = showsArtwork
+            if !showsArtwork { portraitPageBehindArtwork = contentPage }
+        }
         .onChange(of: showsArtwork) { expanded in
             portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
@@ -567,20 +594,27 @@ struct NowPlayingView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                NowPlayingTrackInfoRow(
-                    onOpenDestination: openTrackDestination,
-                    largeMetadata: true,
-                    usesPortraitHeaderSizing: true,
-                    movesMoreToDeviceRow: true,
-                    showsMoreBesideFavorite: true,
-                    metadataWidth: max(0, controlsWidth - portraitMetadataActionsWidth),
-                    onAddToPlaylist: togglePlaylistPanel
-                )
-                .frame(width: controlsWidth, alignment: .leading)
-                .frame(minHeight: iPadMetadataHeight)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 20)
-                .padding(.bottom, 12)
+                if measuresArtwork {
+                    Color.clear
+                        .frame(width: controlsWidth, height: iPadMetadataHeight)
+                        .padding(.top, 20)
+                        .padding(.bottom, 12)
+                } else {
+                    NowPlayingTrackInfoRow(
+                        onOpenDestination: openTrackDestination,
+                        largeMetadata: true,
+                        usesPortraitHeaderSizing: true,
+                        movesMoreToDeviceRow: true,
+                        showsMoreBesideFavorite: true,
+                        metadataWidth: max(0, controlsWidth - portraitMetadataActionsWidth),
+                        onAddToPlaylist: togglePlaylistPanel
+                    )
+                    .frame(width: controlsWidth, alignment: .leading)
+                    .frame(minHeight: iPadMetadataHeight)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 20)
+                    .padding(.bottom, 12)
+                }
                 Color.clear.frame(height: controlsHeight)
                     .accessibilityHidden(true)
             }
@@ -589,27 +623,61 @@ struct NowPlayingView: View {
     }
 
     /// One overlay travels between the stationary artwork-page measurement and
-    /// the 72pt song header; page details animate independently underneath it.
+    /// the 50pt song header using GPU scale + position transforms so shrinking
+    /// does not re-layout or re-rasterize the cover on every frame.
     @ViewBuilder
     private func portraitSharedArtwork(expanded: Bool, headerLeading: CGFloat) -> some View {
         if portraitArtworkPageFrame.width > 0 {
-            let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
-            let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
-            let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
-            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
-                .frame(width: displayedFrame.width, height: displayedFrame.height)
-                .position(x: displayedFrame.midX, y: displayedFrame.midY)
-                .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
-                .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
-                           value: player.isPlaying)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            let baseWidth = portraitArtworkPageFrame.width
+            let baseHeight = portraitArtworkPageFrame.height
+            let miniSize = Self.portraitMiniArtworkSize
+            let miniFrame = CGRect(x: headerLeading, y: 0, width: miniSize, height: miniSize)
+            let targetFrame = expanded ? portraitArtworkPageFrame : miniFrame
+            let pausedScale: CGFloat = expanded && !player.isPlaying ? 0.74 : 1
+            let scale = (targetFrame.width / max(baseWidth, 1)) * pausedScale
+            let miniScale = miniSize / max(baseWidth, 1)
+            // Target 5pt visual corner radius at 48pt (matching IOSPlaybackQueueView),
+            // animated natively on CALayer.cornerRadius with zero crossfade flash.
+            let targetCornerRadius: CGFloat = expanded ? 14 : (5 / max(miniScale, 0.01))
+            NowPlayingPortraitArtwork(
+                image: artworkImage,
+                isArtworkPage: expanded,
+                isPlaying: player.isPlaying,
+                cornerRadius: targetCornerRadius
+            )
+            .frame(width: baseWidth, height: baseHeight)
+            .scaleEffect(scale)
+            .position(x: targetFrame.midX, y: targetFrame.midY)
+            .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
+            .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
+                       value: player.isPlaying)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 
     @ViewBuilder
     private func portraitArtworkLink(size: CGFloat, expanded: Bool) -> some View {
-        if let album = player.currentTrack?.album, album.id != 0 {
+        if !expanded {
+            Button {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    portraitControlsCollapsed = false
+                }
+                showsSingleColumnLyrics = false
+                playlistTrack = nil
+                iPadPanel = .lyrics
+            } label: {
+                Color.clear
+                    .frame(width: size, height: size)
+                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .noFocusRing()
+            .accessibilityLabel("返回专辑封面")
+            .accessibilityIdentifier("portraitSmallArtwork")
+        } else if let album = player.currentTrack?.album, album.id != 0 {
             Button {
                 openTrackDestination(.album(album.id))
             } label: {
@@ -620,7 +688,7 @@ struct NowPlayingView: View {
             .buttonStyle(.plain)
             .noFocusRing()
             .accessibilityLabel("打开专辑：\(album.name)")
-            .accessibilityIdentifier(expanded ? "portraitLargeArtwork" : "portraitSmallArtwork")
+            .accessibilityIdentifier("portraitLargeArtwork")
         } else {
             Color.clear.frame(width: size, height: size)
                 .allowsHitTesting(false)
@@ -1432,12 +1500,14 @@ private struct NowPlayingTrackInfoRow: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @Environment(\.playlistPanelSelected) private var playlistPanelSelected
+    @ScaledMetric(relativeTo: .title3) private var portraitSubtitleFontSize: CGFloat = 17
     @State private var showAddToPlaylist = false
     let onOpenDestination: (Destination) -> Void
     var metadataOnly = false
     var actionsOnly = false
     var largeMetadata = false
     var usesPortraitHeaderSizing = false
+    var usesQueueRowSizing = false
     var movesMoreToDeviceRow = false
     var showsMoreBesideFavorite = false
     var metadataWidth: CGFloat? = nil
@@ -1447,13 +1517,15 @@ private struct NowPlayingTrackInfoRow: View {
     var onAddToPlaylist: (() -> Void)? = nil
 
     private var titleFont: Font {
+        if usesQueueRowSizing { return Theme.Typography.body.weight(.medium) }
         if let metadataScale { return .system(size: 17 * metadataScale, weight: .semibold) }
         return usesPortraitHeaderSizing ? .title3.weight(.semibold) : (largeMetadata ? Theme.Typography.cardTitle : Theme.Typography.trackTitle)
     }
 
     private var subtitleFont: Font {
+        if usesQueueRowSizing { return Theme.Typography.secondary }
         if let metadataScale { return .system(size: 15 * metadataScale) }
-        return usesPortraitHeaderSizing ? .title3 : Theme.Typography.secondary
+        return usesPortraitHeaderSizing ? .system(size: portraitSubtitleFontSize) : Theme.Typography.secondary
     }
 
     var body: some View {
@@ -1496,20 +1568,49 @@ private struct NowPlayingTrackInfoRow: View {
         alignment: HorizontalAlignment,
         textAlignment: TextAlignment
     ) -> some View {
-        VStack(alignment: alignment, spacing: metadataLineSpacing ?? (usesPortraitHeaderSizing ? 2 : Theme.Spacing.tight)) {
-            HStack(spacing: 6) {
-                Text(player.currentTrack?.name ?? "")
-                    .font(titleFont)
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-            }
-            if let track = player.currentTrack {
-                NowPlayingTrackDestinationLinks(
-                    track: track,
-                    font: subtitleFont,
-                    color: .white.opacity(0.62),
-                    onOpenDestination: onOpenDestination
-                )
+        let trackID = player.currentTrack?.id ?? 0
+        let trackName = player.currentTrack?.name ?? ""
+        let artistNames = player.currentTrack?.artistNames ?? ""
+        return Group {
+            if usesPortraitHeaderSizing, let availableWidth = metadataWidth, availableWidth > 0 {
+                SyncedMarqueePair(
+                    resetKey: "\(trackID)-\(trackName)-\(artistNames)-\(usesQueueRowSizing)",
+                    spacing: metadataLineSpacing ?? (usesQueueRowSizing ? Theme.Spacing.tight : 1),
+                    alignment: alignment,
+                    showsSecondary: player.currentTrack != nil
+                ) {
+                    Text(trackName)
+                        .font(titleFont)
+                        .foregroundStyle(.white.opacity(usesQueueRowSizing ? 0.95 : 1))
+                        .lineLimit(1)
+                } secondary: {
+                    if let track = player.currentTrack {
+                        NowPlayingTrackDestinationLinks(
+                            track: track,
+                            font: subtitleFont,
+                            color: .white.opacity(usesQueueRowSizing ? 0.55 : 0.62),
+                            onOpenDestination: onOpenDestination
+                        )
+                    }
+                }
+                .frame(width: availableWidth, alignment: Alignment(horizontal: alignment, vertical: .center))
+            } else {
+                VStack(alignment: alignment, spacing: metadataLineSpacing ?? (usesPortraitHeaderSizing ? 1 : Theme.Spacing.tight)) {
+                    HStack(spacing: 6) {
+                        Text(trackName)
+                            .font(titleFont)
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    if let track = player.currentTrack {
+                        NowPlayingTrackDestinationLinks(
+                            track: track,
+                            font: subtitleFont,
+                            color: .white.opacity(0.62),
+                            onOpenDestination: onOpenDestination
+                        )
+                    }
+                }
             }
         }
         .multilineTextAlignment(textAlignment)
@@ -1658,14 +1759,21 @@ struct NowPlayingTrackMoreMenu: View {
         if track.album.id != 0 {
             let album = track.album
             Button { onOpenDestination?(.album(album.id)) } label: {
-                Label("前往专辑：" + album.name, systemImage: "music.note.list")
+                Label("查看专辑", systemImage: "music.note.list")
             }
         }
-        Menu {
-            ForEach(track.artists.filter { $0.id != 0 }) { artist in
-                Button(artist.name) { onOpenDestination?(.artist(artist.id)) }
+        let validArtists = track.artists.filter { $0.id != 0 }
+        if validArtists.count == 1, let artist = validArtists.first {
+            Button { onOpenDestination?(.artist(artist.id)) } label: {
+                Label("查看歌手", systemImage: "music.mic")
             }
-        } label: { Label("前往歌手", systemImage: "music.mic") }
+        } else if !validArtists.isEmpty {
+            Menu {
+                ForEach(validArtists) { artist in
+                    Button(artist.name) { onOpenDestination?(.artist(artist.id)) }
+                }
+            } label: { Label("查看歌手", systemImage: "music.mic") }
+        }
         Divider()
         if let url = track.musicShareURL {
             ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }

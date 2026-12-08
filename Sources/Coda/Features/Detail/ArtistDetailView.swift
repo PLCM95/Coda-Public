@@ -85,7 +85,7 @@ struct ArtistDetailView: View {
                 ProfileDetailCoverShelf(itemCount: similar.count, resetKey: similar.first?.id) { visibleCount in
                     ForEach(similar.prefix(visibleCount)) { sim in
                         NavigationLink(value: Destination.artist(sim.id)) {
-                            ProfileDetailArtistCardBody(artist: sim)
+                            ProfileDetailArtistCardBody(artist: sim, titleFont: .footnote.weight(.medium))
                         }
                         .buttonStyle(.interactiveCard)
                     }
@@ -97,6 +97,19 @@ struct ArtistDetailView: View {
         .musicLibraryNavigationTitle(artist?.name ?? String(localized: "歌手"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if usesPhoneHeader, artist != nil, provider.supports(.collectionArtists), account.isLoggedIn(on: provider) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: toggleFollow) {
+                        CollectionStarIcon(isSelected: isFollowed)
+                    }
+                    .tint(.primary)
+                    .disabled(isLoadingFollow || isUpdatingFollow)
+                    .accessibilityLabel(isFollowed ? String(localized: "取消关注歌手") : String(localized: "关注歌手"))
+                    .accessibilityIdentifier("artistFollow")
+                }
+            }
+        }
         #endif
         .panelRefresh(key: "artist:\(artistID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") {
             await load(force: $0)
@@ -214,6 +227,10 @@ struct ArtistDetailView: View {
                 player.play(tracks: hotSongs, source: .artist(artistID),
                             context: .artist(id: artistID, name: artist.name))
             },
+            onShufflePlay: {
+                player.playShuffled(tracks: hotSongs, source: .artist(artistID),
+                                    context: .artist(id: artistID, name: artist.name))
+            },
             saveAccessibilityLabel: isFollowed ? String(localized: "取消关注歌手") : String(localized: "关注歌手"),
             saveAccessibilityIdentifier: "artistFollow",
             horizontalPadding: horizontalPadding
@@ -299,11 +316,11 @@ struct ArtistSectionView: View {
                     MusicTrackPanel(tracks: songs, source: .artist(artistID),
                                     context: artistName.map { .artist(id: artistID, name: $0) })
                 } else {
-                    CardGrid {
+                    CardGrid(compactColumns: section == .similar ? 3 : 2) {
                         if section == .similar {
                             ForEach(artists) { artist in
                                 NavigationLink(value: Destination.artist(artist.id)) {
-                                    ProfileDetailArtistCardBody(artist: artist)
+                                    ProfileDetailArtistCardBody(artist: artist, titleFont: .footnote.weight(.medium))
                                 }.buttonStyle(.interactiveCard)
                             }
                         } else {

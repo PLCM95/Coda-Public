@@ -133,7 +133,11 @@ final class PlayerService: ObservableObject {
     @Published private var trackResolution: (generation: Int, task: Task<Void, Never>)?
     private var qishuiPrefetch: (trackID: String, quality: AudioQuality, task: Task<Void, Never>)?
     @Published private(set) var isPlaying = false {
-        didSet { updateLyricsCursor(at: livePlaybackTime); samplePlaybackReporting() }
+        didSet {
+            updateLyricsCursor(at: livePlaybackTime)
+            samplePlaybackReporting()
+            updateClockSampling()
+        }
     }
     @Published private(set) var isBuffering = false {
         didSet { updateLyricsCursor(at: livePlaybackTime); samplePlaybackReporting() }
@@ -240,6 +244,8 @@ final class PlayerService: ObservableObject {
     private var pendingSeek: (target: TimeInterval, itemID: UUID)?
     private var seekCompletion: (@MainActor () -> Void)?
     private var clockSampling: Task<Void, Never>?
+    private var clockSamplingIntervalMS: Int?
+    private var visibilityObservation: AnyCancellable?
     private var lyricsResync: Task<Void, Never>?
     private var streamCache: StreamingAudioCacheWriter?
     private var audioCacheLease: UUID?
@@ -356,13 +362,15 @@ final class PlayerService: ObservableObject {
         }
         #endif
 
-        clockSampling = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(33))
-                guard !Task.isCancelled else { return }
-                self?.samplePlaybackClock()
+        visibilityObservation = MainWindowVisibility.shared.$isVisible
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] visible in
+                guard let self else { return }
+                self.updateClockSampling(isVisible: visible)
+                if visible { self.refreshPlaybackPresentation() }
             }
-        }
+        updateClockSampling()
 
         lyricsSettingsObservation = SettingsManager.shared.$verbatimLyrics
             .removeDuplicates().dropFirst().sink { [weak self] enabled in
@@ -483,6 +491,15 @@ final class PlayerService: ObservableObject {
         qishuiContinuation.reset()
     }
 
+    func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
+        guard !tracks.isEmpty else { return }
+        if !shuffleEnabled {
+            shuffleEnabled = true
+        }
+        let startTrack = tracks.randomElement() ?? tracks[0]
+        play(tracks: tracks, source: source, startAt: startTrack, context: context)
+    }
+
     func playQishuiScene(_ scene: QishuiListeningScene) {
         guard pendingQishuiScene != scene else { return }
         pause()
@@ -596,6 +613,9 @@ final class PlayerService: ObservableObject {
     func pause() {
         fmLoadID = nil
         cancelQishuiFeedLoad()
+        if pendingSeek == nil, !isScrubbing, let live = engine.currentPlaybackTime, live.isFinite {
+            progress = live
+        }
         if let resolution = trackResolution, resolution.generation == resolveGeneration {
             resolveGeneration += 1
             resolution.task.cancel()
@@ -619,7 +639,11 @@ final class PlayerService: ObservableObject {
             queueCount: activeQueue.count, currentIndex: currentIndex,
             isFM: isFMMode, repeatMode: repeatMode) else { return }
         currentIndex = idx
-        startPlaying(activeQueue[idx])
+        if isPlaying {
+            startPlaying(activeQueue[idx])
+        } else {
+            selectPausedTrack(activeQueue[idx])
+        }
     }
 
     /// Recomputes the current lyric line, publishing only on a change.
@@ -924,20 +948,44 @@ final class PlayerService: ObservableObject {
         lyricsCursor.seekRevision &+= 1
     }
 
+    private func updateClockSampling(isVisible: Bool? = nil) {
+        let visible = isVisible ?? MainWindowVisibility.shared.isVisible
+        let targetMS: Int? = isPlaying ? (visible ? 33 : 1000) : nil
+        guard targetMS != clockSamplingIntervalMS else { return }
+        clockSamplingIntervalMS = targetMS
+        clockSampling?.cancel()
+        clockSampling = nil
+        guard let intervalMS = targetMS else { return }
+        clockSampling = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(intervalMS)) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                self?.samplePlaybackClock()
+            }
+        }
+    }
+
     private func samplePlaybackClock() {
         guard !isScrubbing, pendingSeek == nil,
               let seconds = engine.currentPlaybackTime, seconds.isFinite else { return }
         samplePlaybackReporting(position: seconds, advancing: isPlaying && engine.state == .playing && !isBuffering)
-        updateLyricsCursor(at: seconds)
         if let actualDuration = engine.playbackDuration(referenceDuration: currentTrack?.duration ?? duration), abs(actualDuration - duration) > 0.1 {
             duration = actualDuration
             if let track = currentTrack { NowPlayingManager.shared.updateMetadata(for: track, duration: duration) }
         }
-        if abs(seconds - progress) > 0.45 {
-            progress = seconds
+        if MainWindowVisibility.shared.isVisible {
+            updateLyricsCursor(at: seconds)
+            if abs(seconds - progress) > 0.45 {
+                progress = seconds
+                NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
+            }
+        } else {
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
-        if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) { persistState() }
+        if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) {
+            persistPositionCheckpoint(at: seconds)
+        }
     }
 
     func toggleShuffle() {
@@ -1145,11 +1193,19 @@ final class PlayerService: ObservableObject {
         case .playNext:
             let track = playNextList.removeFirst()
             pendingAutoAdvance = !userInitiated
-            startPlaying(track)
+            if userInitiated && !isPlaying {
+                selectPausedTrack(track)
+            } else {
+                startPlaying(track)
+            }
         case .queue(let idx):
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
-            startPlaying(activeQueue[idx])
+            if userInitiated && !isPlaying {
+                selectPausedTrack(activeQueue[idx])
+            } else {
+                startPlaying(activeQueue[idx])
+            }
         case .loadMoreQishui(let feed):
             loadMoreQishui(feed, userInitiated: userInitiated)
         case .endOfQueue:
@@ -1218,6 +1274,53 @@ final class PlayerService: ObservableObject {
             return
         }
         advanceToNext(userInitiated: false)
+    }
+
+    /// Switches the active track while paused without starting audio playback.
+    /// Pressing Play later resolves and starts the selected track from 0.
+    private func selectPausedTrack(_ track: Track) {
+        fmLoadID = nil
+        cancelQishuiFeedLoad()
+        qishuiFeedDrained = false
+        PlatformMusicAPI.shared.restore(track)
+        offlineScan?.cancel()
+        offlineScan = nil
+        offlineScanID = UUID()
+        offlineIssue = nil
+        pendingAutoAdvance = false
+        scrobbleIfNeeded(completed: false)
+        trackResolution?.task.cancel()
+        trackResolution = nil
+        clearEngine()
+        releaseCurrentPlaybackResources()
+        currentTrack = track
+        playbackAccountID = AccountStore.shared.profile?.userId
+        progress = 0
+        duration = track.duration
+        reportingBitrate = nil
+        servedQishuiQualityOption = nil
+        servedQuality = nil
+        unblockSource = nil
+        currentUnblockSourceID = nil
+        attemptedUnblockSources.removeAll()
+        playbackFailure = nil
+        isTrial = false
+        lyrics = nil
+        resolvedLyricsSource = nil
+        lyricsLoadFailed = false
+        scrobbled = false
+        historySession = nil
+        isPlaying = false
+        lyricsCursor.activeIndex = nil
+        AudioSpectrum.shared.reset()
+        resolveGeneration += 1
+        let generation = resolveGeneration
+        NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
+        NowPlayingManager.shared.updateElapsed(0, rate: 0)
+        persistState()
+        Task {
+            await loadLyrics(for: track, generation: generation)
+        }
     }
 
     // MARK: - Source resolution
@@ -1818,10 +1921,13 @@ final class PlayerService: ObservableObject {
         do {
             guard !usesOfflineQueue else { throw URLError(.notConnectedToInternet) }
             let selection = try await AlternativeLyricsAPI.resolve(track: track, source: source, onUpdate: { [weak self] interim in
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    LyricsParser.parse(interim.response, track: track)
+                }.value
                 await MainActor.run {
                     guard let self, self.lyricsRequestID == requestID,
                           self.resolveGeneration == generation, self.currentTrack?.id == track.id else { return }
-                    self.displayLyrics(interim.response)
+                    self.lyrics = parsed
                     self.lyricsSource = source
                     self.resolvedLyricsSource = interim.source
                     self.updateLyricsCursor(at: self.livePlaybackTime)
@@ -1829,7 +1935,12 @@ final class PlayerService: ObservableObject {
             })
             guard !Task.isCancelled, lyricsRequestID == requestID,
                   generation == resolveGeneration, currentTrack?.id == track.id else { return }
-            displayLyrics(selection.response)
+            let parsed = await Task.detached(priority: .userInitiated) {
+                LyricsParser.parse(selection.response, track: track)
+            }.value
+            guard !Task.isCancelled, lyricsRequestID == requestID,
+                  generation == resolveGeneration, currentTrack?.id == track.id else { return }
+            lyrics = parsed
             lyricsSource = source
             resolvedLyricsSource = selection.source
             updateLyricsCursor(at: livePlaybackTime)
@@ -2089,6 +2200,9 @@ final class PlayerService: ObservableObject {
     }
 
     private func scrobbleIfNeeded(completed: Bool) {
+        if pendingSeek == nil, !isScrubbing, let live = engine.currentPlaybackTime, live.isFinite {
+            progress = live
+        }
         cloudHistoryReporter.finish()
         localHistory.finish()
         if source.qishuiFeed != nil { qishuiContinuation.record(currentTrack, position: progress) }
@@ -2219,7 +2333,13 @@ final class PlayerService: ObservableObject {
         scrobbled = true
     }
 
-    func checkpointPlayback() { samplePlaybackReporting(); persistState() }
+    func checkpointPlayback() {
+        if pendingSeek == nil, !isScrubbing, let live = engine.currentPlaybackTime, live.isFinite {
+            progress = live
+        }
+        samplePlaybackReporting()
+        persistState()
+    }
 
     func finishPlaybackReporting() async {
         pause()
@@ -2258,21 +2378,35 @@ final class PlayerService: ObservableObject {
         NowPlayingManager.shared.clear()
     }
 
+    private func persistPositionCheckpoint(at seconds: TimeInterval) {
+        guard let track = currentTrack else { return }
+        lastPlaybackCheckpoint = .now
+        let checkpoint = PlaybackPositionCheckpoint(trackID: track.id, currentIndex: currentIndex, progress: seconds)
+        PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
+    }
+
     private func persistState() {
         lastPlaybackCheckpoint = .now
         let state = PlaybackState(session: playbackSession, recentContexts: recentContexts, audioQualityBadge: audioQualityBadgeState)
         PlaybackStateStorage.save(state, to: Self.stateFileURL)
+        let checkpoint = currentTrack.map {
+            PlaybackPositionCheckpoint(trackID: $0.id, currentIndex: currentIndex, progress: progress)
+        }
+        PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
     }
 
     private func restoreState() {
         guard let data = try? Data(contentsOf: Self.stateFileURL),
               let state = try? JSONDecoder().decode(PlaybackState.self, from: data)
         else { return }
+        let positionCheckpoint = (try? Data(contentsOf: Self.positionFileURL))
+            .flatMap { try? JSONDecoder().decode(PlaybackPositionCheckpoint?.self, from: $0) }
         // Recents outlive the queue: restore them before bailing out on an
         // empty queue, or the next played track persists an empty list over
         // them and the Dock menu loses its history for good.
         recentContexts = Array((state.recentContexts ?? []).prefix(Self.recentContextsLimit))
-        if let session = state.session {
+        if let rawSession = state.session {
+            let session = rawSession.applying(positionCheckpoint)
             do {
                 try session.validate()
                 session.queue.forEach { PlatformMusicAPI.shared.restore($0) }
@@ -2302,6 +2436,10 @@ final class PlayerService: ObservableObject {
             .appendingPathComponent("Coda", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         return support.appendingPathComponent("player-state.json")
+    }
+
+    private static var positionFileURL: URL {
+        stateFileURL.deletingLastPathComponent().appendingPathComponent("player-position.json")
     }
 
     #if DEBUG

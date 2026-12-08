@@ -181,8 +181,16 @@ final class AccountStore: ObservableObject {
         let (fetchedPlaylists, fetchedLiked) = await (playlists, liked)
         guard libraryRefresh.accepts(ticket), mutation == mutationRevision, authenticatedAccountID == uid,
               authentication == NeteaseClient.shared.authenticationFingerprint else { return }
-        userPlaylists = fetchedPlaylists ?? userPlaylists
+        userPlaylists = (fetchedPlaylists ?? userPlaylists).map(PlatformMusicAPI.shared.applyingLikedCover)
         if let ids = fetchedLiked, pendingLikes == 0 { likedTrackIDs = Set(ids) }
+        if let likedList = userPlaylists.first(where: \.isLikedSongsList),
+           let firstID = (fetchedLiked ?? Array(likedTrackIDs)).first,
+           PlatformMusicAPI.shared.likedCover(for: likedList.id) == nil,
+           let firstTrack = (try? await NeteaseAPI.songDetails(ids: [firstID]))?.songs.first {
+            PlatformMusicAPI.shared.rememberLikedCover(id: likedList.id, firstTrack: firstTrack)
+            let covered = userPlaylists.map(PlatformMusicAPI.shared.applyingLikedCover)
+            if covered != userPlaylists { userPlaylists = covered }
+        }
         success = fetchedPlaylists != nil && fetchedLiked != nil && pendingLikes == 0
         saveSnapshot()
         syncPlaylistContents()
@@ -212,10 +220,17 @@ final class AccountStore: ObservableObject {
         let playlists = userPlaylists.sorted { $0.isLikedSongsList && !$1.isLikedSongsList }
         playlistSyncTask = Task(priority: .utility) { [weak self] in
             defer { if self?.playlistSyncID == ticket { self?.playlistSyncTask = nil } }
-            for playlist in playlists {
+            for (index, playlist) in playlists.enumerated() {
                 guard !Task.isCancelled, self?.offlineScope == scope else { return }
                 let network = DownloadManager.shared.network
                 guard !network.isKnown || network.connected else { return }
+                if !playlist.isLikedSongsList && ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    return
+                }
+                if index > 0 {
+                    try? await Task.sleep(for: .milliseconds(30))
+                    guard !Task.isCancelled, self?.offlineScope == scope else { return }
+                }
                 let model = PlaylistContent(playlistID: playlist.id)
                 await model.load(summary: playlist, background: true)
             }

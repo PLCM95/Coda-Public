@@ -60,6 +60,7 @@ struct AppleMusicLyricsColumn: View {
     #endif
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
     @State private var activeIndex: Int?
+    @State private var displayedActiveIndices: Set<Int> = []
     @State private var isUserScrolling = false
     @State private var scrollGeometry = LyricScrollGeometry()
     #if os(macOS)
@@ -123,7 +124,7 @@ struct AppleMusicLyricsColumn: View {
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
                             AppleMusicLyricRow(
                                 line: line,
-                                isActive: cursor.activeIndices.contains(index),
+                                isActive: (isPresented ? cursor.activeIndices : displayedActiveIndices).contains(index),
                                 distance: index - (activeIndex ?? 0),
                                 isBrowsing: isUserScrolling,
                                 isSeekTarget: seekFeedback?.index == index,
@@ -260,9 +261,16 @@ struct AppleMusicLyricsColumn: View {
                 .onChange(of: isPresented) { visible in
                     seekFeedback = nil
                     if visible {
+                        displayedActiveIndices = cursor.activeIndices
+                        activeIndex = cursor.activeIndex
                         follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
                     } else {
                         movement = nil
+                    }
+                }
+                .onChange(of: cursor.activeIndices) { indices in
+                    if isPresented {
+                        displayedActiveIndices = indices
                     }
                 }
                 .onChange(of: reduceMotion) { reduced in
@@ -270,6 +278,7 @@ struct AppleMusicLyricsColumn: View {
                 }
                 .onAppear {
                     activeIndex = cursor.activeIndex
+                    displayedActiveIndices = cursor.activeIndices
                     scrollGeometry.followedIndex = cursor.activeIndex
                     scrollGeometry.handledRevision = cursor.seekRevision
                     // Wait for the scroll view to lay out before restoring position.
@@ -556,6 +565,10 @@ private struct LyricScrollMovement {
         (origin > destination ? offset - destination : destination - offset) <= 0.5
     }
 
+    func containsRow(_ index: Int) -> Bool {
+        rows[index] != nil
+    }
+
     private let origin: CGFloat
     private let destination: CGFloat
     private let rows: [Int: Row]
@@ -627,10 +640,24 @@ private struct LyricScrollSpring {
 private struct LyricScrollPosition: ViewModifier {
     let index: Int
     let movement: LyricScrollMovement?
+    let geometry: LyricScrollGeometry
+
+    func body(content: Content) -> some View {
+        if let movement, movement.containsRow(index) {
+            content.modifier(ActiveLyricScrollPosition(index: index, movement: movement, geometry: geometry))
+        } else {
+            content
+        }
+    }
+}
+
+private struct ActiveLyricScrollPosition: ViewModifier {
+    let index: Int
+    let movement: LyricScrollMovement
     @ObservedObject var geometry: LyricScrollGeometry
 
     func body(content: Content) -> some View {
-        let offset = movement?.offset(for: index, scrollOffset: geometry.movingOffset) ?? 0
+        let offset = movement.offset(for: index, scrollOffset: geometry.movingOffset)
         content
             .offset(y: offset)
             .animation(nil, value: offset)

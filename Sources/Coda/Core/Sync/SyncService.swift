@@ -456,7 +456,12 @@ final class SyncService: ObservableObject {
 
     // The event value is used directly: @Published emits before isPlaying changes.
     func updatePeriodicRefreshTask(isPlaying: Bool) {
-        guard foreground || isPlaying, enabled, connected else {
+        #if os(iOS)
+        let shouldRunPeriodicRefresh = foreground
+        #else
+        let shouldRunPeriodicRefresh = foreground || isPlaying
+        #endif
+        guard shouldRunPeriodicRefresh, enabled, connected else {
             periodicRefreshTask?.cancel()
             periodicRefreshTask = nil
             return
@@ -483,6 +488,10 @@ final class SyncService: ObservableObject {
                 guard let self, self.enabled, self.connected, self.connectionID == activeConnectionID,
                     self.foreground || PlayerService.shared.isPlaying
                 else { return }
+                if let ownDeviceID = self.revisionClock?.deviceID.uuidString,
+                    url.pathComponents.contains(ownDeviceID) {
+                    return
+                }
                 let affectedDomains: Set<SyncRepository.Domain>
                 if url.lastPathComponent == "Queues" || url.deletingLastPathComponent().lastPathComponent == "Queues" {
                     affectedDomains = [.playback]

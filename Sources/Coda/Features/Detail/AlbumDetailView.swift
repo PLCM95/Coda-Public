@@ -16,6 +16,7 @@ struct AlbumDetailView: View {
     @State private var authentication: String?
     @State private var filter = ""
     @State private var searchFocused = false
+    @State private var showSearch = false
     @State private var isSubscribing = false
     @ObservedObject private var downloads = DownloadManager.shared
 
@@ -156,6 +157,7 @@ struct AlbumDetailView: View {
             }
         }
         #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPlaylistStyle)
         .ignoresSafeArea(edges: usesPlaylistStyle ? .top : [])
         #endif
         .loadingCrossfade(album == nil && isLoading)
@@ -164,7 +166,20 @@ struct AlbumDetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
-        .modifier(PullToSearchModifier(enabled: usesPlaylistStyle, text: $filter, prompt: String(localized: "在专辑中搜索")))
+        .modifier(DetailSearchOverlayModifier(enabled: usesPlaylistStyle, isPresented: $showSearch, text: $filter, prompt: String(localized: "在专辑中搜索")))
+        .toolbar {
+            if usesPlaylistStyle, album != nil, provider.supports(.collectionAlbums), account.isLoggedIn(on: provider) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: toggleSubscribe) {
+                        CollectionStarIcon(isSelected: isSubscribed)
+                    }
+                    .tint(.primary)
+                    .disabled(isLoading || isSubscribing)
+                    .accessibilityLabel(isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"))
+                    .accessibilityIdentifier("albumSubscribe")
+                }
+            }
+        }
         #endif
     }
 
@@ -251,24 +266,28 @@ struct AlbumDetailView: View {
                     player.play(tracks: displayedTracks, source: .album(albumID),
                                 context: .album(id: albumID, name: album.name))
                 },
+                onShufflePlay: {
+                    player.playShuffled(tracks: displayedTracks, source: .album(albumID),
+                                        context: .album(id: albumID, name: album.name))
+                },
                 saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
                 saveAccessibilityIdentifier: "albumSubscribe"
             ) {
                 Menu {
-                    if let artist = album.artist {
-                        NavigationLink(value: Destination.artist(artist.id)) {
-                            Label("查看歌手", systemImage: "person.fill")
+                    #if os(iOS)
+                    if usesPlaylistStyle {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在专辑中搜索", systemImage: "magnifyingglass")
                         }
                     }
-                    if let description = album.description, !description.isEmpty {
-                        Button { showFullDescription = true } label: {
-                            Label("专辑简介", systemImage: "text.alignleft")
-                        }
-                    }
-                    PlatformPageMenu(page: page(album), replace: replaceDestination)
-                    DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
-                                             name: album.name, menuPresentation: true)
+                    #endif
+                    albumMoreMenuItems(album)
                 } label: { PlaylistMoreLabel() }
+                .tint(.primary)
                 .preparesPlatforms(of: page(album))
                 .accessibilityLabel("更多操作")
                 .accessibilityIdentifier("albumMoreActions")
@@ -290,6 +309,23 @@ struct AlbumDetailView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func albumMoreMenuItems(_ album: AlbumDetail) -> some View {
+        if let artist = album.artist {
+            NavigationLink(value: Destination.artist(artist.id)) {
+                Label("查看歌手", systemImage: "person.fill")
+            }
+        }
+        if let description = album.description, !description.isEmpty {
+            Button { showFullDescription = true } label: {
+                Label("专辑简介", systemImage: "text.alignleft")
+            }
+        }
+        PlatformPageMenu(page: page(album), replace: replaceDestination)
+        DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
+                                 name: album.name, menuPresentation: true)
     }
 
     private var totalDuration: String {

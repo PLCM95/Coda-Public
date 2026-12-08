@@ -113,7 +113,7 @@ struct TrackIDRef: Codable, Hashable {
 struct PlaylistDetail: Codable, Hashable {
     let id: Int
     var name: String
-    let coverImgUrl: String?
+    var coverImgUrl: String?
     let creator: PlaylistCreator?
     let description: String?
     var trackCount: Int
@@ -297,7 +297,7 @@ struct ArtistSummary: Decodable, Hashable, Identifiable {
 struct ToplistItem: Decodable, Hashable, Identifiable {
     let id: Int
     let name: String
-    let coverImgUrl: String?
+    var coverImgUrl: String?
     let updateFrequency: String?
     let tracks: [ToplistTrackPreview]
     let playCount: Int
@@ -549,12 +549,19 @@ enum Formatters {
         return String(localized: "\(total / 60) 分钟")
     }
 
+    private static let dayFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt
+    }()
+    private static let dayFormatterLock = NSLock()
+
     static func date(fromMS ms: Int) -> String {
         guard ms > 0 else { return "" }
         let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        return fmt.string(from: date)
+        dayFormatterLock.lock()
+        defer { dayFormatterLock.unlock() }
+        return dayFormatter.string(from: date)
     }
 }
 
@@ -607,11 +614,9 @@ extension String {
             return components.url
         }
         if Self.isByteDanceImageHost(host) {
-            #if os(macOS)
             // Keep the CDN path and query intact; ImageCache uses the local
             // fragment to distinguish decoded sizes of the same response.
             components.fragment = "coda-image-pixels=\(size)"
-            #endif
             return components.url
         }
         // NetEase's imageView pipeline embeds '=' inside query values.

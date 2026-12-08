@@ -82,8 +82,49 @@ final class PlatformMusicAPI {
             ?? catalog.albums[id]?.source ?? catalog.artists[id]?.source
         return origin.map(source)
     }
+    private static let maxCachedSongs = 15_000
+    private static let targetCachedSongs = 12_000
+    private static let maxCachedEntities = 4_000
+    private static let targetCachedEntities = 3_000
+
+    private func trimCatalogIfNeeded() {
+        guard var current = loadedCatalog else { return }
+        var changed = false
+        if current.songs.count > Self.maxCachedSongs {
+            var pinned = Set<Int>()
+            if let active = PlayerService.shared.currentTrack?.id, active < 0 { pinned.insert(active) }
+            for track in PlayerService.shared.queue where track.id < 0 { pinned.insert(track.id) }
+            for track in PlayerService.shared.playNextList where track.id < 0 { pinned.insert(track.id) }
+            let removable = current.songs.keys.filter { !pinned.contains($0) }
+            let dropCount = max(0, current.songs.count - Self.targetCachedSongs)
+            for key in removable.prefix(dropCount) { current.songs.removeValue(forKey: key) }
+            changed = true
+        }
+        if current.playlists.count > Self.maxCachedEntities {
+            var pinned = current.charts
+            if let pending = current.pendingCreated?.keys { pinned.formUnion(pending) }
+            if let liked = current.likedCovers?.keys { pinned.formUnion(liked) }
+            for playlist in AccountStore.shared.userPlaylists where playlist.id < 0 { pinned.insert(playlist.id) }
+            let removable = current.playlists.keys.filter { !pinned.contains($0) }
+            let dropCount = max(0, current.playlists.count - Self.targetCachedEntities)
+            for key in removable.prefix(dropCount) { current.playlists.removeValue(forKey: key) }
+            changed = true
+        }
+        if current.albums.count > Self.maxCachedEntities {
+            let dropCount = max(0, current.albums.count - Self.targetCachedEntities)
+            for key in Array(current.albums.keys.prefix(dropCount)) { current.albums.removeValue(forKey: key) }
+            changed = true
+        }
+        if current.artists.count > Self.maxCachedEntities {
+            let dropCount = max(0, current.artists.count - Self.targetCachedEntities)
+            for key in Array(current.artists.keys.prefix(dropCount)) { current.artists.removeValue(forKey: key) }
+            changed = true
+        }
+        if changed { loadedCatalog = current }
+    }
+
     private func persist() {
-        saveAfter = .now + .milliseconds(500)
+        saveAfter = .now + .milliseconds(1_200)
         guard saveTask == nil else { return }
         saveTask = Task { [weak self] in
             guard let self else { return }
@@ -92,6 +133,7 @@ final class PlatformMusicAPI {
                 catch { self.saveTask = nil; return }
             } while ContinuousClock.now < self.saveAfter
             self.saveTask = nil
+            self.trimCatalogIfNeeded()
             // Capture the value on the main actor and write snapshots in order.
             self.catalogWriter.async { [url = self.url, snapshot = self.catalog] in
                 do {
@@ -347,14 +389,14 @@ final class PlatformMusicAPI {
         return merged.visible
     }
 
-    /// NetEase draws 「我喜欢」 as its first song's cover with a heart; the
-    /// other platforms get the same artwork, composed by `ImageCache`.
-    private func likedCover(for id: Int) -> String? {
+    /// Unified 「我喜欢」 artwork across every platform: the first song's cover,
+    /// lightly dimmed, with the same white heart composed by `ImageCache`.
+    func likedCover(for id: Int) -> String? {
         guard let cover = catalog.likedCovers?[id], let url = URL(string: cover) else { return nil }
         return url.markedAsLikedPlaylistCover.absoluteString
     }
 
-    private func rememberLikedCover(id: Int, firstTrack: Track?) {
+    func rememberLikedCover(id: Int, firstTrack: Track?) {
         let cover = PlaylistCoverSource.firstValid([firstTrack?.album.picUrl])
         guard catalog.likedCovers?[id] != cover else { return }
         var covers = catalog.likedCovers ?? [:]
@@ -365,7 +407,8 @@ final class PlatformMusicAPI {
 
     /// Library lists are fetched before the liked songs; refresh their cover afterwards.
     func applyingLikedCover(_ playlist: PlaylistSummary) -> PlaylistSummary {
-        guard playlist.id < 0, let cover = likedCover(for: playlist.id), cover != playlist.coverURL else { return playlist }
+        guard playlist.isLikedSongsList || playlist.id < 0,
+              let cover = likedCover(for: playlist.id), cover != playlist.coverURL else { return playlist }
         var updated = playlist
         updated.coverURL = cover
         return updated

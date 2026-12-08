@@ -79,7 +79,7 @@ enum AlternativeLyricsAPI {
     static func automatic(track: Track, timeout: TimeInterval = 12,
                           onUpdate: (@Sendable (LyricsSelection) async -> Void)? = nil,
                           loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
-        let results = await withTaskGroup(of: [LyricsCandidate].self) { group in
+        let scoredResults = await withTaskGroup(of: [LyricsCandidate].self) { group in
             for source in LyricsSource.providers {
                 group.addTask {
                     await withTaskGroup(of: [LyricsCandidate].self) { race in
@@ -94,19 +94,21 @@ enum AlternativeLyricsAPI {
                     }
                 }
             }
-            var all: [LyricsCandidate] = []
+            var scored: [LyricsMatching.ScoredCandidate] = []
             var previousSource: LyricsSource?
             for await candidates in group {
-                all.append(contentsOf: candidates)
-                if !Task.isCancelled, let best = LyricsMatching.best(all, for: track), best.source != previousSource {
+                let batch = candidates.compactMap { LyricsMatching.evaluate($0, for: track) }
+                guard !batch.isEmpty else { continue }
+                scored.append(contentsOf: batch)
+                if !Task.isCancelled, let best = LyricsMatching.bestScored(scored), best.source != previousSource {
                     previousSource = best.source
                     await onUpdate?(best)
                 }
             }
-            return all
+            return scored
         }
         try Task.checkCancellation()
-        guard let selection = LyricsMatching.best(results, for: track) else { throw Failure.noMatch }
+        guard let selection = LyricsMatching.bestScored(scoredResults) else { throw Failure.noMatch }
         return selection
     }
 

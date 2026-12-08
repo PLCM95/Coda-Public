@@ -14,12 +14,13 @@ struct FlowingMixArtwork: View {
     /// Smaller cards keep the featured card's proportions.
     var size = CGSize(width: FeaturedCard.width, height: FeaturedCard.height)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isMainTabVisible) private var isMainTabVisible
 
     var body: some View {
         let palette = provider.palette
         ZStack {
             LinearGradient(colors: [palette[1], palette[3]], startPoint: .top, endPoint: .bottom)
-            MixClouds(provider: provider, variant: variant % 2, reduceMotion: reduceMotion)
+            MixClouds(provider: provider, variant: variant % 2, reduceMotion: reduceMotion, isPageVisible: isMainTabVisible)
             LinearGradient(stops: [.init(color: palette[0].opacity(0), location: 0.5), .init(color: palette[2].opacity(0.55), location: 1)],
                            startPoint: .top, endPoint: .bottom)
         }
@@ -32,6 +33,7 @@ private struct MixClouds: PlatformViewRepresentable {
     let provider: MusicProvider
     let variant: Int
     let reduceMotion: Bool
+    let isPageVisible: Bool
 
     #if os(macOS)
     func makeNSView(context: Context) -> MixCloudsView { MixCloudsView() }
@@ -42,7 +44,7 @@ private struct MixClouds: PlatformViewRepresentable {
     #endif
 
     private func update(_ view: MixCloudsView) {
-        view.update(provider: provider, variant: variant, reduceMotion: reduceMotion)
+        view.update(provider: provider, variant: variant, reduceMotion: reduceMotion, isPageVisible: isPageVisible)
     }
 }
 
@@ -111,6 +113,7 @@ private final class MixCloudsView: PlatformView {
     private var provider: MusicProvider?
     private var variant = 0
     private var reduceMotion = false
+    private var isPageVisible = true
     private var flowing = false
     private var observers: Set<AnyCancellable> = []
 
@@ -137,7 +140,8 @@ private final class MixCloudsView: PlatformView {
         // every cloud in place, so resuming never jumps. The published values
         // arrive before they are stored, hence the main queue.
         MainWindowVisibility.shared.$isVisible.removeDuplicates().map { _ in }
-            .merge(with: PlayerService.shared.$showNowPlaying.removeDuplicates().map { _ in },
+            .merge(with: MainWindowVisibility.shared.$isActive.removeDuplicates().map { _ in },
+                   PlayerService.shared.$showNowPlaying.removeDuplicates().map { _ in },
                    NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in MainActor.assumeIsolated { self?.updateFlow() } }
@@ -147,10 +151,12 @@ private final class MixCloudsView: PlatformView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func update(provider: MusicProvider, variant: Int, reduceMotion: Bool) {
+    func update(provider: MusicProvider, variant: Int, reduceMotion: Bool, isPageVisible: Bool) {
         let artworkChanged = provider != self.provider || variant != self.variant
-        guard artworkChanged || reduceMotion != self.reduceMotion else { return }
+        let visibilityChanged = isPageVisible != self.isPageVisible
+        guard artworkChanged || reduceMotion != self.reduceMotion || visibilityChanged else { return }
         self.reduceMotion = reduceMotion
+        self.isPageVisible = isPageVisible
         if artworkChanged {
             self.provider = provider
             self.variant = variant
@@ -206,7 +212,8 @@ private final class MixCloudsView: PlatformView {
             stopFlow()
             return
         }
-        let paused = !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
+        let paused = !isPageVisible || !MainWindowVisibility.shared.isVisible
+            || !MainWindowVisibility.shared.isActive || PlayerService.shared.showNowPlaying
         if !flowing {
             guard !paused else { return }
             startFlow()

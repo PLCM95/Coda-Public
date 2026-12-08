@@ -135,11 +135,22 @@ final class NeteaseClient: @unchecked Sendable {
         cookieWriteLock.lock(); defer { cookieWriteLock.unlock() }
         cookieLock.lock()
         if let expectedEpoch, expectedEpoch != authEpoch { cookieLock.unlock(); return false }
+        var changed = false
         if let token = new["MUSIC_U"], token != cookies["MUSIC_U"] {
             authEpoch += 1
+            changed = true
             if !preservingSession || sessionBinding == nil { sessionBinding = Self.fingerprint(token) }
         }
-        for (k, v) in new where k != Self.bindingKey { cookies[k] = v }
+        for (k, v) in new where k != Self.bindingKey {
+            if cookies[k] != v {
+                cookies[k] = v
+                changed = true
+            }
+        }
+        guard changed else {
+            cookieLock.unlock()
+            return true
+        }
         var snapshot = cookies
         snapshot[Self.bindingKey] = sessionBinding
         cookieLock.unlock()
@@ -431,16 +442,24 @@ final class NeteaseClient: @unchecked Sendable {
         }
     }
 
-    /// Performs a request and decodes the response, surfacing business-level errors.
+    private struct StatusEnvelope: Decodable {
+        let code: Int?
+        let message: String?
+        let msg: String?
+    }
+
+    /// Performs a request and decodes the response, surfacing business-level errors
+    /// without building an untyped `JSONSerialization` object graph on large payloads.
     func decoded<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let code = obj["code"] as? Int, code != 200 {
+        let decoder = JSONDecoder()
+        if let status = try? decoder.decode(StatusEnvelope.self, from: data),
+           let code = status.code, code != 200 {
             if code == 301 { throw NeteaseAPIError.needLogin }
-            let message = (obj["message"] as? String) ?? (obj["msg"] as? String)
+            let message = status.message ?? status.msg
             throw NeteaseAPIError.business(code: code, message: message)
         }
         do {
-            return try JSONDecoder().decode(T.self, from: data)
+            return try decoder.decode(T.self, from: data)
         } catch {
             Self.log.error("Decoding \(String(describing: T.self)) failed: \(error)")
             throw NeteaseAPIError.decoding(String(describing: error))

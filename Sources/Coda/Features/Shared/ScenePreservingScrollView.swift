@@ -111,14 +111,32 @@ private struct FingerTouchClearancePadding: ViewModifier {
     }
 }
 
+private struct HidesTopScrollEdgeGlassKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// Suppresses iOS 26's ~110pt system top scroll-edge blur on full-bleed
+    /// hero pages, which draw their own narrow status-bar-height top blur.
+    var hidesTopScrollEdgeGlass: Bool {
+        get { self[HidesTopScrollEdgeGlassKey.self] }
+        set { self[HidesTopScrollEdgeGlassKey.self] = newValue }
+    }
+}
+
 private struct TopScrollEdgeGlass: ViewModifier {
     let enabled: Bool
+    @Environment(\.hidesTopScrollEdgeGlass) private var hidesTopScrollEdgeGlass
 
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), enabled {
-            content.scrollEdgeEffectStyle(.soft, for: .top)
+            if hidesTopScrollEdgeGlass {
+                content.scrollEdgeEffectHidden(true, for: .top)
+            } else {
+                content.scrollEdgeEffectStyle(.soft, for: .top)
+            }
         } else {
             content
         }

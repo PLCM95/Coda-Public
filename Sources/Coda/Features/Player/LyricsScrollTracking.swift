@@ -13,6 +13,7 @@ private struct LyricsScrollTracking: ViewModifier {
     let onResume: () -> Void
 
     @State private var resumeTask: Task<Void, Never>?
+    @State private var resumeDeadline: ContinuousClock.Instant = .now
 
     private static let holdDuration: Duration = .seconds(3)
 
@@ -22,12 +23,12 @@ private struct LyricsScrollTracking: ViewModifier {
                 content.onScrollPhaseChange { _, phase in
                     switch phase {
                     case .interacting, .decelerating:
-                        resumeTask?.cancel()
+                        cancelResume()
                         isUserScrolling = true
                     case .tracking:
                         // A touch that may still turn out to be a tap on a
                         // line, so it only holds a scroll already under way.
-                        if isUserScrolling { resumeTask?.cancel() }
+                        if isUserScrolling { cancelResume() }
                     case .idle, .animating:
                         if isUserScrolling { scheduleResume() }
                     @unknown default:
@@ -57,16 +58,34 @@ private struct LyricsScrollTracking: ViewModifier {
             // The flag lives in the parent, which can outlive this list (lyrics
             // reloading on a track change), so clear it with the timer or it
             // stays stuck on and the list never follows the song again.
-            resumeTask?.cancel()
+            cancelResume()
             isUserScrolling = false
         }
     }
 
-    private func scheduleResume() {
+    private func cancelResume() {
         resumeTask?.cancel()
+        resumeTask = nil
+    }
+
+    /// Updates the deadline in place rather than cancelling and spawning a new
+    /// `Task` on every 60–120 Hz scroll frame.
+    private func scheduleResume() {
+        resumeDeadline = ContinuousClock.now + Self.holdDuration
+        guard resumeTask == nil else { return }
         resumeTask = Task { @MainActor in
-            try? await Task.sleep(for: Self.holdDuration)
+            while !Task.isCancelled {
+                let target = resumeDeadline
+                let now = ContinuousClock.now
+                if now >= target { break }
+                do {
+                    try await Task.sleep(until: target, clock: .continuous)
+                } catch {
+                    return
+                }
+            }
             guard !Task.isCancelled else { return }
+            resumeTask = nil
             guard isUserScrolling else { return }
             isUserScrolling = false
             onResume()

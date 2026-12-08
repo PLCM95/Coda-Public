@@ -7,6 +7,7 @@ import SwiftUI
 struct KaraokeGlyphRenderer {
     struct Tile {
         let image: CGImage
+        var glowImage: CGImage?
         let rect: CGRect
         let timings: [LyricTimingTextAttribute]
         /// Outside this span the glyph is wholly unsung or wholly settled.
@@ -15,6 +16,7 @@ struct KaraokeGlyphRenderer {
 
         init(image: CGImage, rect: CGRect, timings: [LyricTimingTextAttribute]) {
             self.image = image
+            self.glowImage = nil
             self.rect = rect
             self.timings = timings
             begin = timings.map { min($0.startTime, $0.syllableStartTime, $0.wordStartTime) }.min() ?? 0
@@ -29,16 +31,35 @@ struct KaraokeGlyphRenderer {
             if timings.isEmpty { return .init(reveal: 1, lift: 0, emphasis: 0, glow: 0) }
             if time < begin { return .init(reveal: 0, lift: 0, emphasis: 0, glow: 0) }
             if time > finish { return .init(reveal: 1, lift: reduced ? 0 : 1, emphasis: 0, glow: 0) }
-            let states = timings.map { KaraokeGlyphVisualState.state(timing: $0, at: time) }
+            if timings.count == 1 {
+                let single = KaraokeGlyphVisualState.state(timing: timings[0], at: time)
+                return reduced ? .init(reveal: single.reveal, lift: 0, emphasis: 0, glow: 0) : single
+            }
+            var revealSum = 0.0
+            var maxLift = 0.0
+            var maxEmphasis = 0.0
+            var maxGlow = 0.0
+            for timing in timings {
+                let s = KaraokeGlyphVisualState.state(timing: timing, at: time)
+                revealSum += s.reveal
+                if !reduced {
+                    if s.lift > maxLift { maxLift = s.lift }
+                    if s.emphasis > maxEmphasis { maxEmphasis = s.emphasis }
+                    if s.glow > maxGlow { maxGlow = s.glow }
+                }
+            }
             return .init(
-                reveal: states.map(\.reveal).reduce(0, +) / Double(states.count),
-                lift: reduced ? 0 : (states.map(\.lift).max() ?? 0),
-                emphasis: reduced ? 0 : (states.map(\.emphasis).max() ?? 0),
-                glow: reduced ? 0 : (states.map(\.glow).max() ?? 0)
+                reveal: revealSum / Double(timings.count),
+                lift: maxLift,
+                emphasis: maxEmphasis,
+                glow: maxGlow
             )
         }
     }
     private var lastPhases: [SIMD4<Int16>] = []
+    private var cachedStates: [KaraokeGlyphVisualState.State] = []
+    private var cachedStatesTime: TimeInterval = .nan
+    private var cachedStatesReduced = false
     private var cachedScale: CGFloat = 0
     private var tiles: [Tile] = []
     private var cachedBounds: CGRect = .null
@@ -52,6 +73,8 @@ struct KaraokeGlyphRenderer {
         attributed = RubyAttributedString.make(segments, style: style)
         size = style.size
         cachedBounds = .null
+        cachedStatesTime = .nan
+        cachedStates.removeAll(keepingCapacity: true)
         tiles = []
         let joined = words.map(\.text).joined()
         let source = TimedLyricTextBuilder.attributes(from: words.map {
@@ -78,24 +101,51 @@ struct KaraokeGlyphRenderer {
         }
     }
 
+    private mutating func evaluateStates(at time: TimeInterval, reduced: Bool) {
+        if cachedStatesTime == time, cachedStatesReduced == reduced, cachedStates.count == tiles.count {
+            return
+        }
+        cachedStatesTime = time
+        cachedStatesReduced = reduced
+        if cachedStates.count != tiles.count {
+            cachedStates = tiles.map { $0.phase(at: time, reduced: reduced) }
+        } else {
+            for i in tiles.indices {
+                cachedStates[i] = tiles[i].phase(at: time, reduced: reduced)
+            }
+        }
+    }
+
     /// Union of the glyphs whose visible state moved since the last call. Only
     /// these need repainting; nil when the frame would be identical.
     mutating func invalidatedRect(at time: TimeInterval) -> CGRect? {
         let reduced = Platform.isReduceMotionEnabled
-        let phases = tiles.map { tile in
-            let state = tile.phase(at: time, reduced: reduced)
-            return SIMD4<Int16>([state.reveal, state.lift, state.emphasis, state.glow]
-                .map { Int16(($0 * 128).rounded()) })
-        }
-        guard lastPhases.count == phases.count else {
-            lastPhases = phases
+        evaluateStates(at: time, reduced: reduced)
+        guard lastPhases.count == tiles.count else {
+            lastPhases = cachedStates.map { state in
+                SIMD4<Int16>(
+                    Int16((state.reveal * 128).rounded()),
+                    Int16((state.lift * 128).rounded()),
+                    Int16((state.emphasis * 128).rounded()),
+                    Int16((state.glow * 128).rounded())
+                )
+            }
             return tiles.isEmpty ? nil : cachedBounds.insetBy(dx: -size, dy: -size)
         }
         var dirty = CGRect.null
-        for index in phases.indices where phases[index] != lastPhases[index] {
-            dirty = dirty.union(paintedRect(tiles[index]))
+        for index in tiles.indices {
+            let state = cachedStates[index]
+            let quantized = SIMD4<Int16>(
+                Int16((state.reveal * 128).rounded()),
+                Int16((state.lift * 128).rounded()),
+                Int16((state.emphasis * 128).rounded()),
+                Int16((state.glow * 128).rounded())
+            )
+            if quantized != lastPhases[index] {
+                lastPhases[index] = quantized
+                dirty = dirty.union(paintedRect(tiles[index]))
+            }
         }
-        lastPhases = phases
         return dirty.isNull ? nil : dirty.integral
     }
 
@@ -105,12 +155,44 @@ struct KaraokeGlyphRenderer {
                           dy: -(size * 0.37 + tile.rect.height * 0.04 + 2))
     }
 
+    private static func glowPadding(for size: CGFloat) -> CGFloat {
+        floor(size * 0.28 + 2)
+    }
+
+    /// Pre-bakes the soft white Gaussian glow halo once at 1x point resolution so
+    /// 60 fps display-link redraws only alpha-blend a tiny cached bitmap instead
+    /// of running a 26 px software `CGContext.setShadow` convolution every frame.
+    private static func makeGlowImage(for tile: Tile, size: CGFloat) -> CGImage? {
+        let pad = glowPadding(for: size)
+        let width = Int(ceil(tile.rect.width + pad * 2))
+        let height = Int(ceil(tile.rect.height + pad * 2))
+        guard width > 0, height > 0, width < 2048, height < 2048,
+              let glowContext = CGContext(
+                  data: nil, width: width, height: height,
+                  bitsPerComponent: 8, bytesPerRow: 0,
+                  space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+        let shift = CGFloat(width) + size + 16
+        glowContext.setShadow(
+            offset: CGSize(width: -shift, height: 0),
+            blur: size * 0.24,
+            color: CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+        )
+        glowContext.draw(
+            tile.image,
+            in: CGRect(x: pad + shift, y: pad, width: tile.rect.width, height: tile.rect.height)
+        )
+        return glowContext.makeImage()
+    }
+
     mutating func draw(in bounds: CGRect, context: CGContext, at time: TimeInterval, scale tileScale: CGFloat = 2) {
         guard let attributed, bounds.width > 0, bounds.height > 0 else { return }
         if cachedBounds != bounds || cachedScale != tileScale {
             cachedBounds = bounds
             cachedScale = tileScale
             lastPhases = []
+            cachedStatesTime = .nan
             tiles = makeTiles(attributed, bounds: bounds, scale: tileScale)
         }
         guard !tiles.isEmpty else {
@@ -118,30 +200,42 @@ struct KaraokeGlyphRenderer {
             return
         }
         let reduced = Platform.isReduceMotionEnabled
+        evaluateStates(at: time, reduced: reduced)
         let clip = context.boundingBoxOfClipPath
-        for tile in tiles where paintedRect(tile).intersects(clip) {
-            let state = tile.phase(at: time, reduced: reduced)
+        let pad = Self.glowPadding(for: size)
+        for index in tiles.indices where paintedRect(tiles[index]).intersects(clip) {
+            let state = cachedStates[index]
+            let tileRect = tiles[index].rect
             context.saveGState()
             let scale = 1 + CGFloat(state.emphasis) * 0.075
-            context.translateBy(x: tile.rect.midX, y: tile.rect.midY + CGFloat(state.lift) * size * 0.065)
+            context.translateBy(x: tileRect.midX, y: tileRect.midY + CGFloat(state.lift) * size * 0.065)
             context.scaleBy(x: scale, y: scale)
-            let rect = CGRect(x: -tile.rect.width / 2, y: -tile.rect.height / 2,
-                              width: tile.rect.width, height: tile.rect.height)
+            let rect = CGRect(x: -tileRect.width / 2, y: -tileRect.height / 2,
+                              width: tileRect.width, height: tileRect.height)
             context.setAlpha(0.28)
-            context.draw(tile.image, in: rect)
+            context.draw(tiles[index].image, in: rect)
             if state.reveal > 0 {
-                context.setAlpha(1)
-                // Shadow is applied to the revealed layer, so unsung ink cannot glow.
                 if state.glow > 0.004 {
-                    context.setShadow(offset: .zero, blur: size * 0.24,
-                                      color: PlatformColor.white.withAlphaComponent(state.glow * 0.65).cgColor)
+                    if tiles[index].glowImage == nil {
+                        tiles[index].glowImage = Self.makeGlowImage(for: tiles[index], size: size)
+                    }
+                    if let glowImage = tiles[index].glowImage {
+                        let glowAlpha = CGFloat(state.glow * 0.65 * min(1, state.reveal * 1.15))
+                        context.setAlpha(glowAlpha)
+                        context.draw(
+                            glowImage,
+                            in: CGRect(x: rect.minX - pad, y: rect.minY - pad,
+                                       width: CGFloat(glowImage.width), height: CGFloat(glowImage.height))
+                        )
+                    }
                 }
+                context.setAlpha(1)
                 if state.reveal >= 1 {
-                    context.draw(tile.image, in: rect)
+                    context.draw(tiles[index].image, in: rect)
                 } else {
                     // Bounded: an open-ended layer covers the whole line per glyph.
                     context.beginTransparencyLayer(in: rect, auxiliaryInfo: nil)
-                    context.draw(tile.image, in: rect)
+                    context.draw(tiles[index].image, in: rect)
                     context.setBlendMode(.destinationIn)
                     let feather = min(rect.width * 0.45, size * 0.22)
                     let front = rect.minX - feather + (rect.width + 2 * feather) * state.reveal

@@ -164,7 +164,7 @@ enum LyricsParser {
         return lines.indices.filter { !drop.contains($0) }.map { lines[$0] }.joined(separator: "\n")
     }
 
-    static func parse(_ response: LyricResponse, track: Track? = nil) -> ParsedLyrics {
+    static func parse(_ response: LyricResponse, track: Track? = nil, includeAnnotations: Bool = true) -> ParsedLyrics {
         let lrc = removingCredits(fromLRC: response.lrc?.lyric ?? "")
         // Netease writes only credit lines as JSON inside YRC.
         let yrc = (response.yrc?.lyric ?? "").components(separatedBy: .newlines)
@@ -194,6 +194,7 @@ enum LyricsParser {
         }
         result.timeline = native
         result.lines = native.enumerated().map { adapt($0.element, id: $0.offset, wordTiming: true) }
+        guard includeAnnotations else { return result }
         if RomajiTranscriber.isJapanese(result.lines.map(\.text)) {
             for index in result.lines.indices {
                 if result.lines[index].romaji == nil {

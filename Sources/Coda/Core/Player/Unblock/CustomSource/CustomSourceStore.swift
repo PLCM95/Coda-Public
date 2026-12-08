@@ -71,6 +71,8 @@ final class CustomSourceStore: ObservableObject {
     private var runtimes: [String: LXScriptRuntime] = [:]
     /// Finishes only once the runtime is registered, so every waiter can use it.
     private var loading: [String: (token: UUID, task: Task<LXScriptRuntime.Capabilities, Error>)] = [:]
+    private var idleUnloadTask: Task<Void, Never>?
+    private static let idleRuntimeTimeout: Duration = .seconds(300)
     private let fileURL: URL
 
     init(fileURL: URL = CodaDirectories.applicationSupport("CustomSources").appendingPathComponent("sources.json")) {
@@ -286,9 +288,31 @@ final class CustomSourceStore: ObservableObject {
 
     /// The loaded runtime and its declared platforms, loading the script on first use.
     func runtime(for id: String) async throws -> (LXScriptRuntime, LXScriptRuntime.Capabilities) {
+        scheduleIdleUnload()
         let capabilities = try await capabilities(of: id)
         guard let runtime = runtimes[id] else { throw LXScriptRuntime.RuntimeError.notLoaded }
+        scheduleIdleUnload()
         return (runtime, capabilities)
+    }
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { [weak self] in
+            do { try await Task.sleep(for: Self.idleRuntimeTimeout) }
+            catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.idleUnloadTask = nil
+            guard self.loading.isEmpty, self.measurements.isEmpty else {
+                self.scheduleIdleUnload()
+                return
+            }
+            for id in Array(self.runtimes.keys) {
+                self.runtimes.removeValue(forKey: id)?.close()
+                if self.statuses[id] == .ready {
+                    self.statuses[id] = .idle
+                }
+            }
+        }
     }
 
     @discardableResult

@@ -200,6 +200,7 @@ struct PlaylistDetailView: View {
             .id("playlistTop")
         }
         #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
         .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         #endif
         .loadingCrossfade(model.isLoading)
@@ -208,8 +209,31 @@ struct PlaylistDetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
-        .modifier(PullToSearchModifier(enabled: usesPhoneHeader, text: $model.filter, prompt: String(localized: "在歌单中搜索")))
+        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $model.filter, prompt: String(localized: "在歌单中搜索")))
+        .toolbar {
+            if usesPhoneHeader, let detail = displayedDetail, canSubscribe(detail) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { toggleSubscribe(detail) } label: {
+                        CollectionStarIcon(isSelected: detail.subscribed || isOwnPlaylist)
+                    }
+                    .tint(.primary)
+                    .disabled(isSubscribing)
+                    .accessibilityLabel((detail.subscribed || isOwnPlaylist) ? String(localized: "取消收藏歌单") : String(localized: "收藏歌单"))
+                    .accessibilityIdentifier("playlistSubscribe")
+                }
+            }
+        }
         #endif
+        .sheet(isPresented: $showFullDescription) {
+            ScenePreservingScrollView {
+                Text(displayedDetail?.description ?? "")
+                    .padding(Theme.Spacing.page)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            #endif
+        }
     }
 
     @ViewBuilder
@@ -342,59 +366,71 @@ struct PlaylistDetailView: View {
                 player.play(tracks: playable, source: detail.playSource,
                             context: .playlist(id: playlistID, name: detail.name))
             },
+            onShufflePlay: {
+                player.playShuffled(tracks: playable, source: detail.playSource,
+                                    context: .playlist(id: playlistID, name: detail.name))
+            },
             horizontalPadding: horizontalPadding
         ) {
             playlistMoreMenu(detail)
         }
     }
+
     private func playlistMoreMenu(_ detail: PlaylistDetail) -> some View {
         Menu {
-                if let description = detail.description, !description.isEmpty {
-                    Button { showFullDescription = true } label: {
-                        Label("歌单简介", systemImage: "text.alignleft")
+            #if os(iOS)
+            if usesPhoneHeader {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        showSearch = true
                     }
+                } label: {
+                    Label("在歌单中搜索", systemImage: "magnifyingglass")
                 }
-                if isLikedPlaylist, provider.supports(.intelligenceList) {
-                    Button(action: startHeartbeat) { Label("心动", systemImage: "waveform.path.ecg") }
-                        .disabled(playable.isEmpty)
-                }
-            if isOwnPlaylist, !isLikedPlaylist, provider.supportsPlaylistRename {
-                Button("重命名歌单") {
-                    playlistName = detail.name
-                    showRename = true
-                }
-                .disabled(isRenaming || isDeleting)
             }
-            if isOwnPlaylist, !isLikedPlaylist, provider.supports(.playlistDeletion) {
-                Button("删除歌单", role: .destructive) { confirmDelete = true }
-                    .disabled(isDeleting)
-            }
-            Menu {
-                Picker("排序方式", selection: $model.sortOrder) {
-                    ForEach(PlaylistTrackSort.allCases, id: \.self) { order in
-                        Text(LocalizedStringKey(order.rawValue)).tag(order)
-                    }
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
-            DownloadCollectionButton(tracks: model.tracks, owner: "playlist:\(playlistID)", name: detail.name,
-                                     enabled: model.canDownloadAll, menuPresentation: true)
+            #endif
+            playlistMoreMenuItems(detail)
         } label: {
             PlaylistMoreLabel()
         }
-        .sheet(isPresented: $showFullDescription) {
-            ScenePreservingScrollView {
-                Text(detail.description ?? "")
-                    .padding(Theme.Spacing.page)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            #if os(iOS)
-            .presentationDetents([.medium, .large])
-            #endif
-        }
+        .tint(.primary)
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier("playlistMoreActions")
+    }
+
+    @ViewBuilder
+    private func playlistMoreMenuItems(_ detail: PlaylistDetail) -> some View {
+        if let description = detail.description, !description.isEmpty {
+            Button { showFullDescription = true } label: {
+                Label("歌单简介", systemImage: "text.alignleft")
+            }
+        }
+        if isLikedPlaylist, provider.supports(.intelligenceList) {
+            Button(action: startHeartbeat) { Label("心动", systemImage: "waveform.path.ecg") }
+                .disabled(playable.isEmpty)
+        }
+        if isOwnPlaylist, !isLikedPlaylist, provider.supportsPlaylistRename {
+            Button("重命名歌单") {
+                playlistName = detail.name
+                showRename = true
+            }
+            .disabled(isRenaming || isDeleting)
+        }
+        if isOwnPlaylist, !isLikedPlaylist, provider.supports(.playlistDeletion) {
+            Button("删除歌单", role: .destructive) { confirmDelete = true }
+                .disabled(isDeleting)
+        }
+        Menu {
+            Picker("排序方式", selection: $model.sortOrder) {
+                ForEach(PlaylistTrackSort.allCases, id: \.self) { order in
+                    Text(LocalizedStringKey(order.rawValue)).tag(order)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+        DownloadCollectionButton(tracks: model.tracks, owner: "playlist:\(playlistID)", name: detail.name,
+                                 enabled: model.canDownloadAll, menuPresentation: true)
     }
 
     /// Gray tracks resolve from other sources, so every track is playable.

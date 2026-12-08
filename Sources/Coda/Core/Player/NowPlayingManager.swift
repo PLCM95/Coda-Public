@@ -11,6 +11,7 @@ final class NowPlayingManager {
     private var artworkTask: Task<Void, Never>?
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
+    private var elapsedAnchor: (elapsed: TimeInterval, rate: Double, uptime: TimeInterval)?
 
     private init() {}
 
@@ -145,6 +146,7 @@ final class NowPlayingManager {
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = .playing
+        elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
         refreshLikeState()
 
         artworkTask?.cancel()
@@ -165,6 +167,14 @@ final class NowPlayingManager {
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let anchor = elapsedAnchor, anchor.rate == rate {
+            let projected = anchor.elapsed + max(0, now - anchor.uptime) * anchor.rate
+            if abs(projected - elapsed) < 0.85 {
+                return
+            }
+        }
+        elapsedAnchor = (elapsed, rate, now)
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -175,6 +185,7 @@ final class NowPlayingManager {
         artworkTask?.cancel()
         artworkTask = nil
         info = [:]
+        elapsedAnchor = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         MPRemoteCommandCenter.shared().likeCommand.isActive = false

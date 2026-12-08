@@ -32,10 +32,9 @@ struct FMView: View {
     private var backdrop: some View {
         ZStack {
             Platform.windowBackgroundColor
-            if let cover = track?.album.picUrl?.resizedImageURL(384) {
-                CachedAsyncImage(url: cover)
+            if let picUrl = track?.album.picUrl {
+                PreblurredArtworkView(artworkURL: picUrl, pixelLimit: 160, radius: 28)
                     .scaledToFill()
-                    .blur(radius: 80)
                     .opacity(colorScheme == .dark ? 0.45 : 0.3)
                     .saturation(1.4)
             }

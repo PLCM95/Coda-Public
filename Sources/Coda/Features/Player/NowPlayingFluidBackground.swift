@@ -223,6 +223,24 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
             bandsLow = SIMD4(band(0), band(1), band(2), band(3))
             bandsHigh = SIMD4(band(4), band(5), 0, 0)
         }
+
+        init(size: SIMD2<Float>, time: Float, darkness: Float, blend: Float, contrast: Float,
+             energy: Float, doubleBands bands: [Double], pulse: Float, melodyPulse: Float,
+             melody: Float, detail: Float) {
+            self.size = size
+            self.time = time
+            self.darkness = darkness
+            self.blend = blend
+            self.contrast = contrast
+            self.energy = energy
+            self.pulse = pulse
+            self.melodyPulse = melodyPulse
+            self.melody = melody
+            self.detail = detail
+            func band(_ i: Int) -> Float { i < bands.count ? Float(bands[i]) : 0 }
+            bandsLow = SIMD4(band(0), band(1), band(2), band(3))
+            bandsHigh = SIMD4(band(4), band(5), 0, 0)
+        }
     }
 
     private init() {
@@ -575,6 +593,7 @@ final class FluidBackgroundNativeView: PlatformView {
     private var reducedMotion = false
     private var motion = FluidBackgroundMotion()
     private var bandScratch = [Double](repeating: 0, count: FluidBackgroundMotion.bandCount)
+    private let spectrumConsumerID = UUID()
     private var artworkID: ObjectIdentifier?
     private var preparation: Task<Void, Never>?
     private var current: MTLTexture?
@@ -593,6 +612,8 @@ final class FluidBackgroundNativeView: PlatformView {
         backgroundColor = .black
         isUserInteractionEnabled = false
         layer.addSublayer(fallback)
+        NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
+            name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
             name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(resumeRendering),
@@ -630,6 +651,7 @@ final class FluidBackgroundNativeView: PlatformView {
     deinit {
         NotificationCenter.default.removeObserver(self)
         link?.invalidate()
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
         initialization?.cancel()
         preparation?.cancel()
     }
@@ -639,6 +661,7 @@ final class FluidBackgroundNativeView: PlatformView {
         link?.invalidate()
         link = nil
         lastTime = nil
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
     }
 
     @objc private func resumeRendering() {
@@ -731,7 +754,7 @@ final class FluidBackgroundNativeView: PlatformView {
         #if os(iOS)
         // Also guard native callbacks (layout/artwork completion) while the
         // SwiftUI scene environment is still catching up with UIKit.
-        guard UIApplication.shared.applicationState != .background else {
+        guard UIApplication.shared.applicationState == .active else {
             suspendRendering()
             return
         }
@@ -742,15 +765,17 @@ final class FluidBackgroundNativeView: PlatformView {
             link?.invalidate()
             link = nil
             lastTime = nil
+            AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
             return
         }
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: running && !reducedMotion)
         guard link == nil else { return }
         #if os(macOS)
         let display = displayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
         #else
         let display = CADisplayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
-        display.preferredFramesPerSecond = 30
         #endif
+        display.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         display.add(to: .main, forMode: .common)
         link = display
     }
@@ -758,7 +783,9 @@ final class FluidBackgroundNativeView: PlatformView {
     fileprivate func step(_ display: CADisplayLink) {
         let now = CACurrentMediaTime()
         guard let lastTime else { self.lastTime = now; return }
-        guard now - lastTime >= 1.0 / 32 else { return }
+        // `CAFrameRateRange` paces the link at ~30 Hz; only guard against
+        // higher-rate macOS bursts without dropping slightly early ProMotion ticks.
+        guard now - lastTime >= 1.0 / 38 else { return }
         let delta = min(now - lastTime, 0.1)
         self.lastTime = now
         dark += (targetDark - dark) * Float(1 - exp(-delta / 0.25))
@@ -786,7 +813,7 @@ final class FluidBackgroundNativeView: PlatformView {
         let uniforms = ArtworkFlowRenderer.Uniforms(size: SIMD2(Float(bounds.width), Float(bounds.height)),
             time: Float(motion.time), darkness: dark, blend: Float(blend * blend * (3 - 2 * blend)),
             contrast: increasedContrast ? 1 : 0, energy: Float(motion.energy),
-            bands: motion.bands.map(Float.init), pulse: Float(motion.pulse),
+            doubleBands: motion.bands, pulse: Float(motion.pulse),
             melodyPulse: Float(motion.melodyPulse), melody: Float(motion.melody), detail: Float(motion.detail))
         let previous = previous
         // CAMetalLayer must be visible before nextDrawable, but no Metal wait

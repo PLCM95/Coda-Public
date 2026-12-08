@@ -234,6 +234,7 @@ actor ImageCache {
 
     private func diskImage(for key: String, requestedURL: URL) async -> PlatformImage? {
         let fileURL = directory.appendingPathComponent(key)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
         return await Task.detached(priority: .userInitiated) {
             guard let data = try? Data(contentsOf: fileURL) else { return nil }
             return Self.decode(data, for: requestedURL)
@@ -333,6 +334,8 @@ actor ImageCache {
                 let replacement = tier.map { "$1R\($0)x\($0)$2" } ?? "$1$2"
                 components.path = originalPath.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
                 guard let candidate = components.url, candidate != sourceURL else { continue }
+                if let entry = memory.object(forKey: candidate.absoluteString as NSString),
+                   let preview = Self.preview(entry.image, for: url) { return preview }
                 let key = Self.cacheKey(for: candidate)
                 if let image = await diskImage(for: key, requestedURL: url) { return image }
             }
@@ -342,7 +345,7 @@ actor ImageCache {
         let otherItems = components.queryItems?.filter { $0.name != "param" } ?? []
         // Sizes used by app surfaces, including existing on-disk caches from
         // before cross-size fallback. Probe largest first without a disk scan.
-        let sizes = [1024, 768, 640, 512, 384, 256, 160, 128, 120, 96, 80, 64, 48]
+        let sizes = [1536, 1024, 768, 640, 512, 384, 256, 160, 144, 128, 120, 96, 80, 64, 48]
         for size in [nil] + sizes.map(Optional.some) {
             components.queryItems = otherItems + (size.map { [URLQueryItem(name: "param", value: "\($0)y\($0)")] } ?? [])
             if components.queryItems?.isEmpty == true { components.queryItems = nil }

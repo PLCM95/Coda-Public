@@ -22,19 +22,15 @@ struct MainWindow: View {
     @State private var viewportSize = SceneViewportSize()
     @State private var compactPageBackground: Color?
     #endif
-    #if os(macOS)
     // Observe only the chrome flags. Every other PlayerService change (queue,
     // buffering, lyrics, quality) would otherwise re-render the window and
-    // re-diff the whole hosted navigation tree.
+    // re-diff the whole hosted navigation tree on both macOS and iPadOS.
     @ObservedObject private var playerChrome = PlayerChromeState.shared
     private var player: PlayerService { PlayerService.shared }
     private var showNowPlayingBinding: Binding<Bool> {
         Binding(get: { PlayerService.shared.showNowPlaying },
                 set: { PlayerService.shared.showNowPlaying = $0 })
     }
-    #else
-    @EnvironmentObject private var player: PlayerService
-    #endif
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var toasts: ToastCenter

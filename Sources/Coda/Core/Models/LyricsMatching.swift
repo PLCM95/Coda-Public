@@ -111,17 +111,23 @@ enum LyricsMatching {
         return score - 15
     }
 
-    /// Score real word coverage rather than trusting a provider's format label.
-    static func qualityScore(_ response: LyricResponse, duration: TimeInterval, track: Track? = nil) -> Double? {
-        let parsed = LyricsParser.parse(response, track: track)
-        if parsed.isInstrumental { return 0 }
+    struct ScoredCandidate {
+        let candidate: LyricsCandidate
+        let score: Double
+        let instrumental: Bool
+    }
+
+    private static func evaluateQuality(_ response: LyricResponse, duration: TimeInterval, track: Track? = nil) -> (quality: Double?, instrumental: Bool) {
+        let parsed = LyricsParser.parse(response, track: track, includeAnnotations: false)
+        let instrumental = response.pureMusic == true || parsed.isInstrumental
+        if parsed.isInstrumental { return (0, instrumental) }
         // Credit lines are already removed by the parser.
         let lines = parsed.lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !lines.isEmpty else { return nil }
+        guard !lines.isEmpty else { return (nil, instrumental) }
         var previous: TimeInterval = -1
         for line in lines {
             guard line.time.isFinite, line.time >= 0, line.time >= previous,
-                  duration <= 0 || line.time <= duration + 10 else { return nil }
+                  duration <= 0 || line.time <= duration + 10 else { return (nil, instrumental) }
             previous = line.time
         }
         let timed = lines.filter { line in
@@ -136,21 +142,33 @@ enum LyricsMatching {
         }.count
         let wordBonus = 24 * Double(timed) / Double(lines.count)
         let translated = lines.filter { $0.translation?.isEmpty == false }.count
-        return wordBonus + 2 * Double(translated) / Double(lines.count)
+        return (wordBonus + 2 * Double(translated) / Double(lines.count), instrumental)
+    }
+
+    /// Score real word coverage rather than trusting a provider's format label.
+    static func qualityScore(_ response: LyricResponse, duration: TimeInterval, track: Track? = nil) -> Double? {
+        evaluateQuality(response, duration: duration, track: track).quality
     }
 
     static func isInstrumental(_ candidate: LyricsCandidate) -> Bool {
-        candidate.response.pureMusic == true || LyricsParser.parse(candidate.response).isInstrumental
+        candidate.response.pureMusic == true || LyricsParser.parse(candidate.response, includeAnnotations: false).isInstrumental
+    }
+
+    static func evaluate(_ candidate: LyricsCandidate, for track: Track) -> ScoredCandidate? {
+        guard candidate.source != .automatic else { return nil }
+        let evaluated = evaluateQuality(candidate.response, duration: track.duration, track: track)
+        guard let quality = evaluated.quality else { return nil }
+        if candidate.matchedByID {
+            return ScoredCandidate(candidate: candidate, score: 100 + quality, instrumental: evaluated.instrumental)
+        }
+        guard let metadata = metadataScore(title: candidate.title, artists: candidate.artists, album: candidate.album,
+                                           duration: candidate.duration, track: track,
+                                           instrumental: evaluated.instrumental) else { return nil }
+        return ScoredCandidate(candidate: candidate, score: metadata + quality, instrumental: evaluated.instrumental)
     }
 
     static func score(_ candidate: LyricsCandidate, for track: Track) -> Double? {
-        guard candidate.source != .automatic,
-              let quality = qualityScore(candidate.response, duration: track.duration, track: track) else { return nil }
-        if candidate.matchedByID { return 100 + quality }
-        guard let metadata = metadataScore(title: candidate.title, artists: candidate.artists, album: candidate.album,
-                                           duration: candidate.duration, track: track,
-                                           instrumental: isInstrumental(candidate)) else { return nil }
-        return metadata + quality
+        evaluate(candidate, for: track)?.score
     }
 
     /// Each platform reports instrumentals its own way; providers translate
@@ -159,10 +177,10 @@ enum LyricsMatching {
     /// none of them has real lyrics, since an instrumental flag on a
     /// mismatched recording (an accompaniment upload) is the likelier error.
     static func best(_ candidates: [LyricsCandidate], for track: Track) -> LyricsSelection? {
-        let scored = candidates.compactMap { candidate -> (candidate: LyricsCandidate, score: Double, instrumental: Bool)? in
-            guard let score = score(candidate, for: track) else { return nil }
-            return (candidate, score, isInstrumental(candidate))
-        }
+        bestScored(candidates.compactMap { evaluate($0, for: track) })
+    }
+
+    static func bestScored(_ scored: [ScoredCandidate]) -> LyricsSelection? {
         if let native = scored.first(where: { $0.candidate.matchedByID && $0.instrumental }) {
             return LyricsSelection(source: native.candidate.source, response: native.candidate.response)
         }

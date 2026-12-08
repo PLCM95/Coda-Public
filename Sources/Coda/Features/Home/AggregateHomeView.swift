@@ -453,6 +453,11 @@ struct AggregatePageView: View {
         }
     }
 
+    private var isArtistsPage: Bool {
+        if case .artists = page { return true }
+        return false
+    }
+
     private var grid: some View {
         ScenePreservingScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.component) {
@@ -460,7 +465,7 @@ struct AggregatePageView: View {
                     PlatformMark(provider: page.provider, size: 32)
                     Text(page.title).font(Theme.Typography.detailTitle).lineLimit(1)
                 }
-                CardGrid { cards }
+                CardGrid(compactColumns: isArtistsPage ? 3 : 2) { cards }
                 PlayerClearanceSpacer()
             }
             .padding(.horizontal, Theme.Layout.contentInset)
@@ -505,6 +510,7 @@ private struct AggregateSongsPage: View {
     @State private var filter = ""
     @State private var sort: MusicLibrarySort = .original
     @State private var searchFocused = false
+    @State private var showSearch = false
     private var phoneLayout = PhonePageLayout()
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
     private let player = PlayerService.shared
@@ -569,6 +575,7 @@ private struct AggregateSongsPage: View {
             }
         }
         #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
         .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         #endif
         .loadingCrossfade(isLoading)
@@ -578,7 +585,7 @@ private struct AggregateSongsPage: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
-        .modifier(PullToSearchModifier(enabled: usesPhoneHeader, text: $filter, prompt: String(localized: "在推荐中搜索")))
+        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
         #endif
     }
 
@@ -598,23 +605,41 @@ private struct AggregateSongsPage: View {
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty, isSaving: false,
                 onToggleSaved: {},
                 onPlayAll: { player.play(tracks: displayed, source: .none) },
+                onShufflePlay: { player.playShuffled(tracks: displayed, source: .none) },
                 showsSaveButton: false
             ) {
                 Menu {
-                    Menu {
-                        Picker("排序方式", selection: $sort) {
-                            ForEach(MusicLibrarySort.allCases, id: \.self) { order in
-                                Text(LocalizedStringKey(order.rawValue)).tag(order)
+                    #if os(iOS)
+                    if usesPhoneHeader {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
                             }
+                        } label: {
+                            Label("在推荐中搜索", systemImage: "magnifyingglass")
                         }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
-                    DownloadCollectionButton(tracks: tracks, owner: "aggregate:\(page):\(SidebarResources.dailyPeriod())",
-                                             name: page.title, enabled: !tracks.isEmpty, menuPresentation: true)
+                    }
+                    #endif
+                    aggregateMoreMenuItems
                 } label: { PlaylistMoreLabel() }
+                .tint(.primary)
                 .accessibilityLabel("更多操作")
             }
         }
+    }
+
+    @ViewBuilder
+    private var aggregateMoreMenuItems: some View {
+        Menu {
+            Picker("排序方式", selection: $sort) {
+                ForEach(MusicLibrarySort.allCases, id: \.self) { order in
+                    Text(LocalizedStringKey(order.rawValue)).tag(order)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+        DownloadCollectionButton(tracks: tracks, owner: "aggregate:\(page):\(SidebarResources.dailyPeriod())",
+                                 name: page.title, enabled: !tracks.isEmpty, menuPresentation: true)
     }
 }

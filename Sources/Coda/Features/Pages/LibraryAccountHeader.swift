@@ -219,7 +219,7 @@ private struct LibraryAvatarFlow: View {
 
     @ViewBuilder
     private func avatar(_ entry: Entry) -> some View {
-        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:))) { placeholder }
+        CachedAsyncImage(url: entry.avatarURL.flatMap { $0.resizedImageURL(160) ?? URL(string: $0) }) { placeholder }
     }
 
     private var placeholder: some View {

@@ -12,6 +12,7 @@ struct DailySongsView: View {
     private var errorMessage: String? { resource.value.isEmpty ? resource.error : nil }
 
     @State private var searchFocused = false
+    @State private var showSearch = false
 
     var phoneLayout = PhonePageLayout()
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
@@ -61,6 +62,7 @@ struct DailySongsView: View {
             }
         }
         #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
         .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         #endif
         .loadingCrossfade(isLoading)
@@ -74,7 +76,7 @@ struct DailySongsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
-        .modifier(PullToSearchModifier(enabled: usesPhoneHeader, text: $filter, prompt: String(localized: "在推荐中搜索")))
+        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
         #endif
         .panelRefresh(key: "daily") { await load(force: $0, afresh: $0) }
         .safeAreaInset(edge: .top) {
@@ -108,27 +110,45 @@ struct DailySongsView: View {
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty,
                 isSaving: false, onToggleSaved: {},
                 onPlayAll: { player.play(tracks: displayed, source: .daily, context: .daily) },
+                onShufflePlay: { player.playShuffled(tracks: displayed, source: .daily, context: .daily) },
                 showsSaveButton: false
             ) {
                 Menu {
-                    Menu {
-                        Picker("排序方式", selection: $sort) {
-                            ForEach(MusicLibrarySort.allCases, id: \.self) { order in
-                                Text(LocalizedStringKey(order.rawValue)).tag(order)
+                    #if os(iOS)
+                    if usesPhoneHeader {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
                             }
+                        } label: {
+                            Label("在推荐中搜索", systemImage: "magnifyingglass")
                         }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
-                    DownloadCollectionButton(tracks: tracks, owner: "daily:\(SidebarResources.dailyPeriod())",
-                                             name: pageTitle,
-                                             enabled: !tracks.isEmpty && !isLoading,
-                                             menuPresentation: true)
+                    }
+                    #endif
+                    dailyMoreMenuItems
                 } label: { PlaylistMoreLabel() }
+                .tint(.primary)
                 .accessibilityLabel("更多操作")
                 .accessibilityIdentifier("dailyMoreActions")
             }
         }
+    }
+
+    @ViewBuilder
+    private var dailyMoreMenuItems: some View {
+        Menu {
+            Picker("排序方式", selection: $sort) {
+                ForEach(MusicLibrarySort.allCases, id: \.self) { order in
+                    Text(LocalizedStringKey(order.rawValue)).tag(order)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+        DownloadCollectionButton(tracks: tracks, owner: "daily:\(SidebarResources.dailyPeriod())",
+                                 name: pageTitle,
+                                 enabled: !tracks.isEmpty && !isLoading,
+                                 menuPresentation: true)
     }
 
     private func load(force: Bool = true, afresh: Bool = false) async {

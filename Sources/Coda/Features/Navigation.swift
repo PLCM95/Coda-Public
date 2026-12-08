@@ -37,7 +37,7 @@ extension EnvironmentValues {
 
 struct PlayerChromeModifier: ViewModifier {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playerChrome = PlayerChromeState.shared
     let geometry: MainColumnGeometry
 
     func body(content: Content) -> some View {
@@ -50,12 +50,12 @@ struct PlayerChromeModifier: ViewModifier {
             .overlay(alignment: .trailing) {
                 rightPanel
             }
-            .animation(AppAnimation.standard, value: player.activePanel)
+            .animation(AppAnimation.standard, value: playerChrome.activePanel)
     }
 
     @ViewBuilder
     private var rightPanel: some View {
-        if let panel = player.activePanel {
+        if let panel = playerChrome.activePanel {
             Group {
                 switch panel {
                 case .lyrics:
@@ -427,15 +427,19 @@ final class PlayerChromeState: ObservableObject {
     static let shared = PlayerChromeState()
     @Published private(set) var hasCurrentTrack: Bool
     @Published private(set) var showNowPlaying: Bool
+    @Published private(set) var activePanel: RightPanel?
 
     private init() {
         let player = PlayerService.shared
         hasCurrentTrack = player.hasCurrentTrack
         showNowPlaying = player.showNowPlaying
+        activePanel = player.activePanel
         player.$currentTrack.map { $0 != nil }.removeDuplicates()
             .assign(to: &$hasCurrentTrack)
         player.$showNowPlaying.removeDuplicates()
             .assign(to: &$showNowPlaying)
+        player.$activePanel.removeDuplicates()
+            .assign(to: &$activePanel)
     }
 }
 

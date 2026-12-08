@@ -101,7 +101,7 @@ globalThis.__coda_setup__ = (key, scriptInfo) => {
   const setInterval_ = (callback, delay = 0, ...args) => {
     if (typeof callback !== 'function') throw new Error('callback required a function')
     const id = timerSeq++
-    const interval = Math.max(10, Number(delay) || 0)
+    const interval = Math.max(1000, Number(delay) || 0)
     timers.set(id, { callback, args, repeat: interval })
     host.setTimeout(key, id, interval)
     return id

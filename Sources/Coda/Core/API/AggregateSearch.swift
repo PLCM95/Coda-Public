@@ -375,3 +375,5 @@ final class AggregateFeed<Item: Identifiable> where Item.ID == Int {
         return best.values.reduce(0) { $0 + 1 / Double(10 + $1) }
     }
 }
+
+extension AggregateSearch.Hit: Equatable where Item: Equatable {}

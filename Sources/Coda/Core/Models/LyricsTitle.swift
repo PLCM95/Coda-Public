@@ -35,12 +35,11 @@ struct LyricsTitle: Equatable {
         }
         if depth > 0 { outside += current }
         // "Title - Live", "Title – 电影《X》插曲": a spaced dash starts a suffix.
-        if let dash = outside.range(of: #"\s+[-–—－]\s+"#, options: .regularExpression) {
+        if let dash = Self.firstMatchRange(of: Self.dashRegex, in: outside) {
             segments.append(String(outside[dash.upperBound...]))
             outside = String(outside[..<dash.lowerBound])
         }
-        if let feat = outside.range(of: #"\s+(feat\.?|ft\.?|featuring)\s+"#,
-                                    options: [.regularExpression, .caseInsensitive]) {
+        if let feat = Self.firstMatchRange(of: Self.featRegex, in: outside) {
             segments.append(String(outside[feat.lowerBound...]))
             outside = String(outside[..<feat.lowerBound])
         }
@@ -63,10 +62,19 @@ struct LyricsTitle: Equatable {
     private static let openers: Set<Character> = ["(", "（", "[", "【", "〔"]
     private static let closers: Set<Character> = [")", "）", "]", "】", "〕"]
 
+    private static let dashRegex = try! NSRegularExpression(pattern: #"\s+[-–—－]\s+"#)
+    private static let featRegex = try! NSRegularExpression(pattern: #"\s+(feat\.?|ft\.?|featuring)\s+"#, options: [.caseInsensitive])
+
+    private static func firstMatchRange(of regex: NSRegularExpression, in string: String) -> Range<String.Index>? {
+        let range = NSRange(string.startIndex..<string.endIndex, in: string)
+        guard let match = regex.firstMatch(in: string, range: range) else { return nil }
+        return Range(match.range, in: string)
+    }
+
     /// Tags that name a different recording or arrangement, and so different
     /// lyric timing or none at all. Remaster and similar labels are absent on
     /// purpose: the recording and its lyrics stay the same.
-    private static let tagPatterns: [(tag: String, pattern: String)] = [
+    private static let tagPatterns: [(tag: String, regex: NSRegularExpression)] = [
         ("live", #"\blive\b|现场|現場|演唱会|演唱會|音乐会|ライブ"#),
         ("inst", #"伴奏|\binst\b|\binst\.|instrumental|karaoke|off\s*vocal|オフボーカル|纯音乐版|純音樂版|消音"#),
         ("remix", #"remix|\brmx\b|\bmix\b"#),
@@ -89,13 +97,18 @@ struct LyricsTitle: Equatable {
         ("lang:ja", #"日语版|日語版|日文版|japanese\s*ver"#),
         ("lang:en", #"英文版|英语版|英語版|english\s*ver"#),
         ("lang:ko", #"韩语版|韓語版|韩文版|korean\s*ver"#),
-    ]
+    ].map { ($0.0, try! NSRegularExpression(pattern: $0.1)) }
 
     static func versionTags(in segment: String) -> Set<String> {
         let text = segment.lowercased()
-        return Set(tagPatterns.compactMap { item in
-            text.range(of: item.pattern, options: .regularExpression) == nil ? nil : item.tag
-        })
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var result = Set<String>()
+        for item in tagPatterns {
+            if item.regex.firstMatch(in: text, range: fullRange) != nil {
+                result.insert(item.tag)
+            }
+        }
+        return result
     }
 
     /// A search query for catalogs that match keywords literally (Kugou finds

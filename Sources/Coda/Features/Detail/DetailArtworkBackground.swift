@@ -58,10 +58,20 @@ actor DetailArtworkProvider {
         let assets: DetailArtworkAssets
         init(_ assets: DetailArtworkAssets) { self.assets = assets }
     }
+    private final class BlurBox: NSObject {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
+    }
     private nonisolated(unsafe) let cache: NSCache<NSURL, Box> = {
         let cache = NSCache<NSURL, Box>()
         cache.countLimit = 80
         cache.totalCostLimit = 12 * 1_024 * 1_024
+        return cache
+    }()
+    private nonisolated(unsafe) let blurCache: NSCache<NSString, BlurBox> = {
+        let cache = NSCache<NSString, BlurBox>()
+        cache.countLimit = 60
+        cache.totalCostLimit = 16 * 1_024 * 1_024
         return cache
     }()
 
@@ -69,23 +79,62 @@ actor DetailArtworkProvider {
         cache.object(forKey: url as NSURL)?.assets
     }
 
+    private nonisolated static func blurCacheKey(url: URL, pixelLimit: Int, radius: Float) -> NSString {
+        "\(url.absoluteString)#blur=\(pixelLimit):\(Int((radius * 10).rounded()))" as NSString
+    }
+
+    nonisolated func cachedBlurredArtwork(for url: URL, pixelLimit: Int = 256, radius: Float = 16) -> CGImage? {
+        blurCache.object(forKey: Self.blurCacheKey(url: url, pixelLimit: pixelLimit, radius: radius))?.image
+    }
+
+    private func loadCIImage(for url: URL, pixelLimit: Int) async throws -> CIImage? {
+        let resizedURL = url.absoluteString.resizedImageURL(pixelLimit) ?? url
+        if let cachedPlatformImage = await ImageCache.shared.image(for: resizedURL),
+           let cgImage = cachedPlatformImage.cgImageRef {
+            return CIImage(cgImage: cgImage)
+        }
+        let (data, _) = try await URLSession.shared.data(from: resizedURL.imageSourceURL)
+        try Task.checkCancellation()
+        return CIImage(data: data, options: [.applyOrientationProperty: true])
+    }
+
+    func blurredArtwork(for url: URL, pixelLimit: Int = 256, radius: Float = 16) async -> CGImage? {
+        let key = Self.blurCacheKey(url: url, pixelLimit: pixelLimit, radius: radius)
+        if let cached = blurCache.object(forKey: key) { return cached.image }
+        do {
+            guard var image = try await loadCIImage(for: url, pixelLimit: pixelLimit) else { return nil }
+            try Task.checkCancellation()
+            let limit = CGFloat(pixelLimit)
+            let dimension = max(image.extent.width, image.extent.height)
+            if dimension > limit {
+                let scale = CIFilter.lanczosScaleTransform()
+                scale.inputImage = image
+                scale.scale = Float(limit / dimension)
+                scale.aspectRatio = 1
+                image = scale.outputImage ?? image
+            }
+            let extent = image.extent.integral
+            guard extent.width > 0, extent.height > 0 else { return nil }
+            let blur = CIFilter.gaussianBlur()
+            blur.inputImage = image.clampedToExtent()
+            blur.radius = radius
+            guard let output = blur.outputImage?.cropped(to: extent),
+                  let cgImage = context.createCGImage(output, from: extent, format: .RGBA8, colorSpace: colorSpace)
+            else { return nil }
+            blurCache.setObject(BlurBox(cgImage), forKey: key, cost: cgImage.width * cgImage.height * 4)
+            return cgImage
+        } catch {
+            return nil
+        }
+    }
+
     func assets(for url: URL) async -> DetailArtworkAssets? {
         if let cached = cache.object(forKey: url as NSURL) { return cached.assets }
         do {
-            var requestURL = url
-            if url.host?.hasSuffix(".music.126.net") == true,
-               var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-                var items = components.queryItems ?? []
-                items.removeAll { $0.name.caseInsensitiveCompare("param") == .orderedSame }
-                items.append(URLQueryItem(name: "param", value: "160y160"))
-                components.queryItems = items
-                requestURL = components.url ?? url
-            }
-            let (data, _) = try await URLSession.shared.data(from: requestURL)
-            try Task.checkCancellation()
-            guard var image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
+            guard var image = try await loadCIImage(for: url, pixelLimit: 160) else {
                 return nil
             }
+            try Task.checkCancellation()
             let dimension = max(image.extent.width, image.extent.height)
             if dimension > 160 {
                 let scale = CIFilter.lanczosScaleTransform()
@@ -197,7 +246,7 @@ struct DetailArtworkBackground: ViewModifier {
                         value: usesArtworkBackground ? palette.background(for: systemScheme) : nil)
             .environment(\.colorScheme, usesArtworkBackground ? resolvedForegroundScheme : systemScheme)
             #if os(iOS)
-            .toolbarColorScheme(usesArtworkBackground ? resolvedForegroundScheme : systemScheme, for: .navigationBar, .tabBar)
+            .toolbarColorScheme(usesArtworkBackground ? resolvedForegroundScheme : nil, for: .navigationBar)
             #endif
             .task(id: "\(artworkURL ?? ""):\(usesArtworkBackground)") {
                 guard usesArtworkBackground,
@@ -246,5 +295,59 @@ struct DetailArtworkBackground: ViewModifier {
         }
         .frame(width: size.width, height: size.height)
         .clipped()
+    }
+}
+
+/// Renders a downscaled, once-baked CoreImage Gaussian blur so hero mirrors and
+/// full-screen backdrops never pay a live multi-pass GPU blur on every scroll frame.
+struct PreblurredArtworkView: View {
+    let artworkURL: String?
+    var pixelLimit: Int
+    var radius: Float
+    @State private var loaded: (key: String, image: CGImage)?
+
+    init(artworkURL: String?, pixelLimit: Int = 256, radius: Float = 16) {
+        self.artworkURL = artworkURL
+        self.pixelLimit = pixelLimit
+        self.radius = radius
+    }
+
+    private var url: URL? {
+        artworkURL.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+    }
+
+    private var requestKey: String {
+        "\(artworkURL ?? "")|\(pixelLimit)|\(radius)"
+    }
+
+    private var currentImage: CGImage? {
+        if let loaded, loaded.key == requestKey { return loaded.image }
+        guard let url else { return nil }
+        return DetailArtworkProvider.shared.cachedBlurredArtwork(for: url, pixelLimit: pixelLimit, radius: radius)
+    }
+
+    var body: some View {
+        Group {
+            if let cgImage = currentImage {
+                Image(decorative: cgImage, scale: 1)
+                    .resizable()
+            } else {
+                Color.clear
+            }
+        }
+        .task(id: requestKey) {
+            guard let url else {
+                loaded = nil
+                return
+            }
+            let key = requestKey
+            if let cached = DetailArtworkProvider.shared.cachedBlurredArtwork(for: url, pixelLimit: pixelLimit, radius: radius) {
+                loaded = (key, cached)
+                return
+            }
+            guard let image = await DetailArtworkProvider.shared.blurredArtwork(for: url, pixelLimit: pixelLimit, radius: radius),
+                  !Task.isCancelled else { return }
+            loaded = (key, image)
+        }
     }
 }

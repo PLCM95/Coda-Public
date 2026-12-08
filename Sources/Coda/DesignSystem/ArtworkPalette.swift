@@ -15,20 +15,46 @@ struct ArtworkColors: Equatable {
 
 enum ArtworkPalette {
     private static var cache: [String: ArtworkColors] = [:]
+    private static var cacheOrder: [String] = []
 
     @MainActor
     static func extract(from image: PlatformImage, cacheKey: String) -> ArtworkColors {
         if let cached = cache[cacheKey] {
             return cached
         }
-        let colors = compute(from: image)
-        if cache.count > 200 { cache.removeAll() }
-        cache[cacheKey] = colors
+        let colors = compute(from: image.cgImageRef)
+        store(colors, forKey: cacheKey)
         return colors
     }
 
-    private static func compute(from image: PlatformImage) -> ArtworkColors {
+    @MainActor
+    static func extractAsync(from image: PlatformImage, cacheKey: String) async -> ArtworkColors {
+        if let cached = cache[cacheKey] {
+            return cached
+        }
         guard let cgImage = image.cgImageRef else { return .fallback }
+        let colors = await Task.detached(priority: .utility) {
+            Self.compute(from: cgImage)
+        }.value
+        store(colors, forKey: cacheKey)
+        return colors
+    }
+
+    @MainActor
+    private static func store(_ colors: ArtworkColors, forKey key: String) {
+        if cache[key] == nil {
+            if cacheOrder.count >= 256 {
+                let evicted = cacheOrder.prefix(64)
+                for oldKey in evicted { cache.removeValue(forKey: oldKey) }
+                cacheOrder.removeFirst(evicted.count)
+            }
+            cacheOrder.append(key)
+        }
+        cache[key] = colors
+    }
+
+    private nonisolated static func compute(from cgImage: CGImage?) -> ArtworkColors {
+        guard let cgImage else { return .fallback }
         let size = 10
         let bytesPerPixel = 4
         let bytesPerRow = bytesPerPixel * size
@@ -47,6 +73,8 @@ enum ArtworkPalette {
             bitmapInfo: bitmapInfo
         ) else { return .fallback }
 
+        // Direct point sampling into 10x10 avoids filtering all 2.3M pixels of a 1536px cover.
+        context.interpolationQuality = .low
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
 
         var samples: [(h: CGFloat, s: CGFloat, b: CGFloat, weight: CGFloat)] = []

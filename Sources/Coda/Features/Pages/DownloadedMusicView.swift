@@ -10,6 +10,7 @@ struct DownloadedMusicView: View {
     @Environment(\.openDestination) private var openDestination
     private var trackLayout = MusicLibraryTrackLayout()
     @State private var filter = ""
+    @State private var showSearch = false
     @State private var sort: MusicLibrarySort = .original
     @State private var isSelecting = false
     @State private var selectedIDs: Set<Int> = []
@@ -42,7 +43,7 @@ struct DownloadedMusicView: View {
                                            isSelecting = true
                                        }, downloadTaskCount: pendingCount, openDownloadTasks: {
                                            openDestination(.downloadTasks)
-                                       }) {
+                                       }, showSearch: $showSearch) {
                         player.play(tracks: displayed, source: .none)
                     }
                 } else { header(tracks: displayed) }
@@ -71,6 +72,7 @@ struct DownloadedMusicView: View {
             PlayerClearanceSpacer()
         }
         #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled && !isSelecting)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled && !isSelecting ? .top : [])
         #endif
         .loadingCrossfade(!downloads.isReady && downloads.errorMessage == nil)
@@ -84,7 +86,7 @@ struct DownloadedMusicView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(trackLayout.usesPanel || collectionID != nil ? .inline : .large)
         .scrollDismissesKeyboard(.interactively)
-        .modifier(PullToSearchModifier(enabled: trackLayout.phoneLayout.isEnabled && !isSelecting, text: $filter, prompt: String(localized: "搜索歌曲")))
+        .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled && !isSelecting, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
         #endif
         .panelRefresh(key: "downloads") { force in
             await downloads.start()
@@ -381,28 +383,34 @@ private struct DownloadTaskRow: View {
 struct TrackDownloadActions: View {
     let track: Track
     var showsIcons = false
-    @ObservedObject private var downloads = DownloadManager.shared
+    @ObservedObject private var state: TrackDownloadState
+    private var downloads: DownloadManager { .shared }
 
-    private var job: DownloadJob? { downloads.jobsByTrackID[track.id] }
+    init(track: Track, showsIcons: Bool = false) {
+        self.track = track
+        self.showsIcons = showsIcons
+        _state = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+    }
 
     var body: some View {
         if track.platformSong?.kugouCloud == nil { downloadBody }
     }
 
     @ViewBuilder private var downloadBody: some View {
-        if let job, job.status == .complete {
+        if state.isDownloaded {
             Button(role: .destructive) { Task { await downloads.deleteLocalAudio(trackID: track.id) } } label: {
                 actionLabel("移除下载", systemImage: "trash")
             }
-        } else if let job, [.queued, .resolving, .downloading, .verifying, .waitingNetwork].contains(job.status) {
-            if job.status != .verifying {
-                Button { Task { await downloads.pause(job.id) } } label: { actionLabel("暂停下载", systemImage: "pause") }
+        } else if let jobID = state.jobID, let status = state.status,
+                  [.queued, .resolving, .downloading, .verifying, .waitingNetwork].contains(status) {
+            if status != .verifying {
+                Button { Task { await downloads.pause(jobID) } } label: { actionLabel("暂停下载", systemImage: "pause") }
             }
-            Button(role: .destructive) { Task { await downloads.cancel(job.id) } } label: {
+            Button(role: .destructive) { Task { await downloads.cancel(jobID) } } label: {
                 actionLabel("取消下载", systemImage: "xmark")
             }
-        } else if let job, job.status.canResume {
-            Button { resume(job) } label: { actionLabel("继续下载", systemImage: "play") }
+        } else if let jobID = state.jobID, let status = state.status, status.canResume {
+            Button { resume(jobID) } label: { actionLabel("继续下载", systemImage: "play") }
         } else {
             Button { MeteredDownloadCenter.shared.chooseSource(for: track) } label: {
                 actionLabel("下载…", systemImage: "arrow.down.circle")
@@ -416,10 +424,53 @@ struct TrackDownloadActions: View {
         else { Text(title) }
     }
 
-    private func resume(_ job: DownloadJob) {
+    private func resume(_ jobID: UUID) {
         MeteredDownloadCenter.shared.request(bulk: false, count: 1, network: downloads.network) { metered in
-            Task { await downloads.resume(job.id, allowsMetered: metered) }
+            Task { await downloads.resume(jobID, allowsMetered: metered) }
         }
+    }
+}
+
+/// Isolates the 4 Hz `DownloadProgress` subscription so `DownloadCollectionButton`
+/// only wakes up on byte ticks when this specific collection has active jobs and
+/// is actually rendering a progress ring (never for menu-only items).
+private struct CollectionDownloadProgressIcon: View {
+    let jobsByTrackID: [Int: DownloadJob]
+    let savedWithoutJobCount: Int
+    let totalTrackCount: Int
+    let isActive: Bool
+    let isComplete: Bool
+    let compact: Bool
+    @ObservedObject private var progress = DownloadManager.shared.progress
+
+    init(jobsByTrackID: [Int: DownloadJob], savedWithoutJobCount: Int, totalTrackCount: Int,
+         isActive: Bool, isComplete: Bool, compact: Bool) {
+        self.jobsByTrackID = jobsByTrackID
+        self.savedWithoutJobCount = savedWithoutJobCount
+        self.totalTrackCount = totalTrackCount
+        self.isActive = isActive
+        self.isComplete = isComplete
+        self.compact = compact
+    }
+
+    private var fraction: Double? {
+        guard totalTrackCount > 0 else { return nil }
+        var total = Double(savedWithoutJobCount)
+        for job in jobsByTrackID.values {
+            total += progress.fraction(for: job) ?? 0
+        }
+        return total > 0 ? total / Double(totalTrackCount) : nil
+    }
+
+    var body: some View {
+        DownloadButtonIcon(
+            isActive: isActive,
+            isComplete: isComplete,
+            progress: fraction,
+            size: compact ? 21 : 19,
+            symbolSize: compact ? 16 : 14,
+            completedSymbol: "checkmark"
+        )
     }
 }
 
@@ -431,7 +482,6 @@ struct DownloadCollectionButton: View {
     var compact = false
     var menuPresentation = false
     @ObservedObject private var downloads = DownloadManager.shared
-    @ObservedObject private var progress = DownloadManager.shared.progress
     @EnvironmentObject private var settings: SettingsManager
     @State private var isSubmitting = false
     @State private var confirmRemoval = false
@@ -439,11 +489,13 @@ struct DownloadCollectionButton: View {
     @State private var isRemoving = false
 
     private var collectionJobs: [DownloadJob] { downloads.jobs.filter { $0.owners.contains(owner) } }
+    private var uniqueTrackIDs: Set<Int> { Set(tracks.map(\.id)) }
     private var downloadedIDs: Set<Int> {
-        downloads.downloadedTrackIDs.intersection(tracks.map(\.id))
+        downloads.downloadedTrackIDs.intersection(uniqueTrackIDs)
     }
     private var isComplete: Bool {
-        !tracks.isEmpty && Set(tracks.map(\.id)).count == downloadedIDs.count
+        let ids = uniqueTrackIDs
+        return !ids.isEmpty && ids.count == downloads.downloadedTrackIDs.intersection(ids).count
     }
     private var removalTitle: String {
         owner.hasPrefix("album:") ? String(localized: "要移除此专辑的所有下载吗？") : String(localized: "要移除此歌单的所有下载吗？")
@@ -453,16 +505,6 @@ struct DownloadCollectionButton: View {
     }
     private var isActive: Bool { collectionJobs.contains { $0.status.isInProgress } }
     private var canResume: Bool { collectionJobs.contains { $0.status.canResume && $0.status != .waitingNetwork } }
-    private var fraction: Double? {
-        let ids = Set(tracks.map(\.id))
-        guard !ids.isEmpty else { return nil }
-        let jobs = Dictionary(collectionJobs.map { ($0.track.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let saved = downloadedIDs
-        let total = ids.reduce(0.0) { sum, id in
-            sum + (jobs[id].flatMap { progress.fraction(for: $0) } ?? (saved.contains(id) ? 1 : 0))
-        }
-        return total > 0 ? total / Double(ids.count) : nil
-    }
     private var title: String {
         if isActive || isSubmitting { return String(localized: "停止下载") }
         if canResume { return String(localized: "继续下载") }
@@ -496,13 +538,35 @@ struct DownloadCollectionButton: View {
             if menuPresentation {
                 Label(title, systemImage: isActive ? "stop.circle" : (isComplete ? "checkmark.circle" : "arrow.down.circle"))
             } else {
-                DownloadButtonIcon(isActive: isActive || isSubmitting, isComplete: isComplete && !canResume && !isActive,
-                                   progress: fraction, size: compact ? 21 : 19, symbolSize: compact ? 16 : 14,
-                                   completedSymbol: "checkmark")
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: compact ? 38 : 34, height: compact ? 38 : 34)
-                    .background(.primary.opacity(0.06), in: Circle())
-                    .contentShape(Circle())
+                let ids = uniqueTrackIDs
+                let jobs = Dictionary(collectionJobs.filter { ids.contains($0.track.id) }.map { ($0.track.id, $0) },
+                                      uniquingKeysWith: { first, _ in first })
+                let saved = downloads.downloadedTrackIDs.intersection(ids)
+                let savedWithoutJob = saved.subtracting(jobs.keys).count
+                Group {
+                    if jobs.isEmpty {
+                        let staticFraction = !ids.isEmpty && saved.count > 0 ? Double(saved.count) / Double(ids.count) : nil
+                        DownloadButtonIcon(isActive: isActive || isSubmitting,
+                                           isComplete: isComplete && !canResume && !isActive,
+                                           progress: staticFraction,
+                                           size: compact ? 21 : 19,
+                                           symbolSize: compact ? 16 : 14,
+                                           completedSymbol: "checkmark")
+                    } else {
+                        CollectionDownloadProgressIcon(
+                            jobsByTrackID: jobs,
+                            savedWithoutJobCount: savedWithoutJob,
+                            totalTrackCount: ids.count,
+                            isActive: isActive || isSubmitting,
+                            isComplete: isComplete && !canResume && !isActive,
+                            compact: compact
+                        )
+                    }
+                }
+                .foregroundStyle(Theme.accent)
+                .frame(width: compact ? 38 : 34, height: compact ? 38 : 34)
+                .background(.primary.opacity(0.06), in: Circle())
+                .contentShape(Circle())
             }
         }
         .buttonStyle(.pressable)
