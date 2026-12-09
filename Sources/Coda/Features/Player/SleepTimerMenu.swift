@@ -1,11 +1,11 @@
 import SwiftUI
 
 struct SleepTimerMenu: View {
-    @ObservedObject private var player: PlayerService
+    private let player: PlayerService
     @ObservedObject private var sleepTimer: SleepTimer
 
     init(player: PlayerService) {
-        _player = ObservedObject(wrappedValue: player)
+        self.player = player
         _sleepTimer = ObservedObject(wrappedValue: player.sleepTimer)
     }
 

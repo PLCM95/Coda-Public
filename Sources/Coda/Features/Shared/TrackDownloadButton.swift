@@ -4,6 +4,7 @@ import SwiftUI
 struct TrackDownloadButton: View {
     let track: Track
     var isVisible = true
+    var showsCompleted = true
 
     @ObservedObject private var state: TrackDownloadState
     @EnvironmentObject private var settings: SettingsManager
@@ -12,9 +13,10 @@ struct TrackDownloadButton: View {
     @State private var confirmRemoval = false
     @State private var isRemoving = false
 
-    init(track: Track, isVisible: Bool = true) {
+    init(track: Track, isVisible: Bool = true, showsCompleted: Bool = true) {
         self.track = track
         self.isVisible = isVisible
+        self.showsCompleted = showsCompleted
         _state = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
     }
 
@@ -23,7 +25,7 @@ struct TrackDownloadButton: View {
     private var isDownloaded: Bool { state.isDownloaded }
     private var canResume: Bool { status.map { $0.canResume && $0 != .waitingNetwork } ?? false }
     private var isActive: Bool { status?.isInProgress == true }
-    private var showsControl: Bool { track.platformSong?.kugouCloud == nil && (isVisible || isFocused || status != nil || isSubmitting || isDownloaded) }
+    private var showsControl: Bool { track.platformSong?.kugouCloud == nil && (isVisible || isFocused || status != nil || isSubmitting || (showsCompleted && isDownloaded)) }
     private var title: String {
         if isActive || isSubmitting { return String(localized: "停止下载") }
         if canResume { return String(localized: "继续下载") }

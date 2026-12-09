@@ -35,6 +35,7 @@ final class TrackDownloadState: ObservableObject {
         var jobID: UUID?
         var status: DownloadStatus?
         var isDownloaded = false
+        var isCached = false
         var isOffline = false
         var needsNetwork = false
     }
@@ -46,6 +47,7 @@ final class TrackDownloadState: ObservableObject {
     /// The pending job's status, or nil when the track has no unfinished job.
     var status: DownloadStatus? { value.status }
     var isDownloaded: Bool { value.isDownloaded }
+    var isCached: Bool { value.isCached }
     var isOffline: Bool { value.isOffline }
     var needsNetwork: Bool { value.needsNetwork }
 
@@ -85,10 +87,11 @@ final class DownloadManager: ObservableObject {
     private(set) var offlineTracksByID: [Int: OfflineLibraryTrack] = [:]
     /// Songs the platform's song cache can play without the network. Downloads
     /// know nothing about the cache, but a row offline needs one answer.
-    private(set) var cachedTrackIDs: Set<Int> = []
+    @Published private(set) var cachedTrackIDs: Set<Int> = []
     private(set) var jobsByTrackID: [Int: DownloadJob] = [:]
     private(set) var pendingJobsByTrackID: [Int: DownloadJob] = [:]
     func isDownloaded(trackID: Int) -> Bool { downloadedTrackIDs.contains(trackID) }
+    func isAvailableOffline(trackID: Int) -> Bool { offlineTracksByID[trackID] != nil || cachedTrackIDs.contains(trackID) }
     var pendingJobs: [DownloadJob] {
         jobs.filter { !$0.owners.isEmpty && $0.status != .complete && $0.status != .cancelled }
     }
@@ -604,6 +607,7 @@ final class DownloadManager: ObservableObject {
         preparationSuspended = false
         if !isReady { Task { await start() }; return }
         setNetwork(network)
+        Task { await refreshLibrary() }
     }
 
     private func schedule() {
@@ -770,7 +774,14 @@ final class DownloadManager: ObservableObject {
             try? await persist()
             guard current(job) else { transport.acknowledge(receipt); return }
             do {
-                try await store.importDownload(at: transport.inbox.appendingPathComponent(receipt.fileName), descriptor: descriptor)
+                let preferredName = Self.downloadBaseName(for: job.track)
+                let tagMetadata = checksCustomSource ? await prepareTagMetadata(for: job) : nil
+                try await store.importDownload(
+                    at: transport.inbox.appendingPathComponent(receipt.fileName),
+                    descriptor: descriptor,
+                    preferredBaseName: preferredName,
+                    tagMetadata: tagMetadata
+                )
                 if current(job) { await complete(job: job, descriptor: descriptor) }
                 else { try? await store.remove(id: descriptor.identity.id) }
             } catch { await fail(job: job, error: error) }
@@ -1152,6 +1163,38 @@ final class DownloadManager: ObservableObject {
         completion()
     }
 
+    private static func downloadBaseName(for track: Track) -> String {
+        let artist = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if artist.isEmpty { return title }
+        if title.isEmpty { return artist }
+        return "\(artist) - \(title)"
+    }
+
+    private func prepareTagMetadata(for job: DownloadJob) async -> AudioTagMetadata {
+        if let worker = displayWorkers[job.id]?.task {
+            await worker.value
+        }
+        var artworkData: Data? = nil
+        if let originalURL = job.track.album.picUrl.flatMap(URL.init(string:)) {
+            artworkData = await metadata.artwork(url: originalURL, scope: scope)
+            if artworkData == nil,
+               (!network.isKnown || network.connected),
+               let fetchURL = job.track.album.picUrl?.resizedImageURL(800) {
+                var request = URLRequest(url: fetchURL.imageSourceURL)
+                request.timeoutInterval = 6
+                if let (data, response) = try? await URLSession.shared.data(for: request),
+                   let http = response as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode),
+                   !data.isEmpty {
+                    try? await metadata.saveArtwork(data, url: originalURL, scope: scope)
+                    artworkData = data
+                }
+            }
+        }
+        return AudioTagMetadata(track: job.track, artworkData: artworkData)
+    }
+
     private func observeForeground() {
         #if os(iOS)
         foregroundObserver = NotificationCenter.default.addObserver(
@@ -1162,13 +1205,38 @@ final class DownloadManager: ObservableObject {
         #endif
     }
 
+    private nonisolated static func isPathConnected(_ path: NWPath) -> Bool {
+        guard path.status == .satisfied else { return false }
+        guard !path.availableInterfaces.isEmpty else { return true }
+        return path.availableInterfaces.contains { iface in
+            switch iface.type {
+            case .wifi, .cellular, .wiredEthernet:
+                return true
+            case .loopback:
+                return false
+            case .other:
+                let name = iface.name.lowercased()
+                return !name.hasPrefix("utun") && !name.hasPrefix("ipsec")
+                    && !name.hasPrefix("ppp") && !name.hasPrefix("tun") && !name.hasPrefix("tap")
+            @unknown default:
+                return true
+            }
+        }
+    }
+
     private func monitorNetwork() {
         let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "wow.caicai.coda.download-network")
         monitor.pathUpdateHandler = { [weak self] path in
-            let value = DownloadNetworkState(connected: path.status == .satisfied, expensive: path.isExpensive, constrained: path.isConstrained)
+            let value = DownloadNetworkState(connected: Self.isPathConnected(path), expensive: path.isExpensive, constrained: path.isConstrained)
             Task { @MainActor in self?.setNetwork(value) }
         }
-        monitor.start(queue: DispatchQueue(label: "wow.caicai.coda.download-network"))
+        monitor.start(queue: queue)
+        let initial = monitor.currentPath
+        if initial.status != .requiresConnection {
+            let value = DownloadNetworkState(connected: Self.isPathConnected(initial), expensive: initial.isExpensive, constrained: initial.isConstrained)
+            setNetwork(value)
+        }
         self.monitor = monitor
     }
 
@@ -1215,9 +1283,11 @@ final class DownloadManager: ObservableObject {
         let job = pendingJobsByTrackID[state.trackID]
         // A cached copy only stands in when the network is gone; online, the
         // song's own playability decides, as it does upstream.
-        let cachedOffline = network.isKnown && !network.connected && cachedTrackIDs.contains(state.trackID)
+        let isCached = cachedTrackIDs.contains(state.trackID)
+        let cachedOffline = network.isKnown && !network.connected && isCached
         let isOffline = offlineTracksByID[state.trackID] != nil || cachedOffline
         state.apply(.init(jobID: job?.id, status: job?.status, isDownloaded: downloadedTrackIDs.contains(state.trackID),
+                          isCached: isCached,
                           isOffline: isOffline, needsNetwork: network.isKnown && !network.connected && !isOffline))
         state.progress.apply(job.flatMap { progress.fraction(for: $0) })
     }

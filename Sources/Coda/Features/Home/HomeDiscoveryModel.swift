@@ -47,15 +47,16 @@ final class HomeDiscoveryModel: ObservableObject {
             if failedSlots.isEmpty, let fetchedAt, now.timeIntervalSince(fetchedAt) >= 0,
                now.timeIntervalSince(fetchedAt) < 900 { return }
         }
+        let slots = availableSlots()
+        guard !slots.isEmpty else { return }
         let token = UUID()
         request = token
         isLoading = true
-        loadingSlots = Set(availableSlots())
+        loadingSlots = Set(slots)
         failedSlots = []
         defer {
             if request == token { request = nil; isLoading = false; loadingSlots = [] }
         }
-        let slots = availableSlots()
         let server = (try? await fetchHome(force)) ?? [:]
         guard !Task.isCancelled, request == token, binding == MusicProviderContext.shared.authenticationKey else { return }
         // Make server modules visible before any slower fallback completes.

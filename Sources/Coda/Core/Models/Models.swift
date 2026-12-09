@@ -687,7 +687,66 @@ extension AlbumSummary {
 struct AudioQualityOption: Identifiable, Equatable {
     let quality: AudioQuality
     let title: String
+    var byteCount: Int64?
+    var bitrate: Double?
     var id: String { quality.rawValue }
+
+    init(quality: AudioQuality, title: String, byteCount: Int64? = nil, bitrate: Double? = nil) {
+        self.quality = quality
+        self.title = title
+        self.byteCount = byteCount
+        self.bitrate = bitrate
+    }
+
+    /// Short label shown inside the rounded-rectangle badge in the quality picker.
+    var badgeText: String {
+        switch quality {
+        case .standard: return String(localized: "标准")
+        case .higher, .exhigh: return String(localized: "高品质")
+        case .lossless: return String(localized: "无损")
+        case .hires: return "Hi-Res"
+        case .jyeffect: return String(localized: "环绕")
+        case .sky: return String(localized: "沉浸")
+        case .jymaster: return String(localized: "母带")
+        }
+    }
+
+    /// Exact file size (`9.6 MB`) when reported, else estimated (`约 9.6 MB`) from bitrate & duration.
+    func fileSizeText(duration: TimeInterval) -> String? {
+        if let byteCount, byteCount > 0 {
+            return Self.formattedMB(Double(byteCount), estimated: false)
+        }
+        guard duration.isFinite, duration > 0 else { return nil }
+        let bps = bitrate
+            ?? Self.parsedBitrateBPS(from: title)
+            ?? Self.typicalBitrateBPS(for: quality)
+        guard bps > 0 else { return nil }
+        let bytes = bps * duration / 8
+        return Self.formattedMB(bytes, estimated: true)
+    }
+
+    private static func formattedMB(_ bytes: Double, estimated: Bool) -> String {
+        let mb = bytes / 1_048_576
+        let rounded = String(format: "%.1f", max(0.1, mb))
+        let text = rounded.hasSuffix(".0") ? String(rounded.dropLast(2)) : rounded
+        return "\(estimated ? "约 " : "")\(text) MB"
+    }
+
+    private static func parsedBitrateBPS(from title: String) -> Double? {
+        guard let range = title.range(of: #"[0-9]+(?:\.[0-9]+)?(?=\s*kbps)"#, options: [.regularExpression, .caseInsensitive]),
+              let kbps = Double(title[range]), kbps > 0 else { return nil }
+        return kbps * 1000
+    }
+
+    private static func typicalBitrateBPS(for quality: AudioQuality) -> Double {
+        switch quality {
+        case .standard: return 128_000
+        case .higher: return 192_000
+        case .exhigh: return 320_000
+        case .lossless: return 900_000
+        case .hires, .jyeffect, .sky, .jymaster: return 2_400_000
+        }
+    }
 
     static func qishuiLocal(url: URL, level: String?, duration: TimeInterval) -> Self? {
         guard let level, let quality = AudioQuality(rawValue: level),
@@ -699,7 +758,9 @@ struct AudioQualityOption: Identifiable, Equatable {
         let measured = Self.bitrate(reported: bitrate.map(Double.init), byteCount: Double(byteCount),
                                     durationSeconds: Double(durationMS) / 1000)
         return .init(quality: quality, title: titled(quality.displayName, bitrate: measured?.value,
-                                                     estimated: measured?.estimated ?? false))
+                                                     estimated: measured?.estimated ?? false),
+                     byteCount: byteCount > 0 ? Int64(byteCount) : nil,
+                     bitrate: measured?.value)
     }
 
     /// A downloaded or cached file: the container's bitrate, else size ÷ duration.

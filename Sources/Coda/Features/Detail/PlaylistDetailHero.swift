@@ -10,6 +10,7 @@ struct PlaylistHeader<Actions: View>: View {
     let artworkURL: String?
     let title: String
     let subtitle: String
+    var subtitleDestination: Destination? = nil
     let avatarURL: String?
     let metadataText: String
     @Binding var filter: String
@@ -24,7 +25,7 @@ struct PlaylistHeader<Actions: View>: View {
         Group {
             if usesWideDetailHeader {
                 IPadDetailHeader(artworkURL: artworkURL, title: title,
-                                     subtitle: subtitle, avatarURL: avatarURL,
+                                     subtitle: subtitle, subtitleDestination: subtitleDestination, avatarURL: avatarURL,
                                      metadataText: metadataText, searchText: $filter,
                                      searchFocused: $searchFocused, searchPlaceholder: searchPlaceholder,
                                      isLoading: isLoading, actions: actions)
@@ -41,7 +42,7 @@ struct PlaylistHeader<Actions: View>: View {
                     }
 
                     PlaylistDetailHero(artworkURL: artworkURL, title: title,
-                                           subtitle: subtitle, avatarURL: avatarURL,
+                                           subtitle: subtitle, subtitleDestination: subtitleDestination, avatarURL: avatarURL,
                                            metadataText: metadataText, isLoading: isLoading,
                                            fullBleedArtwork: fullBleedArtwork,
                                            bottomPadding: 0, actions: actions)
@@ -85,6 +86,7 @@ struct PlaylistDetailHero<Actions: View>: View {
     let artworkURL: String?
     let title: String
     let subtitle: String
+    var subtitleDestination: Destination? = nil
     let avatarURL: String?
     let metadataText: String
     var circularArtwork = false
@@ -103,7 +105,7 @@ struct PlaylistDetailHero<Actions: View>: View {
     var body: some View {
         if usesWideDetailHeader {
             IPadDetailHeader(artworkURL: artworkURL, title: title,
-                                 subtitle: subtitle, avatarURL: avatarURL,
+                                 subtitle: subtitle, subtitleDestination: subtitleDestination, avatarURL: avatarURL,
                                  metadataText: metadataText, circularArtwork: circularArtwork,
                                  showsAvatar: showsAvatar, isLoading: isLoading, actions: actions)
         } else if fullBleedArtwork {
@@ -111,19 +113,6 @@ struct PlaylistDetailHero<Actions: View>: View {
         } else {
             phoneHero
         }
-    }
-
-    private var topSafeAreaInset: CGFloat {
-        #if os(iOS)
-        let inset = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)?
-            .safeAreaInsets.top ?? 0
-        return inset > 0 ? inset : 54
-        #else
-        return 0
-        #endif
     }
 
     private var fullBleedPhoneHero: some View {
@@ -142,15 +131,6 @@ struct PlaylistDetailHero<Actions: View>: View {
                 }
                 .frame(width: coverWidth, height: coverHeight, alignment: .top)
                 .clipped()
-                .overlay(alignment: .top) {
-                    // Subtle status-bar legibility scrim without blurring or clipping the cover.
-                    LinearGradient(
-                        colors: [.black.opacity(0.28), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: max(topSafeAreaInset + 16, 70))
-                }
                 .overlay(alignment: .bottom) {
                     if colorScheme == .dark {
                         LinearGradient(
@@ -249,6 +229,10 @@ struct PlaylistDetailHero<Actions: View>: View {
         .compositingGroup()
     }
 
+    private var heroTitleShadowColor: Color {
+        colorScheme == .dark ? Color.black.opacity(0.65) : Color.white.opacity(0.8)
+    }
+
     private var heroTitleBlock: some View {
         Group {
             if isLoading {
@@ -259,6 +243,7 @@ struct PlaylistDetailHero<Actions: View>: View {
                     .font(Theme.Typography.detailTitle)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
+                    .shadow(color: fullBleedArtwork ? heroTitleShadowColor : .clear, radius: 8, x: 0, y: 2)
                     .accessibilityAddTraits(.isHeader)
             }
         }
@@ -266,8 +251,9 @@ struct PlaylistDetailHero<Actions: View>: View {
         .padding(.horizontal, phoneLayout.contentInset)
     }
 
+    @ViewBuilder
     private var heroSubtitleBlock: some View {
-        HStack(spacing: Theme.Spacing.small) {
+        let row = HStack(spacing: Theme.Spacing.small) {
             if showsAvatar {
                 Group {
                     if isLoading {
@@ -290,6 +276,17 @@ struct PlaylistDetailHero<Actions: View>: View {
                 Text(subtitle)
                     .font(Theme.Typography.secondary)
                     .lineLimit(1)
+                    .shadow(color: fullBleedArtwork ? heroTitleShadowColor : .clear, radius: 6, x: 0, y: 1)
+            }
+        }
+        .contentShape(Rectangle())
+
+        Group {
+            if !isLoading, let subtitleDestination {
+                NavigationLink(value: subtitleDestination) { row }
+                    .buttonStyle(.plain)
+            } else {
+                row
             }
         }
         .padding(.top, Theme.Spacing.small)
@@ -359,6 +356,7 @@ private struct IPadDetailHeader<Actions: View>: View {
     let artworkURL: String?
     let title: String
     let subtitle: String
+    var subtitleDestination: Destination? = nil
     let avatarURL: String?
     let metadataText: String
     var circularArtwork = false
@@ -379,7 +377,7 @@ private struct IPadDetailHeader<Actions: View>: View {
             EmptyView()
         } metadata: {
             VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                HStack(spacing: Theme.Spacing.small) {
+                let subtitleRow = HStack(spacing: Theme.Spacing.small) {
                     if showsAvatar, let avatarURL {
                         CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false)
                             .frame(width: 24, height: 24)
@@ -389,6 +387,14 @@ private struct IPadDetailHeader<Actions: View>: View {
                     Text(subtitle)
                         .font(Theme.Typography.secondary)
                         .lineLimit(2)
+                }
+                .contentShape(Rectangle())
+
+                if !isLoading, let subtitleDestination {
+                    NavigationLink(value: subtitleDestination) { subtitleRow }
+                        .buttonStyle(.plain)
+                } else {
+                    subtitleRow
                 }
                 Text(metadataText)
                     .font(Theme.Typography.secondary)
@@ -420,6 +426,7 @@ struct PlaylistPrimaryActions<More: View>: View {
     var primaryTitle: LocalizedStringKey = "播放"
     var primaryIcon: String? = "play.fill"
     var showsSaveButton = true
+    var showsSaveInTrailingSlot = false
     var saveAccessibilityLabel: String? = nil
     var saveAccessibilityIdentifier = "playlistSubscribe"
     var horizontalPadding: CGFloat? = nil
@@ -437,6 +444,29 @@ struct PlaylistPrimaryActions<More: View>: View {
         #endif
     }
 
+    private var saveButton: some View {
+        Button(action: onToggleSaved) {
+            Group {
+                if let leadingIcon {
+                    Image(systemName: leadingIcon)
+                } else {
+                    CollectionStarIcon(isSelected: isSaved)
+                }
+            }
+                .font(.title2.weight(.semibold))
+                .frame(width: PlaylistActionMetrics.height, height: PlaylistActionMetrics.height)
+                .compatGlass(interactive: true, in: Circle())
+                // The legacy glass background does not participate in hit testing.
+                // Make the entire visible control tappable, including empty icon space.
+                .contentShape(Circle())
+        }
+        .disabled(!canSave)
+        .opacity(canSave ? 1 : 0.45)
+        .accessibilityLabel(saveAccessibilityLabel
+            ?? (isSaved ? String(localized: "取消收藏歌单") : String(localized: "收藏歌单")))
+        .accessibilityIdentifier(saveAccessibilityIdentifier)
+    }
+
     var body: some View {
         HStack(alignment: .bottom, spacing: Theme.Spacing.control) {
             if usesPhoneShuffleSlot, let onShufflePlay {
@@ -452,25 +482,7 @@ struct PlaylistPrimaryActions<More: View>: View {
                 .accessibilityLabel("随机播放")
                 .accessibilityIdentifier("playlistShufflePlay")
             } else if showsSaveButton {
-                Button(action: onToggleSaved) {
-                    Group {
-                        if let leadingIcon {
-                            Image(systemName: leadingIcon)
-                        } else {
-                            CollectionStarIcon(isSelected: isSaved)
-                        }
-                    }
-                        .font(.title2.weight(.semibold))
-                        .frame(width: PlaylistActionMetrics.height, height: PlaylistActionMetrics.height)
-                        .compatGlass(interactive: true, in: Circle())
-                        // The legacy glass background does not participate in hit testing.
-                        // Make the entire visible control tappable, including empty icon space.
-                        .contentShape(Circle())
-                }
-                .disabled(!canSave || isSaving)
-                .accessibilityLabel(saveAccessibilityLabel
-                    ?? (isSaved ? String(localized: "取消收藏歌单") : String(localized: "收藏歌单")))
-                .accessibilityIdentifier(saveAccessibilityIdentifier)
+                saveButton
             }
 
             leadingMenu
@@ -496,12 +508,16 @@ struct PlaylistPrimaryActions<More: View>: View {
             }
             .disabled(!canPlay)
 
-            more()
-                #if os(macOS)
-                .menuStyle(.button)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                #endif
+            if usesPhoneShuffleSlot && showsSaveButton && showsSaveInTrailingSlot {
+                saveButton
+            } else {
+                more()
+                    #if os(macOS)
+                    .menuStyle(.button)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    #endif
+            }
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)

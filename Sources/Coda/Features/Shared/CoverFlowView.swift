@@ -84,6 +84,7 @@ struct CoverFlowItem: Identifiable, Equatable {
     let subtitle: String
     let providers: [MusicProvider]
     let target: CoverFlowTarget
+    var needsNetwork = false
 
     var coverURL: URL? { cover?.resizedImageURL(768) }
 }
@@ -170,7 +171,7 @@ struct CoverFlowView: View {
             }
         }
         .onKeyPress(.return) {
-            if let item = selected { onOpen(item) }
+            if let item = selected, !item.needsNetwork { onOpen(item) }
             return .handled
         }
         #endif
@@ -201,7 +202,12 @@ struct CoverFlowView: View {
 
     private func tap(_ index: Int) {
         guard items.indices.contains(index) else { return }
-        if abs(motion.presented - CGFloat(index)) < 0.5 { onOpen(items[index]) } else { move(to: CGFloat(index)) }
+        if abs(motion.presented - CGFloat(index)) < 0.5 {
+            guard !items[index].needsNetwork else { return }
+            onOpen(items[index])
+        } else {
+            move(to: CGFloat(index))
+        }
     }
 
     private func drag(_ geometry: CoverFlowGeometry) -> some Gesture {
@@ -285,6 +291,7 @@ private struct CoverFlowLiveCaption: View, Animatable {
         if !items.isEmpty {
             let item = items[min(items.count - 1, max(0, Int(position.rounded())))]
             CoverFlowCaption(title: item.title, subtitle: item.subtitle)
+                .opacity(item.needsNetwork ? 0.42 : 1)
         }
     }
 }
@@ -384,7 +391,7 @@ private struct CoverFlowStage: View, Animatable {
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { onTap(entry.index) }
                     .overlay(alignment: .topTrailing) {
-                        if abs(distance) < 0.5 {
+                        if abs(distance) < 0.5 && !entry.item.needsNetwork {
                             CoverFlowPlayButton(target: entry.item.target, side: geometry.side) { onPlay(entry.index) }
                                 .opacity(showsControls ? Double(1 - abs(distance) * 2) : 0)
                         }
@@ -440,6 +447,8 @@ private struct CoverFlowCover: View, Equatable {
             }
         }
         .frame(width: side, height: side)
+        .saturation(item.needsNetwork ? 0.25 : 1)
+        .opacity(item.needsNetwork ? 0.42 : 1)
         .clipped()
     }
 }

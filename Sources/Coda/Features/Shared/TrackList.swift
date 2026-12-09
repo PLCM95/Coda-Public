@@ -171,9 +171,12 @@ struct TrackRow: View {
     }
     private var isHovering: Bool { hoveredTrackID == track.id }
     private var isReducingRecommendation: Bool { reducingRecommendationIDs.contains(track.id) }
-    private var isOffline: Bool { downloadState.isOffline }
+    private var hasOfflineVersion: Bool {
+        downloadState.isOffline || versions.contains { DownloadManager.shared.isAvailableOffline(trackID: $0.item.id) }
+    }
+    private var isOffline: Bool { hasOfflineVersion }
     private var isPlayable: Bool { playability == .playable || isOffline }
-    private var needsNetwork: Bool { downloadState.needsNetwork }
+    private var needsNetwork: Bool { downloadState.needsNetwork && !hasOfflineVersion }
     private var showsArtwork: Bool {
         style != .albumTrack
     }
@@ -209,12 +212,18 @@ struct TrackRow: View {
             }
 
             VStack(alignment: .leading, spacing: denseRows ? Theme.Spacing.micro : Theme.Spacing.tight) {
-                songTitle
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 5) {
+                    songTitle
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if !showsSubtitleLine {
+                        localAudioStatusIcon
+                    }
+                }
                 if showsSubtitleLine {
                     HStack(spacing: Theme.Spacing.tight + 2) {
                         if showsPlatformMarks { PlatformMarkRow(providers: versions.map(\.provider), size: 14) }
+                        localAudioStatusIcon
                         if showsAlbumSubtitle, !track.album.name.isEmpty {
                             Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
                                 .font(Theme.Typography.secondary)
@@ -274,18 +283,19 @@ struct TrackRow: View {
         .padding(.vertical, denseRows ? Theme.Spacing.tight : Theme.Spacing.small)
         // Keep the row and its virtual scroll extent in agreement (#3).
         .frame(height: rowHeight)
-        .opacity(isPlayable && !needsNetwork ? 1 : 0.45)
+        .opacity(needsNetwork ? 0.38 : (isPlayable ? 1 : 0.45))
+        .saturation(needsNetwork ? 0.25 : 1)
         #if os(iOS)
         .background(
             RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                .fill(.primary.opacity(tapHighlightTrackID == track.id ? 0.08 : 0))
+                .fill(.primary.opacity(!needsNetwork && tapHighlightTrackID == track.id ? 0.08 : 0))
         )
         #endif
         .contentShape(Rectangle())
         .scrollAwareHover { hovering in
             // Scrolling moves many rows beneath the pointer. Avoid starting a
             // new implicit animation for every row crossed during a scroll.
-            hoveredTrackID = hovering ? track.id : nil
+            hoveredTrackID = hovering && !needsNetwork ? track.id : nil
         }
         #if os(macOS)
         .onTapGesture(count: 2) {
@@ -293,16 +303,28 @@ struct TrackRow: View {
         }
         #else
         .onTapGesture {
+            guard !needsNetwork, isPlayable else { return }
             flashTapHighlight()
             playSelectedTrack()
         }
         #endif
         .contextMenu { contextMenuItems }
+        .disabled(needsNetwork)
+        .allowsHitTesting(!needsNetwork)
         #if os(iOS)
         .sheet(item: $addToPlaylistTrack) { selectedTrack in
             AddToPlaylistSheet(track: selectedTrack)
         }
         #endif
+        .onChange(of: needsNetwork) { offlineBlocked in
+            guard offlineBlocked else { return }
+            hoveredTrackID = nil
+            #if os(iOS)
+            tapHighlightTask?.cancel()
+            tapHighlightTask = nil
+            tapHighlightTrackID = nil
+            #endif
+        }
         .onChange(of: track.id) { _ in
             hoveredTrackID = nil
             #if os(iOS)
@@ -333,18 +355,18 @@ struct TrackRow: View {
     #endif
 
     private func playSelectedTrack() {
-        if needsNetwork { ToastCenter.shared.show(String(localized: "此歌曲需要联网播放")) }
-        else if isPlayable { onPlay() }
+        guard !needsNetwork, isPlayable else { return }
+        onPlay()
     }
 
     @ViewBuilder
     private var artwork: some View {
         #if os(iOS)
-        Button(action: onPlay) {
+        Button(action: playSelectedTrack) {
             artworkImage
         }
         .buttonStyle(PressableButtonStyle(pressScale: 0.92))
-        .disabled(!isPlayable)
+        .disabled(needsNetwork || !isPlayable)
         .accessibilityLabel("播放：\(track.name)")
         #else
         if track.album.id != 0, !track.album.name.isEmpty {
@@ -465,7 +487,7 @@ struct TrackRow: View {
                 // to their original song without replacing the whole row.
                 .id(track.id)
             #else
-            TrackDownloadButton(track: track, isVisible: false)
+            TrackDownloadButton(track: track, isVisible: false, showsCompleted: false)
             #endif
             if !showsMoreMenu && showsLikeButton && account.provider(for: track).supportsFavoriteChanges {
                 let liked = account.isLiked(track.id)
@@ -524,6 +546,21 @@ struct TrackRow: View {
                 }
                 .frame(width: 36, alignment: .center)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var localAudioStatusIcon: some View {
+        if downloadState.isDownloaded {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("已下载")
+        } else if downloadState.isCached {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("已缓存")
         }
     }
 
@@ -589,11 +626,13 @@ struct TrackRow: View {
 
     @ViewBuilder
     private var contextMenuItems: some View {
-        Button("播放") { onPlay() }
+        Button("播放") { playSelectedTrack() }
+            .disabled(needsNetwork || !isPlayable)
         TrackDownloadActions(track: track)
         Button("下一首播放") {
             player.addToPlayNext(track)
         }
+        .disabled(needsNetwork || !isPlayable)
         if versions.count > 1 {
             Menu("播放平台") {
                 ForEach(versions, id: \.provider) { version in

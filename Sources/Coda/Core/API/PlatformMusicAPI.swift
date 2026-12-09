@@ -1197,7 +1197,45 @@ extension PlatformMusicAPI {
         if provider == .qq {
             let songs = try await QQMusicAPI.shared.albumSongs(mid: item.id)
             try MusicProviderContext.shared.check(ticket)
-            let detail = try Self.decode(AlbumDetail.self, ["id": id, "name": item.name, "picUrl": item.coverURL?.absoluteString ?? "", "size": songs.count])
+            var object: [String: Any] = [
+                "id": id,
+                "name": item.name,
+                "picUrl": item.coverURL?.absoluteString ?? "",
+                "size": songs.count,
+                "publishTime": item.releaseDateMS ?? 0
+            ]
+            let trimmedAlbumArtist = item.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let songArtists = songs.compactMap(\.qqArtistReferences).flatMap { $0 }
+            let matchedArtist: ProviderArtist? = {
+                if !trimmedAlbumArtist.isEmpty,
+                   let exact = songArtists.first(where: { $0.name.caseInsensitiveCompare(trimmedAlbumArtist) == .orderedSame }) {
+                    return exact
+                }
+                return songArtists.first
+            }()
+            if let artist = matchedArtist {
+                let artistID = Self.identifier(provider: .qq, kind: "artist", value: artist.id)
+                if catalog.artists[artistID] == nil { catalog.artists[artistID] = artist }
+                object["artist"] = [
+                    "id": artistID,
+                    "name": artist.name,
+                    "picUrl": artist.coverURL?.absoluteString ?? ""
+                ]
+                persist()
+            } else {
+                let fallbackName = trimmedAlbumArtist.isEmpty
+                    ? (songs.first?.artists.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                    : trimmedAlbumArtist
+                if !fallbackName.isEmpty {
+                    let artistID = Self.identifier(provider: .qq, kind: "artist", value: fallbackName)
+                    if catalog.artists[artistID] == nil {
+                        catalog.artists[artistID] = ProviderArtist(id: fallbackName, name: fallbackName, coverURL: nil, source: .qq)
+                    }
+                    object["artist"] = ["id": artistID, "name": fallbackName]
+                    persist()
+                }
+            }
+            let detail = try Self.decode(AlbumDetail.self, object)
             return .init(album: detail, songs: try tracks(songs))
         }
         let songs = try await KugouMusicAPI.shared.albumSongs(album: item)
@@ -1316,6 +1354,20 @@ extension PlatformMusicAPI {
         let songs = try await QQMusicAPI.shared.newSongs()
         try MusicProviderContext.shared.check(ticket)
         return try tracks(songs)
+    }
+
+    func radios() async throws -> [PlaylistSummary] {
+        let ticket = MusicProviderContext.shared.ticket
+        if provider == .qishui {
+            let items = try await QishuiMusicAPI.shared.discoveryRadios()
+            await prepareCatalog()
+            try MusicProviderContext.shared.check(ticket)
+            return try items.map { try playlist($0) }
+        }
+        if provider == .qq {
+            return try await qqHomeRadios()
+        }
+        return []
     }
 
     private func qqHomeRadios() async throws -> [PlaylistSummary] {

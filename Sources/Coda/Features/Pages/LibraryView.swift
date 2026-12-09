@@ -112,11 +112,11 @@ struct LibraryView: View {
         LibraryAccountHeader(
             entries: LibraryAccountEntry.enabled,
             loginProvider: account.provider,
-            hasCloud: aggregate.hasCloud,
+            hasCollections: !aggregate.providers.isEmpty,
             onLogin: { showLogin = true },
-            onCloud: { openPhoneShortcut(.cloud) },
             onRecents: { openPhoneShortcut(.recents, requiresLogin: false) },
-            onDownloads: { openPhoneShortcut(.downloaded, requiresLogin: false) }
+            onDownloads: { openPhoneShortcut(.downloaded, requiresLogin: false) },
+            onCollections: { openPhoneShortcut(.collections, requiresLogin: false) }
         ) {
             profileMoreActions
         }
@@ -132,14 +132,14 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var profileMoreActions: some View {
-        if !aggregate.providers.isEmpty {
-            Button { openPhoneShortcut(.collections, requiresLogin: false) } label: {
-                Label("我的收藏", systemImage: "star")
+        if aggregate.providers.contains(where: { $0.supports(.playRanking) }), isPhone {
+            Button { openPhoneShortcut(.playRanking, requiresLogin: false) } label: {
+                Label("播放排行", systemImage: "chart.bar")
             }
         }
-        if account.provider.supports(.playRanking), isPhone {
-            Button { openPhoneShortcut(.playRanking) } label: {
-                Label("播放排行", systemImage: "chart.bar")
+        if aggregate.hasCloud {
+            Button { openPhoneShortcut(.cloud) } label: {
+                Label("音乐云盘", systemImage: "icloud")
             }
         }
     }

@@ -178,9 +178,18 @@ private struct NowPlayingFlushPanelEdgesKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct NowPlayingHeaderSpacingKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
 extension EnvironmentValues {
     var nowPlayingFlushPanelEdges: Bool {
         get { self[NowPlayingFlushPanelEdgesKey.self] }
         set { self[NowPlayingFlushPanelEdgesKey.self] = newValue }
+    }
+
+    var nowPlayingHeaderSpacing: CGFloat? {
+        get { self[NowPlayingHeaderSpacingKey.self] }
+        set { self[NowPlayingHeaderSpacingKey.self] = newValue }
     }
 }

@@ -6,6 +6,7 @@ struct SongCommentsColumn: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
+    @Environment(\.nowPlayingHeaderSpacing) private var headerSpacing
     @FocusState private var isComposing: Bool
     @State private var deleting: SongComment?
 
@@ -67,8 +68,15 @@ struct SongCommentsColumn: View {
         }
         .foregroundStyle(.white)
         .padding(.horizontal, flushPanelEdges ? 0 : Theme.Layout.contentInset)
-        .padding(.top, flushPanelEdges ? 0 : Theme.Spacing.component)
+        .padding(.top, titleTopPadding)
         .padding(.bottom, flushPanelEdges ? 0 : Theme.Spacing.small)
+    }
+
+    private var titleTopPadding: CGFloat {
+        if let headerSpacing {
+            return max(0, Theme.Spacing.component + Theme.Spacing.control - headerSpacing)
+        }
+        return flushPanelEdges ? 0 : Theme.Spacing.component
     }
 
     private var content: some View {

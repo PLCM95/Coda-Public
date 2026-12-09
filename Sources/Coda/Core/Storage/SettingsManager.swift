@@ -115,8 +115,11 @@ final class SettingsManager: ObservableObject {
     /// the key the same way.
     enum Keys {
         static let quality = "settings.audioQuality"
+        static let wifiQuality = "settings.wifiAudioQuality"
+        static let cellularQuality = "settings.cellularAudioQuality"
         static let highestQuality = "settings.alwaysHighestAudioQuality"
         static let autoPreferSource = "settings.autoPreferSource"
+        static let preferCurrentPlatformSource = "settings.preferCurrentPlatformSource"
         static let downloadQuality = "settings.downloadQuality"
         static let appearance = "settings.appearance"
         static let showTranslation = "settings.showLyricsTranslation"
@@ -146,12 +149,39 @@ final class SettingsManager: ObservableObject {
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
         static let enableAudioCache = "settings.enableAudioCache"
+        static let wifiPrefetchCount = "settings.wifiPrefetchCount"
+        static let cellularPrefetchCount = "settings.cellularPrefetchCount"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
     }
 
     @Published var audioQuality: AudioQuality {
-        didSet { UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.quality) }
+        didSet {
+            UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.quality)
+            if DownloadManager.shared.network.expensive {
+                if cellularAudioQuality != audioQuality { cellularAudioQuality = audioQuality }
+            } else {
+                if wifiAudioQuality != audioQuality { wifiAudioQuality = audioQuality }
+            }
+        }
+    }
+
+    @Published var wifiAudioQuality: AudioQuality {
+        didSet {
+            UserDefaults.standard.set(wifiAudioQuality.rawValue, forKey: Keys.wifiQuality)
+            if !DownloadManager.shared.network.expensive, audioQuality != wifiAudioQuality {
+                audioQuality = wifiAudioQuality
+            }
+        }
+    }
+
+    @Published var cellularAudioQuality: AudioQuality {
+        didSet {
+            UserDefaults.standard.set(cellularAudioQuality.rawValue, forKey: Keys.cellularQuality)
+            if DownloadManager.shared.network.expensive, audioQuality != cellularAudioQuality {
+                audioQuality = cellularAudioQuality
+            }
+        }
     }
 
     @Published var alwaysHighestAudioQuality: Bool {
@@ -159,7 +189,8 @@ final class SettingsManager: ObservableObject {
     }
 
     var preferredPlaybackQuality: AudioQuality {
-        alwaysHighestAudioQuality ? .jymaster : audioQuality
+        if alwaysHighestAudioQuality { return .jymaster }
+        return DownloadManager.shared.network.expensive ? cellularAudioQuality : wifiAudioQuality
     }
 
     /// Kept per device: what fits one device's storage may not fit another's.
@@ -185,8 +216,36 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(autoPreferSource, forKey: Keys.autoPreferSource) }
     }
 
+    /// Keep playing a song from the platform it was opened on instead of
+    /// automatically swapping to a higher-ranked platform in account order.
+    @Published var preferCurrentPlatformSource: Bool {
+        didSet { UserDefaults.standard.set(preferCurrentPlatformSource, forKey: Keys.preferCurrentPlatformSource) }
+    }
+
     @Published var enableAudioCache: Bool {
         didSet { UserDefaults.standard.set(enableAudioCache, forKey: Keys.enableAudioCache) }
+    }
+
+    static let prefetchCountChoices = [0, 1, 2, 3, 5]
+
+    @Published var wifiPrefetchCount: Int {
+        didSet {
+            let normalized = Self.prefetchCountChoices.contains(wifiPrefetchCount) ? wifiPrefetchCount : 3
+            if normalized != wifiPrefetchCount { wifiPrefetchCount = normalized; return }
+            UserDefaults.standard.set(wifiPrefetchCount, forKey: Keys.wifiPrefetchCount)
+        }
+    }
+
+    @Published var cellularPrefetchCount: Int {
+        didSet {
+            let normalized = Self.prefetchCountChoices.contains(cellularPrefetchCount) ? cellularPrefetchCount : 0
+            if normalized != cellularPrefetchCount { cellularPrefetchCount = normalized; return }
+            UserDefaults.standard.set(cellularPrefetchCount, forKey: Keys.cellularPrefetchCount)
+        }
+    }
+
+    func preferredPrefetchCount(expensiveNetwork: Bool) -> Int {
+        expensiveNetwork ? cellularPrefetchCount : wifiPrefetchCount
     }
 
     /// Size the song cache from the device's free space instead of
@@ -354,11 +413,19 @@ final class SettingsManager: ObservableObject {
     }
     private init() {
         let defaults = UserDefaults.standard
-        audioQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
+        let initialQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
+        audioQuality = initialQuality
+        wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality).flatMap(AudioQuality.init) ?? initialQuality
+        cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality).flatMap(AudioQuality.init) ?? .exhigh
         alwaysHighestAudioQuality = defaults.bool(forKey: Keys.highestQuality)
         autoPreferSource = defaults.bool(forKey: Keys.autoPreferSource)
+        preferCurrentPlatformSource = defaults.object(forKey: Keys.preferCurrentPlatformSource) as? Bool ?? true
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
+        let storedWifiPrefetch = defaults.object(forKey: Keys.wifiPrefetchCount) as? Int ?? 3
+        wifiPrefetchCount = Self.prefetchCountChoices.contains(storedWifiPrefetch) ? storedWifiPrefetch : 3
+        let storedCellularPrefetch = defaults.object(forKey: Keys.cellularPrefetchCount) as? Int ?? 0
+        cellularPrefetchCount = Self.prefetchCountChoices.contains(storedCellularPrefetch) ? storedCellularPrefetch : 0
         // A size somebody chose stays chosen; the untouched default becomes automatic.
         audioCacheAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
             ?? (defaults.object(forKey: Keys.audioCacheSizeMB) as? Int).map { $0 == AudioCache.defaultMaximumSizeMB } ?? true

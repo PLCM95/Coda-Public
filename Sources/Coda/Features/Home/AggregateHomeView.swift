@@ -97,7 +97,7 @@ private struct AggregateFeaturedRow: View {
                         if let feature = slot.feature {
                             AggregateFeatureCard(feature: feature)
                         } else {
-                            SkeletonView(cornerRadius: Theme.Radius.cover)
+                            SkeletonView(cornerRadius: Theme.Radius.featured)
                                 .frame(width: FeaturedCard.width, height: FeaturedCard.height)
                                 .accessibilityElement(children: .ignore)
                                 .accessibilityLabel("正在加载推荐卡片")

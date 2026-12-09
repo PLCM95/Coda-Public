@@ -3,7 +3,7 @@ import Foundation
 
 /// Where one platform keeps one kind of playlist.
 enum ExploreFeed: Hashable {
-    case recommended, highQuality
+    case recommended, highQuality, radios
     case netease(String), qq(Int), kugou(KugouMusicAPI.PlaylistSort), bodian(Int)
 }
 
@@ -30,7 +30,8 @@ struct ExploreCategory: Identifiable, Equatable {
     ]
 
     /// `qqCategories` come from the server; they join existing shelves or follow them.
-    static func all(of providers: [MusicProvider], qqCategories: [QQMusicCatalogOption] = []) -> [ExploreCategory] {
+    static func all(of providers: [MusicProvider], qqCategories: [QQMusicCatalogOption] = [],
+                    signedInProviders: Set<MusicProvider> = Set(MusicProvider.allCases)) -> [ExploreCategory] {
         var result: [ExploreCategory] = []
         func add(_ title: String, _ provider: MusicProvider, _ feed: ExploreFeed) {
             let title = aliases[title] ?? title
@@ -44,6 +45,12 @@ struct ExploreCategory: Identifiable, Equatable {
         }
         for provider in providers {
             add("推荐歌单", provider, provider == .kugou ? .kugou(.recommended) : .recommended)
+        }
+        if providers.contains(.qq), signedInProviders.contains(.qq) {
+            add("电台", .qq, .radios)
+        }
+        if providers.contains(.qishui) {
+            add("电台", .qishui, .radios)
         }
         if providers.contains(.netease) {
             add("热门歌单", .netease, .netease("全部"))
@@ -95,7 +102,10 @@ final class ExploreCatalog: ObservableObject {
         return AccountStore.shared.hasAuthCookie ? [] : [AccountStore.shared.provider]
     }
 
-    var categories: [ExploreCategory] { ExploreCategory.all(of: Self.providers, qqCategories: qqCategories) }
+    var categories: [ExploreCategory] {
+        let signedIn = Set(Self.providers.filter { AggregateMode.shared.userID(of: $0) != nil })
+        return ExploreCategory.all(of: Self.providers, qqCategories: qqCategories, signedInProviders: signedIn)
+    }
 
     func category(titled title: String) -> ExploreCategory? { categories.first { $0.title == title } }
 
@@ -268,6 +278,8 @@ final class ExploreCategoryModel: ObservableObject {
                 let page = try await NeteaseAPI.highQualityPlaylists(before: cursor.before)
                 next.before = page.lasttime ?? 0
                 return .init(playlists: page.playlists, next: page.more == true && next.before != cursor.before ? next : nil)
+            case .radios:
+                return .init(playlists: try await api.radios(), next: nil)
             case .netease(let category):
                 let page = try await NeteaseAPI.topPlaylists(category: category, limit: size, offset: cursor.offset)
                 return .init(playlists: page.playlists, next: page.more == true && next.offset < 500 ? next : nil)

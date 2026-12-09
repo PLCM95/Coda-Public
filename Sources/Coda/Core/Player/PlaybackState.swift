@@ -1,5 +1,11 @@
 import Foundation
 
+/// Distinguishes local playback from a user download vs. the song audio cache.
+enum LocalAudioPlaybackKind: Equatable {
+    case downloaded
+    case cached
+}
+
 /// Local checkpoints write one complete session. Pre-session files are read only
 /// for migration; their queue is never written alongside the current format.
 struct PlaybackState: Codable {

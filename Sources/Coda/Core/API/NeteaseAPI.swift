@@ -758,7 +758,9 @@ enum NeteaseAPI {
                       (resource.br ?? 0) > 0 || (resource.size ?? 0) > 0 else { return nil }
                 return AudioQualityOption(quality: quality, title: AudioQualityOption.unifiedTitle(
                     quality: quality, reportedBitrate: resource.br.map(Double.init),
-                    byteCount: resource.size.map(Double.init), durationSeconds: durationMS / 1000))
+                    byteCount: resource.size.map(Double.init), durationSeconds: durationMS / 1000),
+                    byteCount: (resource.size ?? 0) > 0 ? resource.size : nil,
+                    bitrate: resource.br.flatMap { $0 > 0 ? Double($0) : nil })
             }
         }
     }
@@ -784,8 +786,10 @@ enum NeteaseAPI {
             guard let data, data.url?.isEmpty == false, data.freeTrialInfo == nil,
                   data.code == nil || data.code == 200, let tier = data.resolvedAudioQuality else { continue }
             let bitrate = AudioQualityCheck.bitrateBPS(Double(data.br))
+            let reportedBytes = data.size > 0 ? Int64(data.size) : (tier == option.quality ? option.byteCount : nil)
             checked.append(.init(quality: tier, title: bitrate == nil && tier == option.quality ? option.title
-                : AudioQualityOption.unifiedTitle(quality: tier, bitrate: bitrate)))
+                : AudioQualityOption.unifiedTitle(quality: tier, bitrate: bitrate),
+                byteCount: reportedBytes, bitrate: bitrate ?? option.bitrate))
         }
         return AudioQualityOption.unified(checked)
     }

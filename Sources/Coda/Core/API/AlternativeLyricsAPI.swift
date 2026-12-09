@@ -34,10 +34,13 @@ extension LyricsSource {
     /// song is only worth saying when the user picked that source; automatic
     /// loads on every track change stay quiet about it.
     func failureToast(for error: Error, userInitiated: Bool, keptLyrics: Bool) -> String? {
+        guard userInitiated else { return nil }
         guard (error as? AlternativeLyricsAPI.Failure) == .noMatch else {
+            if ConnectivityFailure.matches(error) {
+                return String(localized: "当前无网络连接，无法获取歌词")
+            }
             return String(localized: "\(title)：\(error.localizedDescription)")
         }
-        guard userInitiated else { return nil }
         if self == .automatic { return String(localized: "未找到这首歌的同步歌词") }
         return keptLyrics
             ? String(localized: "\(title)没有这首歌的歌词，已保留当前歌词")

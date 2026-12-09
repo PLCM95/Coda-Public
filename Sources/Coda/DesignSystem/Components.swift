@@ -230,8 +230,10 @@ enum NowPlayingSliderStyle {
 /// Shared drawing only; each control keeps its own playback/system-volume interaction.
 struct PlayerSliderRail: View {
     var fraction: Double
+    var bufferedFraction: Double? = nil
     var axis: Axis = .horizontal
     var fillColor: Color = .white
+    var bufferedColor: Color? = nil
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var thumbDiameter: CGFloat = NowPlayingSliderStyle.draggingThumbDiameter
@@ -243,17 +245,26 @@ struct PlayerSliderRail: View {
             let length = max(0, horizontal ? geometry.size.width : geometry.size.height)
             let value = fraction.isFinite ? min(max(fraction, 0), 1) : 0
             let filledLength = length * value
+            let showsBuffer = bufferedFraction.map { $0.isFinite && $0 > 0 } ?? false
+            let bufferedValue = bufferedFraction.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil } ?? 0
+            let bufferedLength = length * bufferedValue
             let thickness = trackHeight
             ZStack(alignment: horizontal ? .leading : .bottom) {
-                Capsule()
-                    .fill(trackColor)
-                    .frame(width: horizontal ? length : thickness,
-                           height: horizontal ? thickness : length)
-                Capsule()
-                    .fill(fillColor)
-                    .frame(width: horizontal ? filledLength : thickness,
-                           height: horizontal ? thickness : filledLength)
-                    .opacity(value > 0 ? 1 : 0)
+                ZStack(alignment: horizontal ? .leading : .bottom) {
+                    trackColor
+                    (bufferedColor ?? fillColor.opacity(0.32))
+                        .frame(width: horizontal ? bufferedLength : thickness,
+                               height: horizontal ? thickness : bufferedLength)
+                        .opacity(showsBuffer ? 1 : 0)
+                        .animation(.linear(duration: 0.16), value: bufferedValue)
+                        .animation(.easeOut(duration: 0.28), value: showsBuffer)
+                    fillColor
+                        .frame(width: horizontal ? filledLength : thickness,
+                               height: horizontal ? thickness : filledLength)
+                }
+                .frame(width: horizontal ? length : thickness,
+                       height: horizontal ? thickness : length)
+                .clipShape(Capsule())
                 Circle()
                     .fill(.white)
                     .frame(width: thumbDiameter, height: thumbDiameter)
@@ -276,8 +287,10 @@ struct PlayerSliderRail: View {
 /// Shared rail, hit testing, drag mapping and pointer feedback for every player slider.
 struct PlayerSlider: View {
     var fraction: Double
+    var bufferedFraction: Double? = nil
     var axis: Axis = .horizontal
     var fillColor: Color = .white
+    var bufferedColor: Color? = nil
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var onChanged: (Double) -> Void
@@ -292,7 +305,8 @@ struct PlayerSlider: View {
     var body: some View {
         GeometryReader { geometry in
             PlayerSliderRail(
-                fraction: fraction, axis: axis, fillColor: fillColor, trackColor: trackColor,
+                fraction: fraction, bufferedFraction: bufferedFraction, axis: axis,
+                fillColor: fillColor, bufferedColor: bufferedColor, trackColor: trackColor,
                 trackHeight: trackHeight,
                 thumbDiameter: isDragging ? NowPlayingSliderStyle.draggingThumbDiameter
                     : NowPlayingSliderStyle.hoveringThumbDiameter,
@@ -454,14 +468,8 @@ struct CollectionStarIcon: View {
     let isSelected: Bool
 
     var body: some View {
-        if isSelected {
-            Image(systemName: "star.fill")
-        } else {
-            Image("CollectionStar")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 24, height: 24)
-        }
+        Image(systemName: isSelected ? "star.fill" : "star")
+            .transaction { $0.animation = nil }
     }
 }
 

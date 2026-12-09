@@ -31,11 +31,11 @@ struct LibraryAccountHeader<More: View>: View {
     let entries: [Entry]
     /// The platform offered for sign-in when no account is in use.
     let loginProvider: MusicProvider
-    let hasCloud: Bool
+    let hasCollections: Bool
     let onLogin: () -> Void
-    let onCloud: () -> Void
     let onRecents: () -> Void
     let onDownloads: () -> Void
+    let onCollections: () -> Void
     @ViewBuilder var more: () -> More
 
     @State private var selection: MusicProvider?
@@ -104,13 +104,6 @@ struct LibraryAccountHeader<More: View>: View {
         HStack(spacing: 0) {
             // These push a page: static glass with a press scale, since interactive
             // glass keeps animating its touch response under the push on iOS 26.
-            Button(action: onCloud) { LibraryShortcutCircle(icon: "icloud") }
-                .buttonStyle(.pressable)
-                .disabled(!hasCloud)
-                .opacity(hasCloud ? 1 : 0.4)
-                .accessibilityLabel("云盘")
-                .accessibilityIdentifier("profileCloud")
-            Spacer(minLength: 8)
             Button(action: onRecents) { LibraryShortcutCircle(icon: "clock") }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("最近")
@@ -118,6 +111,13 @@ struct LibraryAccountHeader<More: View>: View {
             Button(action: onDownloads) { LibraryShortcutCircle(icon: "arrow.down") }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("下载")
+            Spacer(minLength: 8)
+            Button(action: onCollections) { LibraryShortcutCircle(icon: "star") }
+                .buttonStyle(.pressable)
+                .disabled(!hasCollections)
+                .opacity(hasCollections ? 1 : 0.4)
+                .accessibilityLabel("我的收藏")
+                .accessibilityIdentifier("profileCollections")
             Spacer(minLength: 8)
             Menu { more() } label: { LibraryShortcutCircle(icon: "ellipsis", interactive: true) }
                 #if os(macOS)

@@ -78,33 +78,6 @@ final class CustomSourcesPresentation: ObservableObject {
         run { try await CustomSourceStore.shared.importOnline(address) }
     }
 
-    func exportToClipboard() {
-        do {
-            Platform.copyToPasteboard(string: try CustomSourceStore.shared.exportData())
-            ToastCenter.shared.show(String(localized: "已复制 \(CustomSourceStore.shared.sources.count) 个音源到剪贴板"))
-        } catch {
-            importError = error.localizedDescription
-        }
-    }
-
-    func importFromClipboard() {
-        guard !isImporting else { return }
-        guard let text = Platform.pasteboardString, !text.isEmpty else {
-            importError = String(localized: "剪贴板里没有音源")
-            return
-        }
-        isImporting = true
-        Task { @MainActor in
-            defer { isImporting = false }
-            do {
-                let count = try await CustomSourceStore.shared.importData(text)
-                ToastCenter.shared.show(String(localized: "已从剪贴板导入 \(count) 个音源"))
-            } catch {
-                importError = error.localizedDescription
-            }
-        }
-    }
-
     private func run(_ operation: @escaping @MainActor () async throws -> CustomSource) {
         guard !isImporting else {
             ToastCenter.shared.show(String(localized: "正在导入音源，请稍候"))
@@ -200,15 +173,6 @@ struct CustomSourcesSection: View {
                 presentation.showsLinkPrompt = true
             } label: {
                 actionLabel("从链接导入", systemImage: "link.badge.plus")
-            }
-            .modifier(AccountActionStyle())
-            Button { presentation.exportToClipboard() } label: {
-                actionLabel("导出音源到剪贴板", systemImage: "square.and.arrow.up")
-            }
-            .modifier(AccountActionStyle())
-            .disabled(store.sources.isEmpty)
-            Button { presentation.importFromClipboard() } label: {
-                actionLabel("从剪贴板导入音源", systemImage: "square.and.arrow.down")
             }
             .modifier(AccountActionStyle())
             if presentation.isImporting { ProgressView("正在导入音源…") }

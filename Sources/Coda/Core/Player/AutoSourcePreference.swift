@@ -24,29 +24,14 @@ final class AutoSourcePreference {
     }
 
     private func consider(player: PlayerService, trackID: Int?, served: String?) {
+        // Playback chain is strictly: downloaded -> cached -> official -> custom.
+        // Never interrupt an active track to swap audio sources mid-song; users
+        // can still switch manually via the source picker.
         if trackID != evaluatedTrackID {
             task?.cancel()
             task = nil
         }
-        guard SettingsManager.shared.autoPreferSource, let trackID, trackID != evaluatedTrackID,
-              served != nil, let track = player.currentTrack, track.id == trackID,
-              player.currentUnblockSourceID == nil, !player.playsDownloadedCopy,
-              DownloadManager.shared.network.connected, CustomSourceStore.shared.hasEnabledSources else { return }
-        let official = Self.officialRank(served: served, trial: player.isTrial)
-        // Custom sources top out at high-resolution lossless.
-        guard official < DownloadSourceSearch.rank(.hires) else { return }
         evaluatedTrackID = trackID
-        task = Task { [weak player] in
-            let search = DownloadSourceSearch(track: track, firstFoundOnly: true)
-            await search.run()
-            guard !Task.isCancelled, let player, player.currentTrack?.id == trackID,
-                  player.currentUnblockSourceID == nil, !player.playsDownloadedCopy,
-                  let best = search.best,
-                  DownloadSourceSearch.rank(best.found.quality) > Self.officialRank(served: player.servedQuality,
-                                                                                     trial: player.isTrial)
-            else { return }
-            await player.switchSource(to: .custom(best.pin))
-        }
     }
 
     /// A preview counts as nothing to keep.

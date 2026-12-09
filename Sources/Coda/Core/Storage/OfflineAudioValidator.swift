@@ -5,10 +5,16 @@ import Foundation
 enum OfflineAudioValidator {
     /// Read both encoded bytes and decoded frames. An HTTP 200 or a playable
     /// header is insufficient evidence that the complete song arrived.
-    static func validate(url: URL, descriptor: OfflineAudioDescriptor) throws {
+    static func validate(
+        url: URL,
+        descriptor: OfflineAudioDescriptor,
+        expectedByteCount: Int64? = nil,
+        skipsTransportMD5: Bool = false
+    ) throws {
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
-        guard size.map(Int64.init) == descriptor.byteCount else { throw OfflineAudioError.incomplete }
-        if !descriptor.identity.contentMD5.isEmpty {
+        let targetByteCount = expectedByteCount ?? descriptor.byteCount
+        guard size.map(Int64.init) == targetByteCount else { throw OfflineAudioError.incomplete }
+        if !skipsTransportMD5, !descriptor.identity.contentMD5.isEmpty {
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
             var digest = Insecure.MD5()

@@ -2,112 +2,205 @@
 import AVFAudio
 import MediaPlayer
 import SwiftUI
+import UIKit
 
-/// Native volume interaction with the player's existing compact artwork.
+/// Custom-rendered system volume bar synced with hardware buttons and Control Center.
 struct IOSSystemVolumeSlider: View {
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var showsLevelIcon = false
-    @StateObject private var volume = SystemVolume()
+    @StateObject private var volume = SystemVolumeController()
 
     var body: some View {
         HStack(spacing: Theme.Spacing.control) {
-            SystemVolumeBridge(trackHeight: trackHeight)
-                .frame(maxWidth: .infinity)
-                .layoutPriority(1)
+            PlayerSlider(
+                fraction: volume.fraction,
+                fillColor: .white,
+                trackColor: .white.opacity(NowPlayingSliderStyle.trackOpacity),
+                trackHeight: trackHeight,
+                onChanged: { volume.dragChanged(to: $0) },
+                onEnded: { volume.dragEnded(at: $0) },
+                onCancelled: { volume.dragCancelled() }
+            )
+            .frame(maxWidth: .infinity)
+            .layoutPriority(1)
+            .background {
+                HiddenSystemVolumeHost(controller: volume)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("音量")
+            .accessibilityValue("\(Int(round(volume.fraction * 100)))%")
+            .accessibilityAdjustableAction { direction in
+                let step = 0.0625
+                let next = direction == .increment
+                    ? min(1, volume.fraction + step)
+                    : max(0, volume.fraction - step)
+                volume.step(to: next)
+            }
             if showsLevelIcon {
                 PlayerVolumeIcon(volume: volume.fraction)
             }
         }
     }
 
-    /// Observation only drives the adjacent icon. MPVolumeView owns the slider's
-    /// value, accessibility adjustments and complete touch sequence.
-    private final class SystemVolume: ObservableObject {
+    @MainActor
+    private final class SystemVolumeController: NSObject, ObservableObject {
         @Published private(set) var fraction = Double(AVAudioSession.sharedInstance().outputVolume)
-        private var observation: NSKeyValueObservation?
 
-        init() {
-            observation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) {
-                [weak self] _, _ in
+        private weak var volumeSlider: UISlider?
+        private var isDragging = false
+        private var isApplyingProgrammatically = false
+        private var lastUserWriteDate = Date.distantPast
+        private var outputVolumeObservation: NSKeyValueObservation?
+        private var notificationTokens: [NSObjectProtocol] = []
+
+        override init() {
+            super.init()
+            let session = AVAudioSession.sharedInstance()
+            outputVolumeObservation = session.observe(\.outputVolume, options: [.initial, .new]) { [weak self] session, _ in
+                let current = Double(session.outputVolume)
                 DispatchQueue.main.async { [weak self] in
-                    self?.fraction = Double(AVAudioSession.sharedInstance().outputVolume)
+                    self?.syncFromSystem(current)
                 }
             }
+            let center = NotificationCenter.default
+            notificationTokens.append(center.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncFromSystem(Double(AVAudioSession.sharedInstance().outputVolume), force: true)
+                }
+            })
+            notificationTokens.append(center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncFromSystem(Double(AVAudioSession.sharedInstance().outputVolume), force: true)
+                }
+            })
+        }
+
+        deinit {
+            outputVolumeObservation?.invalidate()
+            let center = NotificationCenter.default
+            notificationTokens.forEach { center.removeObserver($0) }
+        }
+
+        func attach(slider: UISlider) {
+            guard volumeSlider !== slider else { return }
+            volumeSlider?.removeTarget(self, action: #selector(handleSliderValueChanged(_:)), for: .valueChanged)
+            volumeSlider = slider
+            slider.addTarget(self, action: #selector(handleSliderValueChanged(_:)), for: .valueChanged)
+            syncFromSystem(Double(AVAudioSession.sharedInstance().outputVolume), force: !isDragging)
+        }
+
+        func dragChanged(to value: Double) {
+            let clamped = min(max(value, 0), 1)
+            isDragging = true
+            fraction = clamped
+            applyToSystemSlider(clamped)
+        }
+
+        func dragEnded(at value: Double) {
+            let clamped = min(max(value, 0), 1)
+            fraction = clamped
+            applyToSystemSlider(clamped)
+            lastUserWriteDate = Date()
+            isDragging = false
+        }
+
+        func dragCancelled() {
+            isDragging = false
+            syncFromSystem(Double(AVAudioSession.sharedInstance().outputVolume), force: true)
+        }
+
+        func step(to value: Double) {
+            let clamped = min(max(value, 0), 1)
+            fraction = clamped
+            applyToSystemSlider(clamped)
+            lastUserWriteDate = Date()
+        }
+
+        private func applyToSystemSlider(_ value: Double) {
+            guard let slider = volumeSlider else { return }
+            isApplyingProgrammatically = true
+            slider.setValue(Float(value), animated: false)
+            slider.sendActions(for: .valueChanged)
+            isApplyingProgrammatically = false
+        }
+
+        private func syncFromSystem(_ value: Double, force: Bool = false) {
+            guard !isApplyingProgrammatically else { return }
+            if !force {
+                guard !isDragging, Date().timeIntervalSince(lastUserWriteDate) > 0.15 else { return }
+            }
+            let clamped = min(max(value, 0), 1)
+            if abs(fraction - clamped) > 0.001 {
+                fraction = clamped
+            }
+        }
+
+        @objc private func handleSliderValueChanged(_ sender: UISlider) {
+            syncFromSystem(Double(sender.value))
         }
     }
 
-    private struct SystemVolumeBridge: UIViewRepresentable {
-        let trackHeight: CGFloat
+    private struct HiddenSystemVolumeHost: UIViewRepresentable {
+        let controller: SystemVolumeController
 
-        func makeUIView(context: Context) -> CompactVolumeView {
-            CompactVolumeView(trackHeight: trackHeight)
+        func makeUIView(context: Context) -> HiddenVolumeView {
+            let view = HiddenVolumeView()
+            view.onSliderAvailable = { [weak controller] slider in
+                controller?.attach(slider: slider)
+            }
+            view.notifySliderIfNeeded()
+            return view
         }
 
-        func updateUIView(_ view: CompactVolumeView, context: Context) {
-            view.applyStyle(trackHeight: trackHeight)
-        }
-
-        func sizeThatFits(_ proposal: ProposedViewSize, uiView: CompactVolumeView,
-                         context: Context) -> CGSize? {
-            CGSize(width: proposal.width ?? 200, height: proposal.height ?? 44)
+        func updateUIView(_ view: HiddenVolumeView, context: Context) {
+            view.onSliderAvailable = { [weak controller] slider in
+                controller?.attach(slider: slider)
+            }
+            view.notifySliderIfNeeded()
         }
     }
 
-    private final class CompactVolumeView: MPVolumeView {
-        private var styledTrackHeight: CGFloat?
+    private final class HiddenVolumeView: MPVolumeView {
+        var onSliderAvailable: ((UISlider) -> Void)?
 
-        init(trackHeight: CGFloat) {
-            super.init(frame: CGRect(x: 0, y: 0, width: 200, height: 44))
+        override init(frame: CGRect) {
+            super.init(frame: frame)
             backgroundColor = .clear
             showsRouteButton = false
             showsVolumeSlider = true
-            applyStyle(trackHeight: trackHeight)
+            // Keep a minimal non-zero alpha so MediaPlayer maintains its live
+            // binding to hardware volume buttons and Control Center.
+            alpha = 0.001
+            isUserInteractionEnabled = false
+            isAccessibilityElement = false
+            accessibilityElementsHidden = true
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        override func volumeSliderRect(forBounds bounds: CGRect) -> CGRect { bounds }
-
-        func applyStyle(trackHeight: CGFloat) {
-            let height = max(1, trackHeight)
-            guard styledTrackHeight != height else { return }
-            styledTrackHeight = height
-            let minimum = Self.trackImage(height: height, color: .white)
-            let maximum = Self.trackImage(height: height,
-                                          color: .white.withAlphaComponent(NowPlayingSliderStyle.trackOpacity))
-            let thumb = Self.thumbImage(visible: true)
-            let hiddenThumb = Self.thumbImage(visible: false)
-            for state: UIControl.State in [.normal, .highlighted, .disabled] {
-                setMinimumVolumeSliderImage(minimum, for: state)
-                setMaximumVolumeSliderImage(maximum, for: state)
-                setVolumeThumbImage(state == .highlighted ? thumb : hiddenThumb, for: state)
-            }
-            // Keep VoiceOver on the native adjustable control.
-            subviews.compactMap { $0 as? UISlider }.first?.accessibilityLabel = "音量"
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            notifySliderIfNeeded()
         }
 
-        private static func trackImage(height: CGFloat, color: UIColor) -> UIImage {
-            let size = CGSize(width: height * 2 + 1, height: height)
-            return UIGraphicsImageRenderer(size: size).image { _ in
-                color.setFill()
-                UIBezierPath(roundedRect: CGRect(origin: .zero, size: size),
-                             cornerRadius: height / 2).fill()
-            }.resizableImage(withCapInsets: UIEdgeInsets(top: 0, left: height,
-                                                        bottom: 0, right: height))
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            notifySliderIfNeeded()
         }
 
-        private static func thumbImage(visible: Bool) -> UIImage {
-            let diameter = NowPlayingSliderStyle.draggingThumbDiameter
-            let inset: CGFloat = 3
-            let size = CGSize(width: diameter + inset * 2, height: diameter + inset * 2)
-            return UIGraphicsImageRenderer(size: size).image { renderer in
-                guard visible else { return }
-                renderer.cgContext.setShadow(
-                    offset: CGSize(width: 0, height: NowPlayingSliderStyle.thumbShadowOffset),
-                    blur: NowPlayingSliderStyle.thumbShadowRadius,
-                    color: UIColor.black.withAlphaComponent(NowPlayingSliderStyle.thumbShadowOpacity).cgColor)
-                UIColor.white.setFill()
-                UIBezierPath(ovalIn: CGRect(x: inset, y: inset, width: diameter, height: diameter)).fill()
+        func notifySliderIfNeeded() {
+            if let slider = subviews.compactMap({ $0 as? UISlider }).first {
+                onSliderAvailable?(slider)
             }
         }
     }

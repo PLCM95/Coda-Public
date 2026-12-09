@@ -159,6 +159,7 @@ struct PhoneCoverFlow: View {
     var pageAfter: (LandscapeShortcut) -> Page? = { _ in nil }
 
     @ObservedObject private var center = PhoneFlowCenter.shared
+    @ObservedObject private var downloads = DownloadManager.shared
     @ObservedObject private var collectionsPage = CollectionsPage.shared
     @ObservedObject private var collections = AggregateCollections.shared
     @ObservedObject private var mode = AggregateMode.shared
@@ -619,7 +620,16 @@ struct PhoneCoverFlow: View {
                           target: .playlist(entry.playlist.id, name: entry.playlist.name))
         }
         case .albums: return collectionsPage.tab == .albums ? collectionsPage.flowItems(collections.albums) : []
-        case .songs(let destination): return center.cards(of: destination)
+        case .songs(let destination):
+            let cards = center.cards(of: destination)
+            guard downloads.network.isKnown && !downloads.network.connected else { return cards }
+            return cards.map { card in
+                guard case .track(let trackID) = card.target,
+                      !downloads.isAvailableOffline(trackID: trackID) else { return card }
+                var copy = card
+                copy.needsNetwork = true
+                return copy
+            }
         }
     }
 
@@ -658,6 +668,7 @@ struct PhoneCoverFlow: View {
     // MARK: - Actions
 
     private func play(_ item: CoverFlowItem) {
+        guard !item.needsNetwork else { return }
         guard case .track(let id) = item.target else { return CoverFlowPlayback.shared.play(item.target) }
         guard let songs, let track = songs.tracks.first(where: { $0.id == id }) else { return }
         PlayerService.shared.play(tracks: songs.tracks, source: songs.source, startAt: track, context: songs.context)
@@ -671,6 +682,7 @@ struct PhoneCoverFlow: View {
             guard let id = ids.first else { return }
             go(to: .songs(.album(id)), forward: true) { openDestination(.album(id)) }
         case .track(let id):
+            guard !item.needsNetwork else { return }
             // The song already playing opens the player instead of starting over.
             if PlayerService.shared.currentTrack?.id == id { PlayerService.shared.showNowPlaying = true } else { play(item) }
         }

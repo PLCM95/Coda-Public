@@ -98,15 +98,19 @@ struct ArtistDetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if usesPhoneHeader, artist != nil, provider.supports(.collectionArtists), account.isLoggedIn(on: provider) {
+            if usesPhoneHeader, let artist {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: toggleFollow) {
-                        CollectionStarIcon(isSelected: isFollowed)
+                    Menu {
+                        PlatformPageMenu(page: page(artist), replace: replaceDestination)
+                        DownloadCollectionButton(tracks: hotSongs, owner: "artist:\(artistID)",
+                                                 name: "\(artist.name) · 热门单曲", menuPresentation: true)
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
                     .tint(.primary)
-                    .disabled(isLoadingFollow || isUpdatingFollow)
-                    .accessibilityLabel(isFollowed ? String(localized: "取消关注歌手") : String(localized: "关注歌手"))
-                    .accessibilityIdentifier("artistFollow")
+                    .preparesPlatforms(of: page(artist))
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("artistMoreActions")
                 }
             }
         }
@@ -231,6 +235,7 @@ struct ArtistDetailView: View {
                 player.playShuffled(tracks: hotSongs, source: .artist(artistID),
                                     context: .artist(id: artistID, name: artist.name))
             },
+            showsSaveInTrailingSlot: true,
             saveAccessibilityLabel: isFollowed ? String(localized: "取消关注歌手") : String(localized: "关注歌手"),
             saveAccessibilityIdentifier: "artistFollow",
             horizontalPadding: horizontalPadding
@@ -262,16 +267,17 @@ struct ArtistDetailView: View {
         isUpdatingFollow = true
         let target = !isFollowed
         let binding = MusicProviderContext.shared.authenticationKey
+        isFollowed = target
         Task {
             defer { isUpdatingFollow = false }
             do {
                 try await NeteaseAPI.subscribeArtist(id: artistID, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                isFollowed = target
                 ToastCenter.shared.show(isFollowed ? String(localized: "已关注歌手") : String(localized: "已取消关注"))
                 await account.refreshSublists()
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                isFollowed = !target
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }

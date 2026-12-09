@@ -89,6 +89,14 @@ struct OfflineAudioRecord: Codable {
     /// Orders the offline "recently played" list.
     var lastPlayed: Date?
     var verifiedModificationDate: Date?
+    /// Human-readable file name inside the user-visible iOS Downloads folder
+    /// (`我的 iPhone › Coda › 下载/<歌手 - 歌名>.<ext>`). Nil on macOS or legacy records.
+    var fileName: String? = nil
+    /// Actual byte count on disk after embedding ID3/FLAC/M4A metadata and artwork.
+    var storedByteCount: Int64? = nil
+    /// True when local tags/artwork were embedded after transport validation.
+    var isTagged: Bool = false
+    var expectedFileSize: Int64 { storedByteCount ?? descriptor.byteCount }
     var id: String { descriptor.identity.id }
 }
 

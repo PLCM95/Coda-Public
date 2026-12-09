@@ -53,6 +53,50 @@ struct SettingsView: View {
 
                 CustomSourcesSection(presentation: customSourcesPresentation)
 
+                Section("播放音质") {
+                    Picker("Wi-Fi 播放音质", selection: $settings.wifiAudioQuality) {
+                        ForEach(AudioQuality.allCases, id: \.self) { quality in
+                            Text(AudioQualityOption.unifiedTitle(quality: quality)).tag(quality)
+                        }
+                    }
+                    .disabled(settings.alwaysHighestAudioQuality)
+                    Picker("移动网络播放音质", selection: $settings.cellularAudioQuality) {
+                        ForEach(AudioQuality.allCases, id: \.self) { quality in
+                            Text(AudioQualityOption.unifiedTitle(quality: quality)).tag(quality)
+                        }
+                    }
+                    .disabled(settings.alwaysHighestAudioQuality)
+                    Toggle(isOn: $settings.alwaysHighestAudioQuality) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                            Text("总是最高音质")
+                            Text("开启时忽略网络区分，始终请求最高可用音质")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                #if os(iOS)
+                Section {
+                    Picker("Wi-Fi 预缓存", selection: $settings.wifiPrefetchCount) {
+                        ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                            Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                        }
+                    }
+                    .disabled(!settings.enableAudioCache)
+                    Picker("移动网络预缓存", selection: $settings.cellularPrefetchCount) {
+                        ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                            Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                        }
+                    }
+                    .disabled(!settings.enableAudioCache)
+                } header: {
+                    Text("自动预缓存")
+                } footer: {
+                    Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存、开启「总是最高音质」或低电量模式下不触发。")
+                }
+                #endif
+
                 #if os(iOS)
                 Section("杂项") {
                     Picker("主题", selection: $settings.appearance) {
@@ -60,6 +104,16 @@ struct SettingsView: View {
                             Text(appearance.displayName).tag(appearance)
                         }
                     }
+                    Toggle(isOn: $settings.preferCurrentPlatformSource) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                            Text("优先选择当前平台音源")
+                            Text("播放歌曲时优先使用所属平台音源，不按账号顺序自动切换")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityLabel("优先选择当前平台音源")
+                    .accessibilityHint("播放歌曲时优先使用所属平台音源，不按账号顺序自动切换")
                     Toggle(isOn: $settings.keepNowPlayingAwake) {
                         VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                             Text("播放页常亮")
@@ -120,6 +174,14 @@ struct SettingsView: View {
 
                 #if os(macOS)
                 Section("通用") {
+                    Toggle(isOn: $settings.preferCurrentPlatformSource) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                            Text("优先选择当前平台音源")
+                            Text("播放歌曲时优先使用所属平台音源，不按账号顺序自动切换")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     NavigationLink(value: Destination.shortcuts) {
                         Label("快捷键", systemImage: "keyboard")
                     }

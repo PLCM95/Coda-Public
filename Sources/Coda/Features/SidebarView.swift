@@ -535,6 +535,7 @@ struct AccountDetailsView: View {
     @State private var statisticsRevision = 0
     @State private var week = true
     @State private var qqRankPeriod = 2
+    @State private var selectedRankingProvider: MusicProvider?
     @State private var records: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
     @State private var recordError: String?
@@ -545,9 +546,23 @@ struct AccountDetailsView: View {
 
     init(rankingOnly: Bool = false) { self.rankingOnly = rankingOnly }
 
+    private var rankingProviders: [MusicProvider] {
+        let enabled = aggregate.providers.filter { $0.supports(.playRanking) && account.isLoggedIn(on: $0) }
+        if !enabled.isEmpty { return enabled }
+        if account.provider.supports(.playRanking), account.isLoggedIn { return [account.provider] }
+        return []
+    }
+
+    private var activeRankingProvider: MusicProvider {
+        if let selectedRankingProvider, rankingProviders.contains(selectedRankingProvider) {
+            return selectedRankingProvider
+        }
+        return rankingProviders.first ?? account.provider
+    }
+
     var body: some View {
         Group {
-            if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
+            if rankingOnly ? (!rankingProviders.isEmpty || account.profile != nil) : aggregate.hasLibrary {
                 ProfileDetailPage(artworkBackdropURL: rankingOnly ? nil : libraryEntries.first?.avatarURL,
                                   usesArtworkBackdrop: !rankingOnly) {
                     if !rankingOnly {
@@ -556,7 +571,7 @@ struct AccountDetailsView: View {
                             .padding(.top, Theme.Spacing.component)
                             .accessibilityIdentifier("accountPageHeader")
                     }
-                    if rankingOnly, account.provider.supports(.playRanking) {
+                    if rankingOnly, activeRankingProvider.supports(.playRanking) {
                         rankingHeader.padding(.horizontal, layout.contentInset)
                         rankingSongs
                     }
@@ -565,7 +580,7 @@ struct AccountDetailsView: View {
                     }
                     PlayerClearanceSpacer()
                 }
-                .id(rankingOnly ? account.profile.map { String($0.userId) } : libraryEntries.map(\.provider.rawValue).joined())
+                .id(rankingOnly ? activeRankingProvider.rawValue : libraryEntries.map(\.provider.rawValue).joined())
                 .accessibilityIdentifier("accountProfileScroll")
             } else {
                 #if os(iOS)
@@ -608,7 +623,13 @@ struct AccountDetailsView: View {
             // Playback reports invalidate statistics even inside their normal cache lifetime.
             statisticsRevision += 1
         }
-        .panelRefresh(key: "account:\(week):\(qqRankPeriod):\(account.libraryRevision):\(statisticsRevision)") { force in
+        .panelRefresh(key: rankingOnly
+            ? "ranking:\(activeRankingProvider.rawValue):\(week):\(qqRankPeriod):\(statisticsRevision)"
+            : "account:\(week):\(qqRankPeriod):\(account.libraryRevision):\(statisticsRevision)") { force in
+            if rankingOnly {
+                await loadRecords(force: force)
+                return
+            }
             if displayedAccount != MusicProviderContext.shared.authenticationKey {
                 displayedAccount = MusicProviderContext.shared.authenticationKey
                 detail = nil; records = []; detailFailed = false
@@ -629,17 +650,17 @@ struct AccountDetailsView: View {
         LibraryAccountHeader(
             entries: libraryEntries,
             loginProvider: account.provider,
-            hasCloud: aggregate.hasCloud,
+            hasCollections: aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }),
             onLogin: openLogin,
-            onCloud: { openDestination(.cloud) },
             onRecents: { openDestination(.recents) },
-            onDownloads: { openDestination(.downloaded) }
+            onDownloads: { openDestination(.downloaded) },
+            onCollections: { openDestination(.collections) }
         ) {
-            if aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }) {
-                Button { openDestination(.collections) } label: { Label("我的收藏", systemImage: "star") }
-            }
             if aggregate.providers.contains(where: { $0.supports(.playRanking) }) {
                 Button { openDestination(.playRanking) } label: { Label("播放排行", systemImage: "chart.bar") }
+            }
+            if aggregate.hasCloud {
+                Button { openDestination(.cloud) } label: { Label("音乐云盘", systemImage: "icloud") }
             }
         }
     }
@@ -697,23 +718,48 @@ struct AccountDetailsView: View {
     }
 
     private var rankingHeader: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.component) {
-                SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 0)
-                rankingPeriodPicker
+        VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+            if rankingOnly, rankingProviders.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Spacing.small) {
+                        ForEach(rankingProviders) { provider in
+                            let selected = provider == activeRankingProvider
+                            Button {
+                                selectedRankingProvider = provider
+                            } label: {
+                                HStack(spacing: 6) {
+                                    PlatformMark(provider: provider, size: 15)
+                                    Text(provider.shortName)
+                                }
+                                .font(Theme.Typography.secondary.weight(selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? Theme.accent : Color.primary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 32)
+                                .background(Capsule().fill(selected ? Theme.accent.opacity(0.14) : Color.primary.opacity(0.06)))
+                            }
+                            .buttonStyle(.pressable)
+                        }
+                    }
+                }
             }
-            VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-                SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
-                rankingPeriodPicker
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Theme.Spacing.component) {
+                    SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    rankingPeriodPicker
+                }
+                VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+                    SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
+                    rankingPeriodPicker
+                }
             }
         }
     }
 
     @ViewBuilder
     private var rankingPeriodPicker: some View {
-        if account.provider == .qq {
+        if activeRankingProvider == .qq {
             Picker("排行时间", selection: $qqRankPeriod) {
                 Text("日").tag(1)
                 Text("周").tag(2)
@@ -785,14 +831,24 @@ struct AccountDetailsView: View {
 
     @MainActor
     private func loadRecords(force: Bool = true) async {
-        guard account.provider.supports(.playRanking), account.isLoggedIn, let uid = account.profile?.userId else {
+        let provider = activeRankingProvider
+        guard provider.supports(.playRanking), account.isLoggedIn(on: provider) else {
             isLoadingRecords = false
             return
         }
+        let uid: Int
+        if provider == .netease {
+            guard let resolvedUID = aggregate.userID(of: .netease).flatMap(Int.init) ?? account.profile?.userId else {
+                isLoadingRecords = false
+                return
+            }
+            uid = resolvedUID
+        } else {
+            uid = 0
+        }
         let requestedWeek = week
         let period = qqRankPeriod
-        let binding = MusicProviderContext.shared.authenticationKey
-        let key = "\(binding ?? "guest"):\(uid):\(week):\(period)"
+        let key = "\(provider.rawValue):\(uid):\(requestedWeek):\(period)"
         guard let ticket = recordsRefresh.begin(key: "\(key):\(SidebarResources.playbackRevision):\(statisticsRevision)", lifetime: 300, force: force) else { return }
         if displayedRecordsKey != key { records = []; displayedRecordsKey = key }
         recordError = nil
@@ -803,14 +859,20 @@ struct AccountDetailsView: View {
             recordsRefresh.finish(ticket, success: success)
         }
         do {
-            let fetched = try await (account.provider == .qq ? PlatformMusicAPI.shared.qqListeningRank(period: period)
-                : NeteaseAPI.playRecords(uid: uid, week: requestedWeek))
-            guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, qqRankPeriod == period else { return }
+            let fetched = try await MusicProviderContext.scope(provider) {
+                if provider == .qq {
+                    return try await PlatformMusicAPI.shared.qqListeningRank(period: period)
+                }
+                return try await NeteaseAPI.playRecords(uid: uid, week: requestedWeek)
+            }
+            guard recordsRefresh.accepts(ticket), activeRankingProvider == provider, week == requestedWeek, qqRankPeriod == period else { return }
             records = fetched
             success = true
             isLoadingRecords = false
+        } catch is CancellationError {
+            isLoadingRecords = false
         } catch {
-            guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, qqRankPeriod == period else { return }
+            guard recordsRefresh.accepts(ticket), activeRankingProvider == provider, week == requestedWeek, qqRankPeriod == period else { return }
             recordError = "听歌排行加载失败，请重试"
             isLoadingRecords = false
         }

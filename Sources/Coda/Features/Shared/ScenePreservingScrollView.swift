@@ -69,7 +69,7 @@ struct ScenePreservingScrollView<Content: View>: View {
         }
         #if os(iOS)
         .modifier(FingerTouchClearancePadding(clearance: fingerTouchClearance))
-        .modifier(TopScrollEdgeGlass(enabled: isPrimaryContent && axes.contains(.vertical)))
+        .modifier(TopScrollEdgeGlass(enabled: isPrimaryContent && axes.contains(.vertical), scrollPosition: position))
         .modifier(IPadScrollOverflow(enabled: allowsChromeOverflow))
         #elseif os(macOS)
         .modifier(DesktopScrollOverflow(enabled: mainColumnGeometry != nil && !compactWindowLayout))
@@ -126,10 +126,26 @@ extension EnvironmentValues {
 
 private struct TopScrollEdgeGlass: ViewModifier {
     let enabled: Bool
+    let scrollPosition: SceneScrollPosition
     @Environment(\.hidesTopScrollEdgeGlass) private var hidesTopScrollEdgeGlass
+    @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+
+    private var showsNarrowTopBlur: Bool {
+        enabled && hidesTopScrollEdgeGlass && !phoneLandscapeChrome
+    }
 
     @ViewBuilder
     func body(content: Content) -> some View {
+        baseContent(content)
+            .overlay(alignment: .top) {
+                if showsNarrowTopBlur {
+                    StatusBarTopBlurOverlay(scrollPosition: scrollPosition)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func baseContent(_ content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), enabled {
             if hidesTopScrollEdgeGlass {
@@ -143,6 +159,213 @@ private struct TopScrollEdgeGlass: ViewModifier {
         #else
         content
         #endif
+    }
+}
+
+/// Dynamic, real-time progressive blur confined to the top 90pt status bar /
+/// Dynamic Island band. Completely hidden at rest (`scroll == 0`) so full-bleed
+/// covers stay crisp, fading in smoothly over the first 36pt of upward scroll
+/// with multi-band variable blur from 90pt (fully clear) up to 0pt.
+private struct StatusBarTopBlurOverlay: View {
+    let scrollPosition: SceneScrollPosition
+
+    private var topSafeAreaInset: CGFloat {
+        let inset = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?
+            .safeAreaInsets.top ?? 0
+        return inset > 0 ? inset : 54
+    }
+
+    var body: some View {
+        let totalHeight = max(90, topSafeAreaInset + 31)
+
+        DynamicLightBlurBar(scrollPosition: scrollPosition)
+            .frame(maxWidth: .infinity)
+            .frame(height: totalHeight)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct DynamicLightBlurBar: UIViewRepresentable {
+    let scrollPosition: SceneScrollPosition
+
+    func makeUIView(context: Context) -> BlurContainerView {
+        let view = BlurContainerView()
+        view.attach(to: scrollPosition)
+        return view
+    }
+
+    func updateUIView(_ uiView: BlurContainerView, context: Context) {
+        uiView.attach(to: scrollPosition)
+    }
+
+    static func dismantleUIView(_ uiView: BlurContainerView, coordinator: Void) {
+        uiView.detach()
+    }
+
+    final class BlurContainerView: UIView {
+        private struct BlurBand {
+            let heightRatio: CGFloat
+            let intensity: CGFloat
+            let effectView: UIVisualEffectView
+            let maskLayer: CAGradientLayer
+            var animator: UIViewPropertyAnimator?
+        }
+
+        /// Three overlapping light blur bands spanning 100% / 72% / 46% of the
+        /// 75pt height, each masked with a smoothstep gradient from 0pt to its
+        /// bottom edge. Stacking them produces a true progressive (variable)
+        /// blur that ramps smoothly from completely transparent at 75pt to
+        /// soft real-time blur at 0pt with no visible seam.
+        private var bands: [BlurBand] = []
+        private weak var scrollPosition: SceneScrollPosition?
+        private let fadeDistance: CGFloat = 36
+
+        private static let bandSpecs: [(heightRatio: CGFloat, intensity: CGFloat)] = [
+            (1.00, 0.12),
+            (0.72, 0.15),
+            (0.46, 0.18)
+        ]
+
+        private static let smoothstepColors: [CGColor] = [
+            UIColor.black.withAlphaComponent(1.00).cgColor,
+            UIColor.black.withAlphaComponent(0.90).cgColor,
+            UIColor.black.withAlphaComponent(0.65).cgColor,
+            UIColor.black.withAlphaComponent(0.35).cgColor,
+            UIColor.black.withAlphaComponent(0.10).cgColor,
+            UIColor.black.withAlphaComponent(0.00).cgColor
+        ]
+
+        private static let smoothstepLocations: [NSNumber] = [
+            0.0, 0.2, 0.4, 0.6, 0.8, 1.0
+        ]
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+            alpha = 0
+            isHidden = true
+
+            bands = Self.bandSpecs.map { spec in
+                let effectView = UIVisualEffectView(effect: nil)
+                effectView.isUserInteractionEnabled = false
+                let mask = CAGradientLayer()
+                mask.startPoint = CGPoint(x: 0.5, y: 0.0)
+                mask.endPoint = CGPoint(x: 0.5, y: 1.0)
+                mask.colors = Self.smoothstepColors
+                mask.locations = Self.smoothstepLocations
+                effectView.layer.mask = mask
+                addSubview(effectView)
+                return BlurBand(
+                    heightRatio: spec.heightRatio,
+                    intensity: spec.intensity,
+                    effectView: effectView,
+                    maskLayer: mask,
+                    animator: nil
+                )
+            }
+
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(reconfigureBlur),
+                name: UIApplication.willEnterForegroundNotification,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(reconfigureBlur),
+                name: UIApplication.didBecomeActiveNotification,
+                object: nil
+            )
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+            stopAnimators()
+        }
+
+        func attach(to position: SceneScrollPosition) {
+            guard scrollPosition !== position else { return }
+            scrollPosition?.onTopScrollChange = nil
+            scrollPosition = position
+            position.onTopScrollChange = { [weak self] scrolled in
+                self?.applyScrollDistance(scrolled)
+            }
+            applyScrollDistance(position.currentTopScrollDistance)
+        }
+
+        func detach() {
+            scrollPosition?.onTopScrollChange = nil
+            scrollPosition = nil
+            stopAnimators()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                reconfigureBlur()
+                if let position = scrollPosition {
+                    applyScrollDistance(position.currentTopScrollDistance)
+                }
+            } else {
+                stopAnimators()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for band in bands {
+                let bandFrame = CGRect(
+                    x: 0,
+                    y: 0,
+                    width: bounds.width,
+                    height: bounds.height * band.heightRatio
+                )
+                band.effectView.frame = bandFrame
+                band.maskLayer.frame = band.effectView.bounds
+            }
+            CATransaction.commit()
+        }
+
+        private func applyScrollDistance(_ scrolled: CGFloat) {
+            let progress = min(1, max(0, scrolled / fadeDistance))
+            alpha = progress
+            isHidden = progress <= 0.001
+        }
+
+        @objc private func reconfigureBlur() {
+            guard window != nil else { return }
+            stopAnimators()
+            for index in bands.indices {
+                let effectView = bands[index].effectView
+                let intensity = bands[index].intensity
+                effectView.effect = nil
+                let next = UIViewPropertyAnimator(duration: 1.0, curve: .linear) { [weak effectView] in
+                    effectView?.effect = UIBlurEffect(style: .systemUltraThinMaterial)
+                }
+                next.pausesOnCompletion = true
+                next.startAnimation()
+                next.pauseAnimation()
+                next.fractionComplete = intensity
+                bands[index].animator = next
+            }
+        }
+
+        private func stopAnimators() {
+            for index in bands.indices {
+                bands[index].animator?.stopAnimation(true)
+                bands[index].animator = nil
+            }
+        }
     }
 }
 
@@ -457,6 +680,12 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
     private var applying = false
     private var restoreScheduled = false
     private var settleWork: DispatchWorkItem?
+    var onTopScrollChange: ((CGFloat) -> Void)?
+
+    var currentTopScrollDistance: CGFloat {
+        guard let scrollView else { return 0 }
+        return max(0, scrollView.contentOffset.y + scrollView.adjustedContentInset.top)
+    }
 
     init(label: String) {
         self.label = label
@@ -494,7 +723,10 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
         leadingInset = scroll.adjustedContentInset.left
         observations = [
             scroll.observe(\.contentOffset, options: [.new]) { [weak self] scroll, _ in
-                guard let self, !self.applying, !self.followLeadingInset(of: scroll) else { return }
+                guard let self else { return }
+                let scrolled = max(0, scroll.contentOffset.y + scroll.adjustedContentInset.top)
+                self.onTopScrollChange?(scrolled)
+                guard !self.applying, !self.followLeadingInset(of: scroll) else { return }
                 if self.restoring { self.scheduleRestore() }
                 else if !self.suspended && !self.startsAtTop { self.offset = self.recorded(scroll) }
             },
@@ -506,6 +738,7 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
                 if self.restoring { self.scheduleRestore() }
             }
         ]
+        onTopScrollChange?(max(0, scroll.contentOffset.y + scroll.adjustedContentInset.top))
         // A replacement scroll view must use the old page position as well.
         if !suspended { beginRestoring() }
     }

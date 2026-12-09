@@ -89,13 +89,19 @@ struct GlassTabBar: View {
                 selectionPill
                     .frame(width: cellW - 8, height: contentHeight)
                     .position(x: pillX, y: geo.size.height / 2)
+                    .animation(isDragging ? nil : settle, value: selection)
+                    .animation(settle, value: isDragging)
 
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     Button {
-                        if selection == item.tab { onReselect(item.tab) }
-                        else { withAnimation(settle) { selection = item.tab } }
+                        if selection == item.tab {
+                            onReselect(item.tab)
+                        } else {
+                            selection = item.tab
+                        }
                     } label: {
                         itemLabel(item)
+                            .animation(isDragging ? nil : settle, value: selection == item.tab)
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(selection == item.tab ? .isSelected : [])
@@ -161,7 +167,11 @@ struct GlassTabBar: View {
             .onEnded { value in
                 guard isDragging, !items.isEmpty else { return }
                 let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
-                withAnimation(settle) { selection = tab; dragX = nil; isDragging = false }
+                if selection != tab { selection = tab }
+                withAnimation(settle) {
+                    dragX = nil
+                    isDragging = false
+                }
             }
     }
 }
@@ -231,7 +241,7 @@ struct IOSMiniPlayerBar: View {
                 PlayerTransportButton(icon: "backward.fill", label: "上一首", size: controlIconSize,
                                       width: controlSize, tint: PlayerControlAppearance.barTint, height: controlSize, disabled: player.isFMMode,
                                       action: player.previous)
-                    .transition(presentation.drawsBackground ? .identity : .opacity)
+                    .transition(.identity)
             }
 
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
@@ -241,13 +251,14 @@ struct IOSMiniPlayerBar: View {
             if !presentation.isInline {
                 PlayerTransportButton(icon: "forward.fill", label: "下一首", size: controlIconSize,
                                       width: controlSize, tint: PlayerControlAppearance.barTint, height: controlSize, action: player.next)
-                    .transition(presentation.drawsBackground ? .identity : .opacity)
+                    .transition(.identity)
             }
         }
         .padding(.leading, presentation.isInline ? 15 : 16)
         .padding(.trailing, presentation.isInline ? 8 : 20)
         .padding(.vertical, presentation.isInline ? 3 : 6)
         .frame(maxWidth: .infinity)
+        .animation(nil, value: presentation.isInline)
     }
 
     private var currentTrackSnapshot: MiniPlayerTrackSnapshot {

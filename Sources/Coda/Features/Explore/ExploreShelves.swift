@@ -105,7 +105,9 @@ private struct ExploreCategoryShelf: View {
             } else {
                 HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth) { item in
                     NavigationLink(value: Destination.playlist(item.playlist.id)) {
-                        PlaylistCoverCard(playlist: item.playlist, size: cardWidth,
+                        PlaylistCoverCard(playlist: item.playlist,
+                                          subtitle: category.title == "电台" ? item.playlist.copywriter ?? item.playlist.creator?.nickname : nil,
+                                          size: cardWidth,
                                           cornerRadius: HomeLayout.coverCornerRadius, badge: item.provider) {
                             Task { await ExplorePlayback.play(item.playlist) }
                         }
@@ -145,7 +147,9 @@ struct ExploreCategoryView: View {
                 CardGrid {
                     ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
                         NavigationLink(value: Destination.playlist(item.playlist.id)) {
-                            PlaylistCoverCard(playlist: item.playlist, badge: item.provider) {
+                            PlaylistCoverCard(playlist: item.playlist,
+                                              subtitle: title == "电台" ? item.playlist.copywriter ?? item.playlist.creator?.nickname : nil,
+                                              badge: item.provider) {
                                 Task { await ExplorePlayback.play(item.playlist) }
                             }
                         }

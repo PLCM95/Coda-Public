@@ -141,6 +141,12 @@ struct PlaylistDetailView: View {
         .phoneCoverFlow(title: displayedDetail?.name ?? "", tracks: model.loadedScope == account.offlineScope ? playable : [],
                         isLoading: model.isLoading, cover: displayedDetail?.coverURL, source: displayedDetail?.playSource ?? .playlist(playlistID),
                         context: displayedDetail.map { .playlist(id: playlistID, name: $0.name) })
+        .onAppear {
+            RecentCollectionHistory.shared.rememberCover(kind: .playlist, id: playlistID, coverURL: displayedDetail?.coverURL)
+        }
+        .onChange(of: displayedDetail?.coverURL) { cover in
+            RecentCollectionHistory.shared.rememberCover(kind: .playlist, id: playlistID, coverURL: cover)
+        }
         .confirmationDialog("删除歌单？", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("删除歌单", role: .destructive) { deletePlaylist() }
             Button("取消", role: .cancel) {}
@@ -211,15 +217,23 @@ struct PlaylistDetailView: View {
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $model.filter, prompt: String(localized: "在歌单中搜索")))
         .toolbar {
-            if usesPhoneHeader, let detail = displayedDetail, canSubscribe(detail) {
+            if usesPhoneHeader, let detail = displayedDetail {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { toggleSubscribe(detail) } label: {
-                        CollectionStarIcon(isSelected: detail.subscribed || isOwnPlaylist)
+                    Menu {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在歌单中搜索", systemImage: "magnifyingglass")
+                        }
+                        playlistMoreMenuItems(detail)
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
                     .tint(.primary)
-                    .disabled(isSubscribing)
-                    .accessibilityLabel((detail.subscribed || isOwnPlaylist) ? String(localized: "取消收藏歌单") : String(localized: "收藏歌单"))
-                    .accessibilityIdentifier("playlistSubscribe")
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("playlistMoreActions")
                 }
             }
         }
@@ -365,11 +379,14 @@ struct PlaylistDetailView: View {
             onPlayAll: {
                 player.play(tracks: playable, source: detail.playSource,
                             context: .playlist(id: playlistID, name: detail.name))
+                RecentCollectionHistory.shared.updateCover(kind: .playlist, id: playlistID, coverURL: detail.coverURL)
             },
             onShufflePlay: {
                 player.playShuffled(tracks: playable, source: detail.playSource,
                                     context: .playlist(id: playlistID, name: detail.name))
+                RecentCollectionHistory.shared.updateCover(kind: .playlist, id: playlistID, coverURL: detail.coverURL)
             },
+            showsSaveInTrailingSlot: true,
             horizontalPadding: horizontalPadding
         ) {
             playlistMoreMenu(detail)
@@ -465,15 +482,16 @@ struct PlaylistDetailView: View {
         let binding = MusicProviderContext.shared.authenticationKey
         let target = !detail.subscribed
         isSubscribing = true
+        model.detail?.subscribed = target
         Task {
             defer { isSubscribing = false }
             do {
                 try await NeteaseAPI.subscribePlaylist(id: detail.id, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                model.detail?.subscribed = target
                 await account.refreshLibrary()
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                model.detail?.subscribed = !target
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }

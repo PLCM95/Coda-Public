@@ -2,6 +2,8 @@ import SwiftUI
 
 /// Show the last resolved stream quality until the next stream resolves.
 struct NowPlayingQualityControl: View {
+    var onPopoverPresentationChanged: ((Bool) -> Void)? = nil
+
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var settings = SettingsManager.shared
@@ -9,6 +11,7 @@ struct NowPlayingQualityControl: View {
     @State private var externalQualities: [AudioQualityOption] = []
     @State private var loading = false
     @State private var failed = false
+    @State private var showQualityPopover = false
 
     private var currentQuality: AudioQuality? {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
@@ -91,12 +94,18 @@ struct NowPlayingQualityControl: View {
     }
 
     private var qualityMenu: some View {
-        Menu {
-            qualityOptions
+        Button {
+            showQualityPopover.toggle()
         } label: {
             HStack(spacing: 4) {
                 if player.isSwitchingAudioQuality {
                     ProgressView().controlSize(.mini).tint(.white)
+                } else if player.localAudioPlaybackKind == .downloaded {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                } else if player.localAudioPlaybackKind == .cached {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 10, weight: .semibold))
                 } else if let badgeQuality,
                           [AudioQuality.lossless, .hires, .jyeffect, .sky, .jymaster].contains(badgeQuality) {
                     QualityWaveMark()
@@ -121,34 +130,113 @@ struct NowPlayingQualityControl: View {
         .disabled(title.isEmpty || player.currentTrack == nil || player.isSwitchingAudioQuality)
         .accessibilityLabel("当前音质")
         .accessibilityValue(title)
-        .accessibilityHint("选择当前歌曲音质或总是最高")
+        .accessibilityHint("选择当前歌曲音质")
         .accessibilityIdentifier("nowPlayingAudioQuality")
-        .menuOrder(.fixed)
+        .popover(isPresented: $showQualityPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+            qualityPopoverContent
+                .modifier(CompactQualityPopoverPresentation())
+        }
+        .onChange(of: showQualityPopover) { presented in
+            onPopoverPresentationChanged?(presented)
+        }
+        .onDisappear {
+            onPopoverPresentationChanged?(false)
+        }
     }
 
-    @ViewBuilder
-    private var qualityOptions: some View {
-        ForEach(options) { option in
-            Toggle(option.title, isOn: Binding(
-                get: { !settings.alwaysHighestAudioQuality && settings.audioQuality == option.quality },
-                set: { selected in
-                    guard selected else { return }
+    private func isOptionSelected(_ option: AudioQualityOption) -> Bool {
+        if settings.alwaysHighestAudioQuality {
+            return currentQuality == option.quality
+        }
+        return settings.audioQuality == option.quality
+    }
+
+    private var qualityPopoverContent: some View {
+        VStack(alignment: .center, spacing: 2) {
+            ForEach(options) { option in
+                let selected = isOptionSelected(option)
+                Button {
+                    showQualityPopover = false
                     Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false) }
+                } label: {
+                    HStack(spacing: 0) {
+                        Text(option.badgeText)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(selected ? Color.black.opacity(0.85) : Color.white.opacity(0.88))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .frame(minWidth: 56)
+                            .background {
+                                if selected {
+                                    Capsule()
+                                        .fill(Color.white)
+                                }
+                            }
+                            .overlay {
+                                if !selected {
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
+                                }
+                            }
+                        Spacer(minLength: 14)
+                        if let sizeText = option.fileSizeText(duration: player.duration) {
+                            Text(sizeText)
+                                .font(.system(size: 13.5, weight: selected ? .medium : .regular))
+                                .monospacedDigit()
+                                .multilineTextAlignment(.center)
+                                .foregroundStyle(selected ? Color.white : Color.white.opacity(0.58))
+                        }
+                        Spacer(minLength: 14)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 16)
+                            .opacity(selected ? 1 : 0)
+                    }
+                    .padding(.leading, 32)
+                    .padding(.trailing, 24)
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
                 }
-            ))
-        }
-        if loading { Text("正在获取音质…") }
-        if failed && !playsExternalSource {
-            Button("重新获取音质列表") { Task { await loadQualities() } }
-        } else if !loading && options.isEmpty {
-            Text("当前音源暂无可切换音质")
-        }
-        Toggle("总是最高", isOn: Binding(
-            get: { settings.alwaysHighestAudioQuality },
-            set: { selected in
-                Task { await player.switchAudioQuality(to: selected ? nil : settings.audioQuality, alwaysHighest: selected) }
+                .buttonStyle(.plain)
             }
-        ))
+            if loading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(.white)
+                    Text("正在获取音质…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+            }
+            if failed && !playsExternalSource {
+                Button {
+                    Task { await loadQualities() }
+                } label: {
+                    Text("重新获取音质列表")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else if !loading && options.isEmpty {
+                Text("当前音源暂无可切换音质")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+            }
+        }
+        .padding(.vertical, 10)
+        .frame(minWidth: 236)
+        .preferredColorScheme(.dark)
     }
 
     @MainActor
@@ -183,6 +271,16 @@ struct NowPlayingQualityControl: View {
     }
 }
 /// Three flowing strokes identify lossless/high-resolution audio without a
+private struct CompactQualityPopoverPresentation: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, macOS 13.3, *) {
+            content.presentationCompactAdaptation(.popover)
+        } else {
+            content
+        }
+    }
+}
+
 /// disclosure arrow. The mark remains crisp at the compact badge size.
 private struct QualityWaveMark: Shape {
     func path(in rect: CGRect) -> Path {

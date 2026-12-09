@@ -92,7 +92,7 @@ struct OfflineLibraryTrack: Identifiable {
     let assets: [OfflineAudioRecord]
     var id: Int { track.id }
     var isDownloaded: Bool { assets.contains { !$0.retainedBy.isEmpty } }
-    var byteCount: Int64 { assets.reduce(0) { $0 + $1.descriptor.byteCount } }
+    var byteCount: Int64 { assets.reduce(0) { $0 + $1.expectedFileSize } }
 }
 
 struct DownloadCatalog: Codable {

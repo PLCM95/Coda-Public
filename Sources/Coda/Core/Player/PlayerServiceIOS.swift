@@ -147,6 +147,10 @@ final class PlayerService: ObservableObject {
     /// Keep the last resolved badge while the next stream is being resolved.
     @Published private(set) var audioQualityBadgeState: AudioQualityBadgeState?
     @Published private(set) var servedQishuiQualityOption: AudioQualityOption?
+    /// Non-nil when the active track is playing from a local download or audio cache file.
+    @Published private(set) var localAudioPlaybackKind: LocalAudioPlaybackKind?
+    /// Live streaming cache progress (0...1) for the current track while downloading to cache.
+    @Published private(set) var currentTrackCacheProgress: Double?
     @Published private(set) var servedQuality: String? {
         didSet {
             // A third-party stream keeps its "external source" badge; the
@@ -536,7 +540,8 @@ final class PlayerService: ObservableObject {
     /// has them. Continuous recommendations, offline playback and downloaded
     /// songs keep their own platform.
     private func prefersRankedPlatform(for track: Track) -> Bool {
-        !isFMMode && source.qishuiFeed == nil && networkState.connected
+        !SettingsManager.shared.preferCurrentPlatformSource
+            && !isFMMode && source.qishuiFeed == nil && networkState.connected
             && !DownloadManager.shared.isDownloaded(trackID: track.id)
     }
 
@@ -1294,6 +1299,14 @@ final class PlayerService: ObservableObject {
         clearEngine()
         releaseCurrentPlaybackResources()
         currentTrack = track
+        currentTrackCacheProgress = nil
+        if DownloadManager.shared.isDownloaded(trackID: track.id) {
+            localAudioPlaybackKind = .downloaded
+        } else if DownloadManager.shared.cachedTrackIDs.contains(track.id) {
+            localAudioPlaybackKind = .cached
+        } else {
+            localAudioPlaybackKind = nil
+        }
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = 0
         duration = track.duration
@@ -1344,6 +1357,14 @@ final class PlayerService: ObservableObject {
         clearEngine()
         releaseCurrentPlaybackResources()
         currentTrack = track
+        currentTrackCacheProgress = nil
+        if DownloadManager.shared.isDownloaded(trackID: track.id) {
+            localAudioPlaybackKind = .downloaded
+        } else if DownloadManager.shared.cachedTrackIDs.contains(track.id) {
+            localAudioPlaybackKind = .cached
+        } else {
+            localAudioPlaybackKind = nil
+        }
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = resumeAt
         duration = track.duration
@@ -1405,31 +1426,34 @@ final class PlayerService: ObservableObject {
                                 skipsLocalCopies: Bool = false,
                                 resumeAt: TimeInterval = 0) async {
         let settings = SettingsManager.shared
-        // Resolve the real highest tier before choosing a local cache key. A
-        // lower-tier prefetch must never silently override "always highest".
-        // Qishui decrypts a whole file per request, so it is asked only once nothing local plays.
-        var official: PlaybackSourceResolver.Official?
-        if settings.alwaysHighestAudioQuality, networkState.connected, track.platformSong?.source != .qishui {
-            official = await PlaybackSourceResolver.official(track)
-            guard generation == resolveGeneration else { return }
-        }
-        let quality = official?.data?.resolvedAudioQuality?.rawValue ?? official?.data?.level ?? settings.preferredPlaybackQuality.rawValue
-        let cacheEnabled = SettingsManager.shared.enableAudioCache && !skipsLocalCopies
+        let preferredQuality = settings.preferredPlaybackQuality.rawValue
+        let cacheEnabled = settings.enableAudioCache && !skipsLocalCopies
 
-        // A downloaded copy beats the network, and is all there is without one.
-        if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease, preferredQuality: quality) {
+        // Priority 1: Local downloaded file always wins without hitting the network.
+        if !skipsLocalCopies, let lease = await acquireOfflineLease(
+            for: track,
+            generation: generation,
+            reusing: localLease,
+            anyQuality: true,
+            preferredQuality: preferredQuality
+        ) {
             await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
             return
         }
         guard generation == resolveGeneration else { return }
 
+        // Priority 2: Local cached file always wins without hitting the network.
         if cacheEnabled {
             do {
-                if let cached = try await AudioCache.shared.entry(
+                var cached = try await AudioCache.shared.entry(
                     for: track.id,
-                    requestedQuality: quality,
-                    requiresServedQuality: track.provider == .netease && !usesOfflineQueue
-                ) {
+                    requestedQuality: preferredQuality,
+                    requiresServedQuality: false
+                )
+                if cached == nil {
+                    cached = try await AudioCache.shared.fallbackEntry(for: track.id)
+                }
+                if let cached {
                     guard generation == resolveGeneration else { return }
                     let lease = await AudioCache.shared.retain(cached)
                     guard generation == resolveGeneration else {
@@ -1437,6 +1461,7 @@ final class PlayerService: ObservableObject {
                         return
                     }
                     servedQuality = AudioQualityCheck.localLevel(url: cached.fileURL, reported: cached.metadata.servedQuality)
+                    servedQishuiQualityOption = nil
                     if case .unblock(let source) = cached.metadata.source {
                         unblockSource = source
                         externalQualityTitle = cachedQualityTitle(cached, track: track)
@@ -1456,20 +1481,17 @@ final class PlayerService: ObservableObject {
             }
         }
 
-        // Without a network, the cache is the last place to look.
+        // Without a network and with no local download or cache, mark unavailable.
         if usesOfflineQueue {
-            if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
             guard generation == resolveGeneration else { return }
             unavailableOffline(track, generation: generation)
             return
         }
 
-        let answer: PlaybackSourceResolver.Official
-        if let official { answer = official } else { answer = await PlaybackSourceResolver.official(track) }
+        // Priority 3: Official source, then third-party / custom sources.
+        let answer = await PlaybackSourceResolver.official(track)
         guard generation == resolveGeneration else { return }
         if answer.isConnectivityFailure {
-            // A download covers a request that died on the network. Anything
-            // else goes on to the other sources, then the cache.
             if let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
                 await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
                 return
@@ -1671,6 +1693,14 @@ final class PlayerService: ObservableObject {
         releaseCurrentPlaybackResources()
         audioCacheLease = cacheLease
         offlinePlaybackLease = offlineLease
+        currentTrackCacheProgress = nil
+        if remoteURL == nil, offlineLease != nil {
+            localAudioPlaybackKind = .downloaded
+        } else if remoteURL == nil, cacheLease != nil {
+            localAudioPlaybackKind = .cached
+        } else {
+            localAudioPlaybackKind = nil
+        }
         let installationID = engineInstallationID
         let sourceID = currentUnblockSourceID
         if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial {
@@ -1681,13 +1711,30 @@ final class PlayerService: ObservableObject {
                     : SettingsManager.shared.preferredPlaybackQuality.rawValue,
                 servedQuality: servedQuality,
                 source: unblockSource.map(AudioCacheSource.unblock) ?? .netease,
-                servedBitrate: unblockSource == nil ? nil : externalBitrate)
+                servedBitrate: unblockSource == nil ? nil : externalBitrate,
+                onProgress: { [weak self] fraction in
+                    guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
+                    self.currentTrackCacheProgress = fraction
+                },
+                onCompleted: { [weak self] in
+                    guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
+                    self.currentTrackCacheProgress = nil
+                    if self.localAudioPlaybackKind == nil {
+                        self.localAudioPlaybackKind = .cached
+                    }
+                }
+            )
             guard generation == resolveGeneration, installationID == engineInstallationID else {
                 writer?.cancel()
                 return .superseded
             }
             streamCache = writer
             engine.httpDataSink = writer.map { writer in { chunk in writer.receive(chunk) } }
+            engine.cachedChunkReader = writer.map { writer in
+                { offset, maxLength in writer.readCached(from: offset, maxLength: maxLength) }
+            }
+        } else {
+            engine.cachedChunkReader = nil
         }
         engine.sampleSink = AudioSpectrum.shared.makeStreamingSink()
         engine.onStateChanged = { [weak self] in
@@ -1919,6 +1966,20 @@ final class PlayerService: ObservableObject {
     private func fetchLyrics(for track: Track, generation: Int, source: LyricsSource, requestID: UUID, userInitiated: Bool) async {
         defer { if lyricsRequestID == requestID { lyricsSourceLoading = false } }
         do {
+            if source == .automatic, let cached = await LyricsSelectionCache.shared.value(for: track) {
+                guard !Task.isCancelled, lyricsRequestID == requestID,
+                      generation == resolveGeneration, currentTrack?.id == track.id else { return }
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    LyricsParser.parse(cached.response, track: track)
+                }.value
+                guard !Task.isCancelled, lyricsRequestID == requestID,
+                      generation == resolveGeneration, currentTrack?.id == track.id else { return }
+                lyrics = parsed
+                lyricsSource = source
+                resolvedLyricsSource = cached.source
+                updateLyricsCursor(at: livePlaybackTime)
+                return
+            }
             guard !usesOfflineQueue else { throw URLError(.notConnectedToInternet) }
             let selection = try await AlternativeLyricsAPI.resolve(track: track, source: source, onUpdate: { [weak self] interim in
                 let parsed = await Task.detached(priority: .userInitiated) {
@@ -1985,7 +2046,11 @@ final class PlayerService: ObservableObject {
             DownloadManager.shared.$network.map { _ in }.eraseToAnyPublisher(),
             DownloadManager.shared.$jobs.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$enableAudioCache.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$wifiPrefetchCount.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$cellularPrefetchCount.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$audioQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$wifiAudioQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$cellularAudioQuality.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$alwaysHighestAudioQuality.map { _ in }.eraseToAnyPublisher(),
             NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in }.eraseToAnyPublisher(),
         ]
@@ -2005,9 +2070,13 @@ final class PlayerService: ObservableObject {
     }
 
     private func updatePrefetch() {
+        let prefetchCount = SettingsManager.shared.preferredPrefetchCount(expensiveNetwork: networkState.expensive)
+        let allowsExpensive = SettingsManager.shared.cellularPrefetchCount > 0
         guard isPlaying, !isBuffering, SettingsManager.shared.enableAudioCache,
+              prefetchCount > 0,
               let current = currentTrack,
-              QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+              QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                                      allowsExpensive: allowsExpensive)
         else { cancelQishuiPrefetch(); queuePrefetcher.update(nil); return }
         if current.platformSong?.source == .qishui {
             queuePrefetcher.update(nil)
@@ -2025,12 +2094,14 @@ final class PlayerService: ObservableObject {
         }
         cancelQishuiPrefetch()
         guard !SettingsManager.shared.alwaysHighestAudioQuality else { queuePrefetcher.update(nil); return }
-        let upcoming = PrefetchLimits().window(nextCandidates().map(\.track))
+        let upcoming = PrefetchLimits(tracks: prefetchCount).window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let pending = Set(DownloadManager.shared.pendingJobs.map(\.track.id))
         queuePrefetcher.update(.init(currentTrackID: current.id, tracks: upcoming,
                                      quality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
-                                     pendingDownloadTrackIDs: pending))
+                                     pendingDownloadTrackIDs: pending,
+                                     maxTracks: prefetchCount,
+                                     allowsExpensiveNetwork: networkState.expensive && allowsExpensive))
     }
 
     private func cancelQishuiPrefetch() {
@@ -2093,7 +2164,7 @@ final class PlayerService: ObservableObject {
 
     private func unavailableOffline(_ track: Track, generation: Int, autoAdvance: Bool? = nil) {
         guard generation == resolveGeneration else { return }
-        if autoAdvance ?? currentWasAdvanced {
+        if autoAdvance ?? (currentWasAdvanced || isPlaying) {
             advanceOffline(initialSkipped: 1, excludingFailedCurrent: true)
             return
         }
@@ -2231,6 +2302,19 @@ final class PlayerService: ObservableObject {
         if recentContexts.count > Self.recentContextsLimit {
             recentContexts.removeLast(recentContexts.count - Self.recentContextsLimit)
         }
+        let sample = currentTrack ?? queue.first
+        let fallbackAlbumCover: String? = {
+            guard context.kind == .album else { return nil }
+            if let current = currentTrack, current.album.id == context.id, current.album.picUrl?.isEmpty == false {
+                return current.album.picUrl
+            }
+            return queue.first(where: { $0.album.id == context.id && $0.album.picUrl?.isEmpty == false })?.album.picUrl
+        }()
+        RecentCollectionHistory.shared.record(
+            context: context,
+            coverURL: fallbackAlbumCover,
+            provider: PlatformMusicAPI.shared.provider(ofID: context.id) ?? sample?.provider
+        )
     }
 
     /// Reloads a place from the recents list and starts playing it again.
@@ -2366,6 +2450,8 @@ final class PlayerService: ObservableObject {
         qishuiFeedDrained = false
         queue = []; shuffledQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
+        localAudioPlaybackKind = nil
+        currentTrackCacheProgress = nil
         recentContexts = []; source = .none; fmUpcoming = []
         progress = 0; duration = 0
         isPlaying = false; isBuffering = false; isFMMode = false

@@ -4,39 +4,37 @@
 import SwiftUI
 
 #if os(iOS)
-import UIKit
-
 /// Portrait artwork backed by the already-loaded cover image.
-/// Uses a `CALayer`-backed image view so `cornerRadius` animates on the GPU
-/// render server in lockstep with `scaleEffect` without SwiftUI clip-path
-/// re-rasterization or crossfade flashing.
 struct NowPlayingPortraitArtwork: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let image: PlatformImage?
     let isArtworkPage: Bool
     let isPlaying: Bool
-    var cornerRadius: CGFloat = 14
 
     @State private var bounceScale: CGFloat = 1
 
     var body: some View {
-        PortraitArtworkLayerView(
-            image: image,
-            cornerRadius: cornerRadius,
-            reduceMotion: reduceMotion
-        )
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(.black)
-                .padding(1)
-                .shadow(color: .black.opacity(0.34), radius: 24, y: 14)
-                .opacity(shadowLayerOpacity)
-                .allowsHitTesting(false)
+        ZStack {
+            Rectangle().fill(.white.opacity(0.06))
+                .overlay {
+                    if image == nil {
+                        Image(systemName: "music.note")
+                            .font(.system(size: 48, weight: .light))
+                            .foregroundStyle(.white.opacity(0.3))
+                    }
+                }
+            if let image {
+                Image(platformImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: isArtworkPage ? 12 : 5, style: .continuous))
         .scaleEffect(bounceScale)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: isPlaying)
+        .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
         .task(id: shouldBounce) { await animateBounce() }
         .onChange(of: reduceMotion) { reduced in
             if reduced { resetBounce() }
@@ -44,7 +42,9 @@ struct NowPlayingPortraitArtwork: View {
     }
 
     private var shouldBounce: Bool { isArtworkPage && isPlaying && !reduceMotion }
-    private var shadowLayerOpacity: Double { (isArtworkPage && image != nil) ? (isPlaying ? 1 : 0.5) : 0 }
+    private var shadowOpacity: Double { isArtworkPage ? (isPlaying ? 0.34 : 0.18) : 0 }
+    private var shadowRadius: CGFloat { isArtworkPage ? (isPlaying ? 26 : 14) : 0 }
+    private var shadowOffset: CGFloat { isArtworkPage ? (isPlaying ? 15 : 8) : 0 }
 
     private func resetBounce() {
         var transaction = Transaction(animation: nil)
@@ -66,73 +66,6 @@ struct NowPlayingPortraitArtwork: View {
         } else {
             // iOS 16 has no duration/bounce spring API.
             withAnimation(.spring(response: 0.42, dampingFraction: 0.76)) { bounceScale = 1 }
-        }
-    }
-}
-
-private struct PortraitArtworkLayerView: UIViewRepresentable {
-    let image: UIImage?
-    let cornerRadius: CGFloat
-    let reduceMotion: Bool
-
-    func makeUIView(context: Context) -> ContainerView {
-        ContainerView()
-    }
-
-    func updateUIView(_ view: ContainerView, context: Context) {
-        view.update(image: image, cornerRadius: cornerRadius, animated: !reduceMotion)
-    }
-
-    final class ContainerView: UIView {
-        private let imageView = UIImageView()
-        private let placeholderView = UIImageView()
-        private var currentCornerRadius: CGFloat = -1
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            backgroundColor = UIColor.white.withAlphaComponent(0.06)
-            clipsToBounds = true
-            layer.cornerCurve = .continuous
-
-            imageView.contentMode = .scaleAspectFill
-            imageView.clipsToBounds = true
-            addSubview(imageView)
-
-            let config = UIImage.SymbolConfiguration(pointSize: 48, weight: .light)
-            placeholderView.image = UIImage(systemName: "music.note", withConfiguration: config)
-            placeholderView.tintColor = UIColor.white.withAlphaComponent(0.3)
-            placeholderView.contentMode = .center
-            addSubview(placeholderView)
-        }
-
-        required init?(coder: NSCoder) { fatalError() }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            imageView.frame = bounds
-            placeholderView.frame = bounds
-        }
-
-        func update(image: UIImage?, cornerRadius: CGFloat, animated: Bool) {
-            if imageView.image !== image {
-                imageView.image = image
-            }
-            placeholderView.isHidden = image != nil
-
-            guard abs(currentCornerRadius - cornerRadius) > 0.05 else { return }
-            let isInitial = currentCornerRadius < 0
-            currentCornerRadius = cornerRadius
-            if isInitial || !animated {
-                layer.cornerRadius = cornerRadius
-            } else {
-                let anim = CABasicAnimation(keyPath: "cornerRadius")
-                anim.fromValue = layer.presentation()?.cornerRadius ?? layer.cornerRadius
-                anim.toValue = cornerRadius
-                anim.duration = 0.30
-                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                layer.cornerRadius = cornerRadius
-                layer.add(anim, forKey: "portraitCornerRadius")
-            }
         }
     }
 }

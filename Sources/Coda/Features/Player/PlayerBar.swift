@@ -182,8 +182,8 @@ struct PlayerIconButton: View {
     var body: some View {
         Button(action: action) {
             Group {
-                if icon == "heart" || icon == "heart.fill" {
-                    PlayerHeartIcon(liked: icon == "heart.fill", size: size)
+                if icon == "heart" || icon == "heart.fill" || icon == "star" || icon == "star.fill" {
+                    PlayerHeartIcon(liked: icon == "heart.fill" || icon == "star.fill", size: size)
                 } else {
                     Image(systemName: icon)
                         .modifier(PlayerSymbolTransition(symbol: icon))
@@ -218,15 +218,22 @@ struct PlayerHeartIcon: View {
     let liked: Bool
     var size: CGFloat = 22
     var tint: Color = .primary
+    var likedTint: Color? = nil
     var feedbackTrigger = 0
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var resolvedLikedTint: Color {
+        if let likedTint { return likedTint }
+        return colorScheme == .dark ? .white : .primary
+    }
 
     var body: some View {
         ZStack {
-            Image(systemName: "heart")
+            Image(systemName: "star")
                 .opacity(liked ? 0 : 1)
-            Image(systemName: "heart.fill")
-                .foregroundStyle(Color(red: 1, green: 59 / 255.0, blue: 48 / 255.0))
+            Image(systemName: "star.fill")
+                .foregroundStyle(resolvedLikedTint)
                 .opacity(liked ? 1 : 0)
         }
         .font(.system(size: size, weight: .regular))
@@ -244,9 +251,10 @@ struct PlayerFavoriteButton: View {
     var size: CGFloat = 22
     var side: CGFloat = 44
     var tint: Color = .primary
+    var likedTint: Color? = nil
 
     var body: some View {
-        PlayerFavoriteButtonBody(trackID: trackID, size: size, side: side, tint: tint)
+        PlayerFavoriteButtonBody(trackID: trackID, size: size, side: side, tint: tint, likedTint: likedTint)
             .id(trackID)
     }
 }
@@ -256,6 +264,7 @@ private struct PlayerFavoriteButtonBody: View {
     let size: CGFloat
     let side: CGFloat
     let tint: Color
+    let likedTint: Color?
     @EnvironmentObject private var account: AccountStore
     @State private var feedbackTrigger = 0
     @State private var isUpdating = false
@@ -274,7 +283,7 @@ private struct PlayerFavoriteButtonBody: View {
                 }
             }
         } label: {
-            PlayerHeartIcon(liked: liked, size: size, tint: tint, feedbackTrigger: feedbackTrigger)
+            PlayerHeartIcon(liked: liked, size: size, tint: tint, likedTint: likedTint, feedbackTrigger: feedbackTrigger)
                 .frame(width: side, height: side)
                 .contentShape(Rectangle())
         }

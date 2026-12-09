@@ -52,6 +52,7 @@ struct AppleMusicLyricsColumn: View {
     /// (and diff every row) on unrelated updates such as volume or buffering.
     private var player: PlayerService { .shared }
     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
+    @ObservedObject private var blurGate = LyricBlurGate.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nowPlayingLyricsPresented) private var isPresented
     #if os(iOS)
@@ -261,9 +262,18 @@ struct AppleMusicLyricsColumn: View {
                 .onChange(of: isPresented) { visible in
                     seekFeedback = nil
                     if visible {
-                        displayedActiveIndices = cursor.activeIndices
-                        activeIndex = cursor.activeIndex
-                        follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                        movement = nil
+                        guard activeIndex != cursor.activeIndex || displayedActiveIndices != cursor.activeIndices else {
+                            return
+                        }
+                        // Defer one tick so frame 1 of the artwork shrink animation
+                        // stays free of synchronous lyrics list layout work.
+                        DispatchQueue.main.async {
+                            guard isPresented else { return }
+                            displayedActiveIndices = cursor.activeIndices
+                            activeIndex = cursor.activeIndex
+                            follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                        }
                     } else {
                         movement = nil
                     }
@@ -307,7 +317,7 @@ struct AppleMusicLyricsColumn: View {
                         activeIndex = index
                         scrollGeometry.followedIndex = index
                     } else if index != scrollGeometry.followedIndex {
-                        follow(index, proxy: proxy, height: viewport.size.height, animated: true)
+                        follow(index, proxy: proxy, height: viewport.size.height, animated: !blurGate.suppressed)
                     }
                 }
                 .onChange(of: cursor.seekRevision) { _ in
@@ -810,13 +820,17 @@ final class LyricBlurGate: ObservableObject {
             .store(in: &subscriptions)
     }
 
-    private func beginTransition() {
+    func beginArtworkTransition(duration: TimeInterval = 0.45) {
+        beginTransition(duration: duration)
+    }
+
+    private func beginTransition(duration: TimeInterval = 0.70) {
         transitioning = true
         refresh()
         settle?.cancel()
         settle = Task { [weak self] in
-            // The zoom presentation runs about half a second; allow it to land.
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            // Allow the zoom or artwork-to-lyrics presentation to land.
+            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             self.transitioning = false
             self.refresh()

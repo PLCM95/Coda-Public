@@ -84,6 +84,12 @@ struct AlbumDetailView: View {
         }
         .phoneCoverFlow(title: album?.name ?? "", tracks: displayedTracks, isLoading: isLoading && errorMessage == nil, cover: album?.picUrl, source: .album(albumID),
                         context: album.map { .album(id: albumID, name: $0.name) })
+        .onAppear {
+            RecentCollectionHistory.shared.rememberCover(kind: .album, id: albumID, coverURL: album?.picUrl)
+        }
+        .onChange(of: album?.picUrl) { cover in
+            RecentCollectionHistory.shared.rememberCover(kind: .album, id: albumID, coverURL: cover)
+        }
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: album == nil || savedCollectionID != nil ? nil : errorMessage) {
                 Task { await load() }
@@ -168,15 +174,24 @@ struct AlbumDetailView: View {
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: usesPlaylistStyle, isPresented: $showSearch, text: $filter, prompt: String(localized: "在专辑中搜索")))
         .toolbar {
-            if usesPlaylistStyle, album != nil, provider.supports(.collectionAlbums), account.isLoggedIn(on: provider) {
+            if usesPlaylistStyle, let album {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: toggleSubscribe) {
-                        CollectionStarIcon(isSelected: isSubscribed)
+                    Menu {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在专辑中搜索", systemImage: "magnifyingglass")
+                        }
+                        albumMoreMenuItems(album)
+                    } label: {
+                        Image(systemName: "ellipsis")
                     }
                     .tint(.primary)
-                    .disabled(isLoading || isSubscribing)
-                    .accessibilityLabel(isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"))
-                    .accessibilityIdentifier("albumSubscribe")
+                    .preparesPlatforms(of: page(album))
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("albumMoreActions")
                 }
             }
         }
@@ -251,6 +266,7 @@ struct AlbumDetailView: View {
         PlaylistHeader(
             artworkURL: album.picUrl, title: album.name,
             subtitle: album.artist?.name ?? String(localized: "专辑"),
+            subtitleDestination: album.artist.map { .artist($0.id) },
             avatarURL: album.artist?.picUrl,
             metadataText: album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)",
             filter: $filter, searchFocused: $searchFocused,
@@ -265,11 +281,14 @@ struct AlbumDetailView: View {
                 onPlayAll: {
                     player.play(tracks: displayedTracks, source: .album(albumID),
                                 context: .album(id: albumID, name: album.name))
+                    RecentCollectionHistory.shared.updateCover(kind: .album, id: albumID, coverURL: album.picUrl)
                 },
                 onShufflePlay: {
                     player.playShuffled(tracks: displayedTracks, source: .album(albumID),
                                         context: .album(id: albumID, name: album.name))
+                    RecentCollectionHistory.shared.updateCover(kind: .album, id: albumID, coverURL: album.picUrl)
                 },
+                showsSaveInTrailingSlot: true,
                 saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
                 saveAccessibilityIdentifier: "albumSubscribe"
             ) {
@@ -339,16 +358,17 @@ struct AlbumDetailView: View {
         isSubscribing = true
         let binding = MusicProviderContext.shared.authenticationKey
         let target = !isSubscribed
+        isSubscribed = target
         Task {
             defer { isSubscribing = false }
             do {
                 try await NeteaseAPI.subscribeAlbum(id: albumID, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                isSubscribed = target
                 ToastCenter.shared.show(isSubscribed ? String(localized: "已收藏专辑") : String(localized: "已取消收藏"))
                 if provider == .qishui || provider == .qq { await refreshCollection(force: true) }
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                isSubscribed = !target
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }

@@ -4,9 +4,21 @@ import Foundation
 /// file arrives whole from a finished transfer, is verified in a staging
 /// directory and only then becomes playable.
 actor OfflineStore {
-    static let shared = OfflineStore(directory: CodaPaths.applicationSupport.appendingPathComponent("Offline", isDirectory: true))
+    static let shared: OfflineStore = {
+        let base = CodaPaths.applicationSupport.appendingPathComponent("Offline", isDirectory: true)
+        #if os(iOS)
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        let publicDir = documents?.appendingPathComponent("下载", isDirectory: true)
+        return OfflineStore(directory: base, publicDownloadsDirectory: publicDir)
+        #else
+        return OfflineStore(directory: base)
+        #endif
+    }()
 
     nonisolated let directory: URL
+    /// When set (iOS), verified downloads are stored here under `歌手 - 歌名.<ext>`
+    /// so they appear directly in the Files app (`我的 iPhone › Coda › 下载`).
+    nonisolated let publicDownloadsDirectory: URL?
     private let minimumFreeBytes: Int64
     private var database: OfflineAudioDatabase?
     /// Assets whose file is being moved into place, so two transfers of the
@@ -18,7 +30,7 @@ actor OfflineStore {
     private let validateAudio: @Sendable (URL, OfflineAudioDescriptor) async throws -> Void
     private let freeSpace: @Sendable (URL) throws -> Int64
 
-    init(directory: URL, minimumFreeBytes: Int64? = nil,
+    init(directory: URL, publicDownloadsDirectory: URL? = nil, minimumFreeBytes: Int64? = nil,
          validateAudio: @escaping @Sendable (URL, OfflineAudioDescriptor) async throws -> Void = { url, descriptor in
              try await Task.detached(priority: .utility) { try OfflineAudioValidator.validate(url: url, descriptor: descriptor) }.value
          },
@@ -28,6 +40,7 @@ actor OfflineStore {
              return free.int64Value
          }) {
         self.directory = directory
+        self.publicDownloadsDirectory = publicDownloadsDirectory
         self.validateAudio = validateAudio
         self.freeSpace = freeSpace
         #if os(macOS)
@@ -99,8 +112,13 @@ actor OfflineStore {
     }
 
     /// Background URLSession already owns a whole temporary file. Move it onto
-    /// this volume, verify it, then publish it.
-    func importDownload(at url: URL, descriptor: OfflineAudioDescriptor) async throws {
+    /// this volume, verify it, embed audio tags/artwork if supplied, then publish it.
+    func importDownload(
+        at url: URL,
+        descriptor: OfflineAudioDescriptor,
+        preferredBaseName: String? = nil,
+        tagMetadata: AudioTagMetadata? = nil
+    ) async throws {
         try descriptor.validate()
         let db = try preparedDatabase()
         let id = descriptor.identity.id
@@ -118,6 +136,16 @@ actor OfflineStore {
         } else {
             record = OfflineAudioRecord(descriptor: descriptor)
         }
+        if let publicDownloadsDirectory, record.fileName == nil {
+            try makeDirectory(publicDownloadsDirectory)
+            record.fileName = uniquePublicFileName(
+                preferredBaseName: preferredBaseName,
+                descriptor: descriptor,
+                excludingID: id,
+                database: db,
+                in: publicDownloadsDirectory
+            )
+        }
         try makeDirectory(stagingURL(record).deletingLastPathComponent())
         try makeDirectory(audioURL(record).deletingLastPathComponent())
         guard try url.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) == descriptor.byteCount else {
@@ -127,11 +155,17 @@ actor OfflineStore {
         try removeFiles(record)
         try FileManager.default.moveItem(at: url, to: stagingURL(record))
         record.state = .verifying
+        record.storedByteCount = nil
+        record.isTagged = false
         try db.save(record)
-        try await verify(record, database: db)
+        try await verify(record, tagMetadata: tagMetadata, database: db)
     }
 
-    private func verify(_ candidate: OfflineAudioRecord, database db: OfflineAudioDatabase) async throws {
+    private func verify(
+        _ candidate: OfflineAudioRecord,
+        tagMetadata: AudioTagMetadata?,
+        database db: OfflineAudioDatabase
+    ) async throws {
         var record = candidate
         let id = record.id
         validating.insert(id)
@@ -139,9 +173,21 @@ actor OfflineStore {
         let staging = stagingURL(record)
         do {
             try await validateAudio(staging, record.descriptor)
+            var taggedByteCount: Int64? = nil
+            if let tagMetadata {
+                taggedByteCount = await AudioFileTagger.embedIfSupported(
+                    at: staging,
+                    descriptor: record.descriptor,
+                    metadata: tagMetadata
+                )
+            }
             // Removal while verifying wins: the file is deleted, not published.
             guard let current = try db.record(id: id), current.state == .verifying else { throw CancellationError() }
             record = current
+            if let taggedByteCount {
+                record.storedByteCount = taggedByteCount
+                record.isTagged = true
+            }
             try FileManager.default.moveItem(at: staging, to: audioURL(record))
             try protect(audioURL(record))
             record.state = .complete
@@ -200,9 +246,14 @@ actor OfflineStore {
         let url = audioURL(record)
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         do {
-            guard values?.fileSize.map(Int64.init) == record.descriptor.byteCount else { throw OfflineAudioError.incomplete }
+            guard values?.fileSize.map(Int64.init) == record.expectedFileSize else { throw OfflineAudioError.incomplete }
             if record.verifiedModificationDate == nil || values?.contentModificationDate != record.verifiedModificationDate {
-                try OfflineAudioValidator.validate(url: url, descriptor: record.descriptor)
+                try OfflineAudioValidator.validate(
+                    url: url,
+                    descriptor: record.descriptor,
+                    expectedByteCount: record.expectedFileSize,
+                    skipsTransportMD5: record.isTagged
+                )
                 record.verifiedModificationDate = values?.contentModificationDate
                 try db.save(record)
             }
@@ -296,6 +347,9 @@ actor OfflineStore {
             adopted.retainedBy = record.retainedBy
             adopted.lastPlayed = record.lastPlayed
             adopted.verifiedModificationDate = record.verifiedModificationDate
+            adopted.fileName = record.fileName
+            adopted.storedByteCount = record.storedByteCount
+            adopted.isTagged = record.isTagged
             if var existing = try db.record(id: adopted.id) {
                 // The same song downloaded under two accounts: keep one file.
                 existing.retainedBy.formUnion(record.retainedBy)
@@ -305,6 +359,8 @@ actor OfflineStore {
                     try moveFiles(from: record, to: adopted)
                     existing.state = .complete
                     existing.verifiedModificationDate = adopted.verifiedModificationDate
+                    existing.storedByteCount = adopted.storedByteCount
+                    existing.isTagged = adopted.isTagged
                 } else {
                     try removeFiles(record)
                 }
@@ -341,9 +397,18 @@ actor OfflineStore {
     private func preparedDatabase() throws -> OfflineAudioDatabase {
         if let database { return database }
         try makeDirectory(directory)
+        if let publicDownloadsDirectory {
+            try? makeDirectory(publicDownloadsDirectory)
+        }
         let db = try OfflineAudioDatabase(url: directory.appendingPathComponent("index.sqlite"))
-        // Recover interrupted verifications and discard deletion tombstones.
+        // Recover interrupted verifications, discard deletion tombstones, and
+        // on iOS clear legacy private-directory downloads so Files app storage starts fresh.
         for var record in try db.allRecords() {
+            if publicDownloadsDirectory != nil, record.fileName == nil {
+                try removeFiles(record)
+                try db.remove(id: record.id)
+                continue
+            }
             switch record.state {
             case .deleting:
                 try removeFiles(record)
@@ -352,7 +417,12 @@ actor OfflineStore {
                 let final = audioURL(record)
                 let candidate = FileManager.default.fileExists(atPath: final.path) ? final : stagingURL(record)
                 do {
-                    try OfflineAudioValidator.validate(url: candidate, descriptor: record.descriptor)
+                    try OfflineAudioValidator.validate(
+                        url: candidate,
+                        descriptor: record.descriptor,
+                        expectedByteCount: record.expectedFileSize,
+                        skipsTransportMD5: record.isTagged
+                    )
                     if candidate != final { try FileManager.default.moveItem(at: candidate, to: final) }
                     try protect(final)
                     record.state = .complete
@@ -396,8 +466,47 @@ actor OfflineStore {
     }
 
     private func audioURL(_ record: OfflineAudioRecord) -> URL {
-        directory.appendingPathComponent(record.descriptor.identity.scopeDirectory)
+        if let publicDownloadsDirectory, let fileName = record.fileName, !fileName.isEmpty {
+            return publicDownloadsDirectory.appendingPathComponent(fileName)
+        }
+        return directory.appendingPathComponent(record.descriptor.identity.scopeDirectory)
             .appendingPathComponent("audio/\(record.id).\(record.descriptor.identity.format.rawValue)")
+    }
+
+    private func uniquePublicFileName(
+        preferredBaseName: String?,
+        descriptor: OfflineAudioDescriptor,
+        excludingID: String,
+        database db: OfflineAudioDatabase,
+        in folder: URL
+    ) -> String {
+        let ext = descriptor.identity.format.rawValue
+        let rawBase = Self.sanitizeFileName(preferredBaseName ?? "")
+        let base = rawBase.isEmpty ? "track-\(descriptor.identity.trackID)" : rawBase
+        let claimed = Set(((try? db.allRecords()) ?? [])
+            .filter { $0.id != excludingID }
+            .compactMap { $0.fileName?.lowercased() })
+        var suffix = 1
+        while true {
+            let candidate = suffix == 1 ? "\(base).\(ext)" : "\(base) (\(suffix)).\(ext)"
+            let url = folder.appendingPathComponent(candidate)
+            if !claimed.contains(candidate.lowercased()) && !FileManager.default.fileExists(atPath: url.path) {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
+
+    private static func sanitizeFileName(_ raw: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/:\\*?\"<>|\0\r\n")
+        let parts = raw.components(separatedBy: invalid)
+        let joined = parts.joined(separator: " ")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        if joined.count > 120 {
+            return String(joined.prefix(120)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return joined
     }
 
     private func stagingURL(_ record: OfflineAudioRecord) -> URL {

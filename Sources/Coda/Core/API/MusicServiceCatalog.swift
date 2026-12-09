@@ -112,18 +112,18 @@ extension MusicProvider {
     var homeModules: [HomeModule] {
         switch self {
         case .netease: return [.similar, .discovery(.trending), .discovery(.regional), .discovery(.playlists), .albums, .artists]
-        case .qq: return [.similar, .discovery(.newSongs), .discovery(.playlists), .discovery(.radios), .albums, .artists]
+        case .qq: return [.similar, .discovery(.newSongs), .discovery(.playlists), .albums, .artists]
         case .kugou: return [.discovery(.trending), .discovery(.forYou), .discovery(.newSongs), .discovery(.hiddenGems),
                              .discovery(.playlists), .albums, .artists]
-        case .qishui: return [.scenes, .discovery(.radios)]
+        case .qishui: return [.scenes]
         case .bodian: return [.discovery(.encounterSongs), .discovery(.similarSongs), .discovery(.personalPlaylists),
                               .discovery(.treasurePlaylists), .discovery(.themePlaylists)]
         }
     }
     var homeDiscoverySlots: [HomeDiscoverySlot] {
-        if self == .qishui { return [.radios] }
+        if self == .qishui { return [] }
         if self == .bodian { return [.personalPlaylists, .encounterSongs, .treasurePlaylists, .similarSongs, .themePlaylists] }
-        if self == .qq { return [.playlists, .trending, .newSongs, .radios] }
+        if self == .qq { return [.playlists, .trending, .newSongs] }
         if self == .kugou { return [.playlists, .trending, .forYou, .newSongs, .hiddenGems] }
         return supports(.regionalSongs) ? [.playlists, .trending, .regional] : [.playlists, .trending]
     }

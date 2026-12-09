@@ -5,10 +5,24 @@ struct QueuePrefetchRequest: Equatable {
     let tracks: [Track]
     let quality: String
     let pendingDownloadTrackIDs: Set<Int>
+    let maxTracks: Int?
+    let allowsExpensiveNetwork: Bool
+
+    init(currentTrackID: Int, tracks: [Track], quality: String, pendingDownloadTrackIDs: Set<Int>,
+         maxTracks: Int? = nil, allowsExpensiveNetwork: Bool = false) {
+        self.currentTrackID = currentTrackID
+        self.tracks = tracks
+        self.quality = quality
+        self.pendingDownloadTrackIDs = pendingDownloadTrackIDs
+        self.maxTracks = maxTracks
+        self.allowsExpensiveNetwork = allowsExpensiveNetwork
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.currentTrackID == rhs.currentTrackID && lhs.tracks == rhs.tracks
             && lhs.quality == rhs.quality
+            && lhs.maxTracks == rhs.maxTracks
+            && lhs.allowsExpensiveNetwork == rhs.allowsExpensiveNetwork
     }
 }
 
@@ -60,10 +74,10 @@ final class QueuePrefetcher {
         self.completion = completion
     }
 
-    /// Only a free, unmetered network and a device not saving power fill the
-    /// cache ahead of time.
-    nonisolated static func permits(network: DownloadNetworkState, lowPower: Bool) -> Bool {
-        network.connected && !network.expensive && !network.constrained && !lowPower
+    /// Fill the cache ahead of time when the network permits (unmetered by default,
+    /// or cellular when explicitly enabled by the user) and Low Power Mode is off.
+    nonisolated static func permits(network: DownloadNetworkState, lowPower: Bool, allowsExpensive: Bool = false) -> Bool {
+        network.connected && (allowsExpensive || !network.expensive) && !network.constrained && !lowPower
     }
 
     func update(_ next: QueuePrefetchRequest?) {
@@ -106,7 +120,11 @@ final class QueuePrefetcher {
     private func isCurrent(_ ticket: Int) -> Bool { ticket == generation && !Task.isCancelled }
 
     private func run(_ request: QueuePrefetchRequest, ticket: Int) async {
-        let tracks = limits.window(request.tracks)
+        var effectiveLimits = limits
+        if let maxTracks = request.maxTracks {
+            effectiveLimits.tracks = max(0, maxTracks)
+        }
+        let tracks = effectiveLimits.window(request.tracks)
         while let track = tracks.first(where: { !visitedTrackIDs.contains($0.id) && !pendingDownloadTrackIDs.contains($0.id) }) {
             guard isCurrent(ticket) else { return }
             visitedTrackIDs.insert(track.id)
@@ -128,7 +146,8 @@ final class QueuePrefetcher {
                 // has no room for ends the window.
                 guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else { continue }
                 guard source.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
-                let stored = try await store(source, track: track, quality: request.quality, limitMB: limitMB, ticket: ticket)
+                let stored = try await store(source, track: track, quality: request.quality, limitMB: limitMB,
+                                             allowsExpensiveNetwork: request.allowsExpensiveNetwork, ticket: ticket)
                 guard isCurrent(ticket) else { return }
                 guard let stored else { continue }
                 windowBytes += stored
@@ -146,9 +165,10 @@ final class QueuePrefetcher {
     /// Downloads one song into the cache. Returns its byte count, or nil when
     /// the cache would not keep it: too large for the limit, cleared meanwhile,
     /// or of a type it cannot name.
-    private func store(_ source: QueuePrefetchSource, track: Track, quality: String, limitMB: Int, ticket: Int) async throws -> Int64? {
+    private func store(_ source: QueuePrefetchSource, track: Track, quality: String, limitMB: Int,
+                       allowsExpensiveNetwork: Bool, ticket: Int) async throws -> Int64? {
         var urlRequest = URLRequest(url: NeteaseCDNHost.preferred(for: source.url))
-        urlRequest.allowsExpensiveNetworkAccess = false
+        urlRequest.allowsExpensiveNetworkAccess = allowsExpensiveNetwork
         urlRequest.allowsConstrainedNetworkAccess = false
         let (temporary, response) = try await downloadWithFailover(urlRequest, ticket: ticket)
         let fileManager = FileManager.default
@@ -220,5 +240,6 @@ final class QueuePrefetcher {
     /// Track metadata and artwork a cached song shows offline, like a download.
     static func keepPlaybackData(track: Track) async {
         await OfflineMetadataStore.shared.keepPlaybackData(track: track, scope: DownloadManager.scope)
+        await DownloadManager.shared.refreshCachedTracks()
     }
 }

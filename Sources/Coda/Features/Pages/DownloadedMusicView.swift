@@ -233,8 +233,11 @@ struct DownloadTasksView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.component) {
                 HStack(spacing: Theme.Spacing.small) {
                     Text("任务：\(downloads.pendingJobs.count)")
-                        .font(Theme.Typography.caption).foregroundStyle(.secondary)
-                    Spacer()
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
                     taskButton("全部暂停", icon: "pause.fill", enabled: downloads.pendingJobs.contains { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }) {
                         Task { await downloads.pauseAll() }
                     }
@@ -294,10 +297,17 @@ struct DownloadTasksView: View {
 
     private func taskButton(_ title: LocalizedStringKey, icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(Theme.Typography.body.weight(.medium))
-                .padding(.horizontal, Theme.Spacing.component).padding(.vertical, Theme.Spacing.small)
-                .background(.primary.opacity(0.06), in: Capsule())
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(Theme.Typography.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(.primary.opacity(0.06), in: Capsule())
+            .fixedSize()
         }
         .buttonStyle(.pressable)
         .disabled(!enabled)
