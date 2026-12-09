@@ -55,8 +55,42 @@ struct NowPlayingControlsTouchObserver: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard isEnabled, !isHidden, window != nil else { return false }
-            return bounds.contains(touch.location(in: self))
+            guard isEnabled, !isHidden, let window else { return false }
+            guard bounds.contains(touch.location(in: self)),
+                  let touchView = touch.view,
+                  touchView.window === window else {
+                return false
+            }
+            // Ignore touches targeting sibling window-level overlays (such as
+            // UIContextMenu containers, popovers, alerts, or sheets) so tapping
+            // menu items above the bottom playback controls does not trigger a
+            // SwiftUI state update mid-tap and cancel the menu selection.
+            guard Self.windowRootSubview(of: touchView, in: window) === Self.windowRootSubview(of: self, in: window),
+                  !Self.isInsidePresentedOverlay(touchView, stoppingAt: window) else {
+                return false
+            }
+            return true
+        }
+
+        private static func windowRootSubview(of view: UIView, in window: UIWindow) -> UIView? {
+            var current: UIView? = view
+            while let candidate = current {
+                if candidate.superview === window { return candidate }
+                current = candidate.superview
+            }
+            return nil
+        }
+
+        private static func isInsidePresentedOverlay(_ view: UIView, stoppingAt window: UIWindow) -> Bool {
+            var current: UIView? = view
+            while let candidate = current, candidate !== window {
+                let name = String(describing: type(of: candidate))
+                if name.contains("ContextMenu") || name.contains("Popover") || name.contains("Alert") {
+                    return true
+                }
+                current = candidate.superview
+            }
+            return false
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

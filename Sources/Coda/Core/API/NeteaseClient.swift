@@ -288,6 +288,7 @@ final class NeteaseClient: @unchecked Sendable {
         let json = try JSONSerialization.data(withJSONObject: body)
         let form = NeteaseCrypto.eapi(apiPath: "/api" + path, payload: json)
         var request = URLRequest(url: URL(string: "https://interface.music.163.com/eapi\(path)")!)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = "POST"
         request.setValue(Self.eapiUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://music.163.com", forHTTPHeaderField: "Referer")

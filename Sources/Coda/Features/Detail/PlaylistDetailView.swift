@@ -189,9 +189,10 @@ struct PlaylistDetailView: View {
     }
 
     private func loadPlaylist(force: Bool = true) async {
+        if force { refreshGate.invalidate() }
         let key = "\(playlistID):\(account.offlineScope ?? "pending"):\(account.libraryRevision):\(isOffline)"
         guard let ticket = refreshGate.begin(key: key, lifetime: 300, force: force) else { return }
-        let allowNetwork = !isOffline
+        let allowNetwork = force || !isOffline
         await model.load(allowNetwork: allowNetwork,
                          summary: account.userPlaylists.first { $0.id == playlistID })
         refreshGate.finish(ticket, success: allowNetwork && model.errorMessage == nil && model.detail != nil)

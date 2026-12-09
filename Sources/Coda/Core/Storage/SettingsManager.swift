@@ -189,8 +189,7 @@ final class SettingsManager: ObservableObject {
     }
 
     var preferredPlaybackQuality: AudioQuality {
-        if alwaysHighestAudioQuality { return .jymaster }
-        return DownloadManager.shared.network.expensive ? cellularAudioQuality : wifiAudioQuality
+        DownloadManager.shared.network.expensive ? cellularAudioQuality : wifiAudioQuality
     }
 
     /// Kept per device: what fits one device's storage may not fit another's.
@@ -198,11 +197,9 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(downloadQuality.rawValue, forKey: Keys.downloadQuality) }
     }
 
-    /// The level new downloads request. Following playback maps "always
-    /// highest" to the best tier a custom source can serve.
+    /// The level new downloads request, following the current playback network tier when unset.
     var preferredDownloadQuality: AudioQuality {
-        if let fixed = downloadQuality.fixedQuality { return fixed }
-        return alwaysHighestAudioQuality ? .hires : audioQuality
+        downloadQuality.fixedQuality ?? preferredPlaybackQuality
     }
 
     static let audioCacheSizeRangeMB = 100...10_000
@@ -417,7 +414,7 @@ final class SettingsManager: ObservableObject {
         audioQuality = initialQuality
         wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality).flatMap(AudioQuality.init) ?? initialQuality
         cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality).flatMap(AudioQuality.init) ?? .exhigh
-        alwaysHighestAudioQuality = defaults.bool(forKey: Keys.highestQuality)
+        alwaysHighestAudioQuality = false
         autoPreferSource = defaults.bool(forKey: Keys.autoPreferSource)
         preferCurrentPlatformSource = defaults.object(forKey: Keys.preferCurrentPlatformSource) as? Bool ?? true
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback

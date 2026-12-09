@@ -67,6 +67,11 @@ struct TrackDownloadButton: View {
                 }
                 Button("停止下载") { Task { await downloads.cancel(jobID) } }
             } else if showsControl, !isDownloaded, !isSubmitting, !isRemoving {
+                if state.isCached {
+                    Button { submit { await downloads.saveCachedToDownloads(track: track) } } label: {
+                        Label("保存已缓存音质", systemImage: "arrow.down.circle")
+                    }
+                }
                 DownloadQualityMenu { activate(quality: $0) }
             }
         }

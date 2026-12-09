@@ -30,7 +30,7 @@ enum OfflineAudioValidator {
             while audio.framePosition < audio.length {
                 let count = AVAudioFrameCount(min(Int64(buffer.frameCapacity), audio.length - audio.framePosition))
                 try audio.read(into: buffer, frameCount: count)
-                guard buffer.frameLength > 0 else { throw OfflineAudioError.invalidAudio }
+                if buffer.frameLength == 0 { break }
                 frames += Int64(buffer.frameLength)
             }
             let duration = Double(frames) / audio.processingFormat.sampleRate

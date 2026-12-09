@@ -150,7 +150,12 @@ final class QishuiPassportSession: NSObject, WKNavigationDelegate {
             catch { throw QishuiPassportError.initialization }
         }
         initialization = task
-        try await task.value
+        do {
+            try await task.value
+        } catch {
+            if initialization == task { initialization = nil }
+            throw error
+        }
     }
 
     func send(_ request: URLRequest) async throws -> Response {

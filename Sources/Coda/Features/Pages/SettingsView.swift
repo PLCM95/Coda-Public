@@ -59,19 +59,9 @@ struct SettingsView: View {
                             Text(AudioQualityOption.unifiedTitle(quality: quality)).tag(quality)
                         }
                     }
-                    .disabled(settings.alwaysHighestAudioQuality)
                     Picker("移动网络播放音质", selection: $settings.cellularAudioQuality) {
                         ForEach(AudioQuality.allCases, id: \.self) { quality in
                             Text(AudioQualityOption.unifiedTitle(quality: quality)).tag(quality)
-                        }
-                    }
-                    .disabled(settings.alwaysHighestAudioQuality)
-                    Toggle(isOn: $settings.alwaysHighestAudioQuality) {
-                        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                            Text("总是最高音质")
-                            Text("开启时忽略网络区分，始终请求最高可用音质")
-                                .font(Theme.Typography.caption)
-                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -93,7 +83,7 @@ struct SettingsView: View {
                 } header: {
                     Text("自动预缓存")
                 } footer: {
-                    Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存、开启「总是最高音质」或低电量模式下不触发。")
+                    Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
                 }
                 #endif
 

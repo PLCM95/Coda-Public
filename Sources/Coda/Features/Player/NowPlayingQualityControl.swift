@@ -7,11 +7,15 @@ struct NowPlayingQualityControl: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var downloads = DownloadManager.shared
     @State private var qualities: [AudioQualityOption] = []
     @State private var externalQualities: [AudioQualityOption] = []
     @State private var loading = false
     @State private var failed = false
     @State private var showQualityPopover = false
+    @State private var cachedQualities: Set<AudioQuality> = []
+    @State private var downloadedQualities: Set<AudioQuality> = []
+    @State private var cachedQualityOptions: [AudioQualityOption] = []
 
     private var currentQuality: AudioQuality? {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
@@ -65,22 +69,31 @@ struct NowPlayingQualityControl: View {
     }
 
     private var options: [AudioQualityOption] {
-        if playsExternalSource { return externalOptions }
-        if account.provider(for: player.currentTrack?.id) == .qishui {
-            var options = qualities
+        var base: [AudioQualityOption]
+        if playsExternalSource {
+            base = externalOptions
+        } else if account.provider(for: player.currentTrack?.id) == .qishui {
+            var qishuiOptions = qualities
             if let currentQuality {
                 let servedOption = player.servedQishuiQualityOption.flatMap { $0.quality == currentQuality ? $0 : nil }
-                if let index = options.firstIndex(where: { $0.quality == currentQuality }) {
-                    if let servedOption, options[index].title == currentQuality.displayName {
-                        options[index] = servedOption
+                if let index = qishuiOptions.firstIndex(where: { $0.quality == currentQuality }) {
+                    if let servedOption, qishuiOptions[index].title == currentQuality.displayName {
+                        qishuiOptions[index] = servedOption
                     }
                 } else {
-                    options.append(servedOption ?? .init(quality: currentQuality, title: currentQuality.displayName))
+                    qishuiOptions.append(servedOption ?? .init(quality: currentQuality, title: currentQuality.displayName))
                 }
             }
-            return options.sorted { (AudioQuality.allCases.firstIndex(of: $0.quality) ?? 0) < (AudioQuality.allCases.firstIndex(of: $1.quality) ?? 0) }
+            base = qishuiOptions.sorted { (AudioQuality.allCases.firstIndex(of: $0.quality) ?? 0) < (AudioQuality.allCases.firstIndex(of: $1.quality) ?? 0) }
+        } else {
+            base = AudioQualityOption.unified(qualities)
         }
-        return AudioQualityOption.unified(qualities)
+        let existing = Set(base.map(\.quality))
+        let missingCached = cachedQualityOptions.filter { !existing.contains($0.quality) }
+        if !missingCached.isEmpty {
+            base = AudioQualityOption.unified(base + missingCached)
+        }
+        return base
     }
 
     var body: some View {
@@ -91,6 +104,16 @@ struct NowPlayingQualityControl: View {
         .task(id: "\(player.currentTrack?.id ?? 0):\(account.offlineScope):\(player.currentUnblockSourceID?.rawValue ?? "")") {
             await loadQualities()
         }
+        .task(id: "\(player.currentTrack?.id ?? 0):\(player.servedQuality ?? ""):\(String(describing: player.localAudioPlaybackKind)):\(player.currentUnblockSourceID?.rawValue ?? ""):\(downloads.isDownloaded(trackID: player.currentTrack?.id ?? 0)):\(downloads.offlineTracks.count)") {
+            await loadCachedQualities()
+        }
+    }
+
+    private var isCurrentTrackDownloaded: Bool {
+        if player.localAudioPlaybackKind == .downloaded { return true }
+        if let currentQuality, downloadedQualities.contains(currentQuality) { return true }
+        if let trackID = player.currentTrack?.id, downloads.isDownloaded(trackID: trackID) { return true }
+        return false
     }
 
     private var qualityMenu: some View {
@@ -100,7 +123,7 @@ struct NowPlayingQualityControl: View {
             HStack(spacing: 4) {
                 if player.isSwitchingAudioQuality {
                     ProgressView().controlSize(.mini).tint(.white)
-                } else if player.localAudioPlaybackKind == .downloaded {
+                } else if isCurrentTrackDownloaded {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.system(size: 10, weight: .semibold))
                 } else if player.localAudioPlaybackKind == .cached {
@@ -138,6 +161,9 @@ struct NowPlayingQualityControl: View {
         }
         .onChange(of: showQualityPopover) { presented in
             onPopoverPresentationChanged?(presented)
+            if presented {
+                Task { await loadCachedQualities() }
+            }
         }
         .onDisappear {
             onPopoverPresentationChanged?(false)
@@ -145,16 +171,18 @@ struct NowPlayingQualityControl: View {
     }
 
     private func isOptionSelected(_ option: AudioQualityOption) -> Bool {
-        if settings.alwaysHighestAudioQuality {
+        if let currentQuality {
             return currentQuality == option.quality
         }
-        return settings.audioQuality == option.quality
+        return settings.preferredPlaybackQuality == option.quality
     }
 
     private var qualityPopoverContent: some View {
         VStack(alignment: .center, spacing: 2) {
             ForEach(options) { option in
                 let selected = isOptionSelected(option)
+                let isDownloaded = downloadedQualities.contains(option.quality)
+                let isLocallyAvailable = cachedQualities.contains(option.quality) || isDownloaded
                 Button {
                     showQualityPopover = false
                     Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false) }
@@ -162,18 +190,18 @@ struct NowPlayingQualityControl: View {
                     HStack(spacing: 0) {
                         Text(option.badgeText)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(selected ? Color.black.opacity(0.85) : Color.white.opacity(0.88))
+                            .foregroundStyle(isLocallyAvailable ? Color.black.opacity(0.85) : Color.white.opacity(0.88))
                             .padding(.horizontal, 9)
                             .padding(.vertical, 3.5)
                             .frame(minWidth: 56)
                             .background {
-                                if selected {
+                                if isLocallyAvailable {
                                     Capsule()
                                         .fill(Color.white)
                                 }
                             }
                             .overlay {
-                                if !selected {
+                                if !isLocallyAvailable {
                                     Capsule()
                                         .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
                                 }
@@ -187,11 +215,20 @@ struct NowPlayingQualityControl: View {
                                 .foregroundStyle(selected ? Color.white : Color.white.opacity(0.58))
                         }
                         Spacer(minLength: 14)
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(Color.white)
-                            .frame(width: 16)
-                            .opacity(selected ? 1 : 0)
+                        Group {
+                            if isDownloaded {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Color.white)
+                                    .opacity(selected ? 1 : 0.55)
+                            } else {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(Color.white)
+                                    .opacity(selected ? 1 : 0)
+                            }
+                        }
+                        .frame(width: 16)
                     }
                     .padding(.leading, 32)
                     .padding(.trailing, 24)
@@ -268,6 +305,42 @@ struct NowPlayingQualityControl: View {
             loading = false
             failed = true
         }
+    }
+
+    @MainActor
+    private func loadCachedQualities() async {
+        guard let track = player.currentTrack else {
+            cachedQualities = []
+            downloadedQualities = []
+            cachedQualityOptions = []
+            return
+        }
+        let id = track.id
+        var cachedSet: Set<AudioQuality> = []
+        var downloadedSet: Set<AudioQuality> = []
+        #if os(iOS)
+        if SettingsManager.shared.enableAudioCache,
+           let cached = try? await AudioCache.shared.cachedQualities(for: id) {
+            cachedSet.formUnion(cached)
+        }
+        #else
+        let cached = await EngineAudioCache.shared.cachedEntries(trackID: id)
+            .compactMap { AudioQuality(rawValue: $0.key.level) }
+        cachedSet.formUnion(cached)
+        #endif
+        if let records = try? await OfflineStore.shared.availableRecords(accountScope: DownloadManager.scope, trackID: id) {
+            for record in records where !record.retainedBy.isEmpty {
+                if let q = AudioQuality(rawValue: record.descriptor.identity.quality) {
+                    downloadedSet.insert(q)
+                }
+            }
+        }
+        guard !Task.isCancelled, player.currentTrack?.id == id else { return }
+        cachedQualities = cachedSet
+        downloadedQualities = downloadedSet
+        cachedQualityOptions = cachedSet.union(downloadedSet)
+            .sorted { (AudioQuality.allCases.firstIndex(of: $0) ?? 0) < (AudioQuality.allCases.firstIndex(of: $1) ?? 0) }
+            .map { AudioQualityOption(quality: $0, title: qualityTitle($0)) }
     }
 }
 /// Three flowing strokes identify lossless/high-resolution audio without a

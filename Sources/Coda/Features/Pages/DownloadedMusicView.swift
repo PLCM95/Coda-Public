@@ -393,12 +393,15 @@ private struct DownloadTaskRow: View {
 struct TrackDownloadActions: View {
     let track: Track
     var showsIcons = false
+    var onOpenDestination: ((Destination) -> Void)? = nil
     @ObservedObject private var state: TrackDownloadState
+    @Environment(\.openDestination) private var openDestination
     private var downloads: DownloadManager { .shared }
 
-    init(track: Track, showsIcons: Bool = false) {
+    init(track: Track, showsIcons: Bool = false, onOpenDestination: ((Destination) -> Void)? = nil) {
         self.track = track
         self.showsIcons = showsIcons
+        self.onOpenDestination = onOpenDestination
         _state = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
     }
 
@@ -419,8 +422,13 @@ struct TrackDownloadActions: View {
             Button(role: .destructive) { Task { await downloads.cancel(jobID) } } label: {
                 actionLabel("取消下载", systemImage: "xmark")
             }
-        } else if let jobID = state.jobID, let status = state.status, status.canResume {
-            Button { resume(jobID) } label: { actionLabel("继续下载", systemImage: "play") }
+        } else if state.jobID != nil, let status = state.status, status.canResume {
+            Button {
+                if let onOpenDestination { onOpenDestination(.downloaded) }
+                else { openDestination(.downloaded) }
+            } label: {
+                actionLabel("查看下载", systemImage: "arrow.down.circle")
+            }
         } else {
             Button { MeteredDownloadCenter.shared.chooseSource(for: track) } label: {
                 actionLabel("下载…", systemImage: "arrow.down.circle")
@@ -432,12 +440,6 @@ struct TrackDownloadActions: View {
     private func actionLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
         if showsIcons { Label(title, systemImage: systemImage) }
         else { Text(title) }
-    }
-
-    private func resume(_ jobID: UUID) {
-        MeteredDownloadCenter.shared.request(bulk: false, count: 1, network: downloads.network) { metered in
-            Task { await downloads.resume(jobID, allowsMetered: metered) }
-        }
     }
 }
 

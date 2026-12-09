@@ -216,9 +216,23 @@ struct MusicTrackPanel: View {
                       horizontalLayout: horizontalLayout)
     }
 
+    private var usesSingleLineAlbumRow: Bool {
+        guard style == .albumTrack,
+              let albumArtist = omittedArtistName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !albumArtist.isEmpty,
+              !tracks.isEmpty else {
+            return false
+        }
+        return tracks.allSatisfy { track in
+            track.artists.count <= 1
+                && track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .caseInsensitiveCompare(albumArtist) == .orderedSame
+        }
+    }
+
     private var horizontalShelf: some View {
         let rows = min(max(1, horizontalRowLimit), tracks.count)
-        let usesSingleLineAlbumRow = style == .albumTrack && omittedArtistName != nil
+        let usesSingleLineAlbumRow = self.usesSingleLineAlbumRow
         #if os(iOS)
         let rowHeight: CGFloat = usesSingleLineAlbumRow ? 50 : (denseRows ? denseRowHeight : compactRowHeight)
         #else

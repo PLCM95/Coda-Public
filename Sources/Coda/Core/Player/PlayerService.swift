@@ -906,29 +906,19 @@ final class PlayerService: ObservableObject {
     private func switchStream(to quality: AudioQuality?, alwaysHighest: Bool, choice: PlaybackSourceChoice?) async {
         guard !isSwitchingAudioQuality else { return }
         let settings = SettingsManager.shared
-        let preferenceChanged = choice == nil && (settings.alwaysHighestAudioQuality != alwaysHighest
-            || (quality.map { $0 != settings.audioQuality } ?? false))
-        if choice == nil {
-            settings.alwaysHighestAudioQuality = alwaysHighest
-            if let quality { settings.audioQuality = quality }
-        }
+        let requestedQuality = quality ?? settings.preferredPlaybackQuality
         guard let track = currentTrack else { return }
         guard !usesOfflineQueue else {
-            ToastCenter.shared.show(choice == nil ? String(localized: "音质偏好已保存，联网播放时生效") : String(localized: "联网后才能切换音源"))
+            ToastCenter.shared.show(choice == nil ? String(localized: "当前无网络且该音质未缓存") : String(localized: "联网后才能切换音源"))
             return
         }
         guard deckLoaded, !isBuffering else {
-            ToastCenter.shared.show(choice == nil ? String(localized: "音质偏好已保存，下次载入时生效") : String(localized: "请先播放这首歌，再切换音源"))
+            ToastCenter.shared.show(choice == nil ? String(localized: "请先播放这首歌，再切换音质") : String(localized: "请先播放这首歌，再切换音源"))
             return
         }
         var generation = resolveGeneration
         let scope = offlineAccountScope
         isSwitchingAudioQuality = true
-        if preferenceChanged {
-            disarmTransition()
-            prefetchTask?.cancel()
-            prefetchedNext = nil
-        }
         defer {
             isSwitchingAudioQuality = false
             if generation == resolveGeneration, currentTrack?.id == track.id { schedulePrefetch() }
@@ -957,7 +947,7 @@ final class PlayerService: ObservableObject {
             } else if choice == nil, let sourceID = currentUnblockSourceID {
                 // A gray track switches tiers on the source that is serving it.
                 let resolution = await UnblockResolver.resolve(
-                    track, quality: settings.preferredPlaybackQuality,
+                    track, quality: requestedQuality,
                     excluding: Set(AudioSourceID.allCases).subtracting([sourceID]))
                 guard !Task.isCancelled, generation == resolveGeneration,
                       currentTrack?.id == track.id, scope == offlineAccountScope else { return }
@@ -974,9 +964,9 @@ final class PlayerService: ObservableObject {
                     data = try await NeteaseAPI.songURL(ids: [track.id], level: quality.rawValue).first
                 } else if alwaysHighest {
                     data = try await NeteaseAPI.preferredSongURL(id: track.id,
-                        quality: settings.preferredPlaybackQuality, alwaysHighest: true)
+                        quality: requestedQuality, alwaysHighest: true)
                 } else {
-                    data = try await NeteaseAPI.songURL(ids: [track.id], level: settings.audioQuality.rawValue).first
+                    data = try await NeteaseAPI.songURL(ids: [track.id], level: requestedQuality.rawValue).first
                 }
                 guard !Task.isCancelled, generation == resolveGeneration,
                       currentTrack?.id == track.id, scope == offlineAccountScope else { return }

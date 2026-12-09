@@ -40,30 +40,28 @@ struct AlbumDetailView: View {
         }
     }
 
-    /// Hide per-row artist subtitles only when every track in the album is
-    /// performed by the exact same single artist (no collaborations or multi-artist albums).
-    private var hidesTrackArtist: Bool {
-        guard !tracks.isEmpty else { return false }
+    /// The album's primary artist name, passed down so solo tracks by the album
+    /// artist omit the redundant subtitle while collaborations or guest tracks show it.
+    private var albumArtistName: String? {
+        if let name = album?.artist?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        guard !tracks.isEmpty else { return nil }
         var singleArtistKey: String?
         for track in tracks {
-            guard track.artists.count == 1 else { return false }
+            guard track.artists.count == 1 else { return nil }
             let name = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { return false }
+            guard !name.isEmpty else { return nil }
             if let existing = singleArtistKey {
                 if existing.caseInsensitiveCompare(name) != .orderedSame {
-                    return false
+                    return nil
                 }
             } else {
                 singleArtistKey = name
             }
         }
-        guard let singleArtistKey else { return false }
-        if let albumArtist = album?.artist?.name.trimmingCharacters(in: .whitespacesAndNewlines),
-           !albumArtist.isEmpty,
-           albumArtist.caseInsensitiveCompare(singleArtistKey) != .orderedSame {
-            return false
-        }
-        return true
+        return singleArtistKey
     }
 
     /// Only a collection with songs to show may replace the online page,
@@ -80,7 +78,7 @@ struct AlbumDetailView: View {
             } else { onlineContent }
         }
         .panelRefresh(key: "album:\(albumID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") { force in
-            if downloads.network.connected || savedCollectionID == nil { await load(force: force) }
+            if downloads.network.connected || savedCollectionID == nil || force { await load(force: force) }
         }
         .phoneCoverFlow(title: album?.name ?? "", tracks: displayedTracks, isLoading: isLoading && errorMessage == nil, cover: album?.picUrl, source: .album(albumID),
                         context: album.map { .album(id: albumID, name: $0.name) })
@@ -139,7 +137,7 @@ struct AlbumDetailView: View {
                                     showsLikeButton: true,
                                     showsAlbumSubtitle: false,
                                     showsMoreMenu: true,
-                                    omittedArtistName: hidesTrackArtist ? tracks.first?.artistNames : nil)
+                                    omittedArtistName: albumArtistName)
                 }
                 VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                     if !otherAlbums.isEmpty {
@@ -212,6 +210,7 @@ struct AlbumDetailView: View {
 
     private func load(force: Bool = true) async {
         guard !isSubscribing else { return }
+        if force { refreshGate.invalidate() }
         let binding = MusicProviderContext.shared.authenticationKey
         if authentication != binding {
             authentication = binding; isSubscribed = false

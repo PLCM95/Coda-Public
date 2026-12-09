@@ -12,6 +12,8 @@ struct DownloadSourcePicker: View {
     let track: Track
     @StateObject private var search: DownloadSourceSearch
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var customSources = CustomSourceStore.shared
+    @State private var cachedAudios: [CachedAudioInfo] = []
     @Environment(\.dismiss) private var dismiss
 
     init(track: Track) {
@@ -20,6 +22,7 @@ struct DownloadSourcePicker: View {
     }
 
     var body: some View {
+        let hasSources = customSources.hasEnabledSources
         NavigationStack {
             Form {
                 Section {
@@ -29,20 +32,41 @@ struct DownloadSourcePicker: View {
                     }
                     .padding(.vertical, 2)
                 }
-                Section {
-                    Button { download(quality: settings.preferredDownloadQuality) } label: {
-                        LabeledContent("自动选择音源", value: settings.preferredDownloadQuality.displayName)
-                            .contentShape(Rectangle())
+                if !cachedAudios.isEmpty {
+                    Section {
+                        ForEach(cachedAudios, id: \.fileURL) { cached in
+                            Button { saveCached(cached) } label: {
+                                SourceOptionLabel(
+                                    title: String(localized: "已缓存 · \(cached.quality.displayName)"),
+                                    detail: cachedDetail(cached),
+                                    isAvailable: true
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } header: {
+                        Text("已缓存")
+                    } footer: {
+                        Text("直接保存已缓存的音频文件到本地，无需重新下载或消耗流量。")
                     }
-                    .buttonStyle(.plain)
-                    DownloadQualityMenu(title: "按指定音质自动选择", showsIcon: false) { download(quality: $0) }
-                } header: {
-                    Text("自动")
-                } footer: {
-                    Text("按音源列表顺序查找，与直接下载相同。")
                 }
-                CustomSourceSections(search: search, bestPin: search.isSearching ? nil : search.bestPin) { pin, found in
-                    download(pin: pin, quality: found.quality)
+                if hasSources {
+                    Section {
+                        Button { download(quality: settings.preferredDownloadQuality) } label: {
+                            LabeledContent("自动选择音源", value: settings.preferredDownloadQuality.displayName)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        DownloadQualityMenu(title: "按指定音质自动选择", showsIcon: false) { download(quality: $0) }
+                    } header: {
+                        Text("自动")
+                    } footer: {
+                        Text("按音源列表顺序查找，与直接下载相同。")
+                    }
+                    CustomSourceSections(search: search, bestPin: search.isSearching ? nil : search.bestPin) { pin, found in
+                        download(pin: pin, quality: found.quality)
+                    }
                 }
             }
             .pageFormRows()
@@ -55,22 +79,43 @@ struct DownloadSourcePicker: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Button { search.start() } label: { Label("重新查询", systemImage: "arrow.clockwise") }
-                        .disabled(search.isSearching)
-                        .help("重新查询")
+                if hasSources {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { search.start() } label: { Label("重新查询", systemImage: "arrow.clockwise") }
+                            .disabled(search.isSearching)
+                            .help("重新查询")
+                    }
                 }
             }
         }
         #if os(macOS)
         .frame(minWidth: 520, idealWidth: 560, minHeight: 520, idealHeight: 640)
         #endif
-        .task { search.start() }
+        .task {
+            cachedAudios = await DownloadManager.shared.cachedAudioInfos(for: track)
+            if hasSources {
+                search.start()
+            }
+        }
         .onDisappear { search.cancel() }
     }
 
     private var subtitle: String {
         [track.artistNames, track.album.name].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func cachedDetail(_ cached: CachedAudioInfo) -> String {
+        [
+            AudioQualityOption.unifiedTitle(quality: cached.quality, bitrate: cached.bitrate.map(Double.init), estimated: cached.bitrate == nil),
+            cached.format.rawValue.uppercased(),
+            ByteCountFormatter.string(fromByteCount: cached.byteCount, countStyle: .file)
+        ].joined(separator: " · ")
+    }
+
+    private func saveCached(_ cached: CachedAudioInfo) {
+        let track = track
+        dismiss()
+        Task { await DownloadManager.shared.saveCachedToDownloads(track: track, quality: cached.quality) }
     }
 
     private func download(pin: CustomSourcePin? = nil, quality: AudioQuality) {

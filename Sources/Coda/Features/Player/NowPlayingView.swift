@@ -1751,7 +1751,7 @@ struct NowPlayingTrackMoreMenu: View {
         if let url = track.musicShareURL {
             ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
         }
-        TrackDownloadActions(track: track, showsIcons: true)
+        TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
     }
 
     private var playbackSourceButton: some View {
@@ -1808,7 +1808,7 @@ struct NowPlayingTrackMoreMenu: View {
         }
 
         Divider()
-        TrackDownloadActions(track: track, showsIcons: true)
+        TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
     }
 
     @ViewBuilder

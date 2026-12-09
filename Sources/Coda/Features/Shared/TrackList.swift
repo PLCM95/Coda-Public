@@ -192,6 +192,7 @@ struct TrackRow: View {
         if showsPlatformMarks && !versions.isEmpty { return true }
         let trackArtist = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trackArtist.isEmpty else { return false }
+        if track.artists.count > 1 { return true }
         guard let albumArtist = omittedArtistName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !albumArtist.isEmpty else {
             return true
@@ -282,7 +283,7 @@ struct TrackRow: View {
         .padding(.horizontal, Theme.Layout.trackRowHorizontalInset)
         .padding(.vertical, denseRows ? Theme.Spacing.tight : Theme.Spacing.small)
         // Keep the row and its virtual scroll extent in agreement (#3).
-        .frame(height: rowHeight)
+        .frame(height: style == .albumTrack ? nil : rowHeight)
         .opacity(needsNetwork ? 0.38 : (isPlayable ? 1 : 0.45))
         .saturation(needsNetwork ? 0.25 : 1)
         #if os(iOS)

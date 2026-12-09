@@ -1,9 +1,20 @@
+import AVFoundation
 import Combine
 import Foundation
 import Network
 #if os(iOS)
 import UIKit
+#else
+import AppKit
 #endif
+
+struct CachedAudioInfo: Equatable, Sendable {
+    let fileURL: URL
+    let quality: AudioQuality
+    let format: OfflineAudioFormat
+    let byteCount: Int64
+    let bitrate: Int?
+}
 
 @MainActor
 final class DownloadProgress: ObservableObject {
@@ -775,7 +786,7 @@ final class DownloadManager: ObservableObject {
             guard current(job) else { transport.acknowledge(receipt); return }
             do {
                 let preferredName = Self.downloadBaseName(for: job.track)
-                let tagMetadata = checksCustomSource ? await prepareTagMetadata(for: job) : nil
+                let tagMetadata = checksCustomSource ? await prepareTagMetadata(for: job.track, jobID: job.id) : nil
                 try await store.importDownload(
                     at: transport.inbox.appendingPathComponent(receipt.fileName),
                     descriptor: descriptor,
@@ -1171,16 +1182,297 @@ final class DownloadManager: ObservableObject {
         return "\(artist) - \(title)"
     }
 
-    private func prepareTagMetadata(for job: DownloadJob) async -> AudioTagMetadata {
-        if let worker = displayWorkers[job.id]?.task {
+    func cachedAudioInfo(for track: Track) async -> CachedAudioInfo? {
+        await cachedAudioInfos(for: track).first
+    }
+
+    func cachedAudioInfos(for track: Track) async -> [CachedAudioInfo] {
+        #if os(iOS)
+        guard SettingsManager.shared.enableAudioCache,
+              let entries = try? await AudioCache.shared.cachedEntries(for: track.id),
+              !entries.isEmpty else {
+            return []
+        }
+        let duration = track.duration
+        return await Task.detached(priority: .utility) {
+            var seen: Set<AudioQuality> = []
+            var results: [CachedAudioInfo] = []
+            for entry in entries {
+                if let info = Self.inspectCachedAudio(
+                    fileURL: entry.fileURL,
+                    fallbackByteCount: entry.metadata.byteCount,
+                    servedQuality: entry.metadata.servedQuality,
+                    requestedQuality: entry.metadata.requestedQuality,
+                    bitrate: entry.metadata.servedBitrate,
+                    duration: duration
+                ), seen.insert(info.quality).inserted {
+                    results.append(info)
+                }
+            }
+            return results.sorted {
+                (AudioQuality.allCases.firstIndex(of: $0.quality) ?? 0)
+                    < (AudioQuality.allCases.firstIndex(of: $1.quality) ?? 0)
+            }
+        }.value
+        #else
+        let entries = await EngineAudioCache.shared.cachedEntries(trackID: track.id)
+        let duration = track.duration
+        return await Task.detached(priority: .utility) {
+            var seen: Set<AudioQuality> = []
+            var results: [CachedAudioInfo] = []
+            for entry in entries {
+                if let info = Self.inspectCachedAudio(
+                    fileURL: entry.url,
+                    fallbackByteCount: 0,
+                    servedQuality: entry.key.level,
+                    requestedQuality: entry.key.level,
+                    bitrate: nil,
+                    duration: duration
+                ), seen.insert(info.quality).inserted {
+                    results.append(info)
+                }
+            }
+            return results.sorted {
+                (AudioQuality.allCases.firstIndex(of: $0.quality) ?? 0)
+                    < (AudioQuality.allCases.firstIndex(of: $1.quality) ?? 0)
+            }
+        }.value
+        #endif
+    }
+
+    nonisolated private static func inspectCachedAudio(
+        fileURL: URL,
+        fallbackByteCount: Int64,
+        servedQuality: String?,
+        requestedQuality: String?,
+        bitrate: Int?,
+        duration: TimeInterval
+    ) -> CachedAudioInfo? {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        let byteCount = fileSize > 0 ? fileSize : fallbackByteCount
+        guard byteCount > 0 else { return nil }
+
+        let header: Data = {
+            guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return Data() }
+            defer { try? handle.close() }
+            return (try? handle.read(upToCount: 16)) ?? Data()
+        }()
+        let extFormat = OfflineAudioFormat(rawValue: fileURL.pathExtension.lowercased())
+        guard let format = CustomSourceDownload.format(header: header) ?? extFormat else { return nil }
+
+        let quality = servedQuality.flatMap(AudioQuality.init(rawValue:))
+            ?? (duration > 0 ? CustomSourceDownload.servedQuality(header: header, format: format, byteCount: byteCount, duration: duration) : nil)
+            ?? requestedQuality.flatMap(AudioQuality.init(rawValue:))
+            ?? .exhigh
+
+        return CachedAudioInfo(
+            fileURL: fileURL,
+            quality: quality,
+            format: format,
+            byteCount: byteCount,
+            bitrate: bitrate
+        )
+    }
+
+    @discardableResult
+    func saveCachedToDownloads(track: Track, quality targetQuality: AudioQuality? = nil) async -> Bool {
+        await start()
+        guard isReady else { return false }
+
+        #if os(iOS)
+        let cacheEntry: AudioCacheEntry?
+        if SettingsManager.shared.enableAudioCache {
+            if let targetQuality {
+                cacheEntry = try? await AudioCache.shared.entry(for: track.id, quality: targetQuality)
+            } else {
+                cacheEntry = try? await AudioCache.shared.fallbackEntry(for: track.id)
+            }
+        } else {
+            cacheEntry = nil
+        }
+        guard let cacheEntry else {
+            ToastCenter.shared.show(String(localized: "未找到本地缓存文件"))
+            return false
+        }
+        let leaseID = await AudioCache.shared.retain(cacheEntry)
+        defer { Task { try? await AudioCache.shared.release(leaseID) } }
+        guard let cached = await Task.detached(priority: .userInitiated, operation: {
+            Self.inspectCachedAudio(
+                fileURL: cacheEntry.fileURL,
+                fallbackByteCount: cacheEntry.metadata.byteCount,
+                servedQuality: cacheEntry.metadata.servedQuality,
+                requestedQuality: cacheEntry.metadata.requestedQuality,
+                bitrate: cacheEntry.metadata.servedBitrate,
+                duration: track.duration
+            )
+        }).value else {
+            ToastCenter.shared.show(String(localized: "未找到本地缓存文件"))
+            return false
+        }
+        #else
+        let infos = await cachedAudioInfos(for: track)
+        guard let cached = (targetQuality.flatMap { q in infos.first(where: { $0.quality == q }) } ?? infos.first) else {
+            ToastCenter.shared.show(String(localized: "未找到本地缓存文件"))
+            return false
+        }
+        #endif
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cached-import-\(UUID().uuidString).\(cached.format.rawValue)")
+        defer {
+            if FileManager.default.fileExists(atPath: tempURL.path) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        let actualDuration: TimeInterval? = await Task.detached(priority: .userInitiated) {
+            do {
+                try FileManager.default.copyItem(at: cached.fileURL, to: tempURL)
+                let audio = try AVAudioFile(forReading: tempURL)
+                guard audio.processingFormat.sampleRate > 0 else { return nil }
+                if let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 16_384) {
+                    var frames: Int64 = 0
+                    while audio.framePosition < audio.length {
+                        let count = AVAudioFrameCount(min(Int64(buffer.frameCapacity), audio.length - audio.framePosition))
+                        try audio.read(into: buffer, frameCount: count)
+                        if buffer.frameLength == 0 { break }
+                        frames += Int64(buffer.frameLength)
+                    }
+                    if frames > 0 {
+                        return Double(frames) / audio.processingFormat.sampleRate
+                    }
+                }
+                guard audio.length > 0 else { return nil }
+                return Double(audio.length) / audio.processingFormat.sampleRate
+            } catch {
+                return nil
+            }
+        }.value
+
+        guard let actualDuration, actualDuration.isFinite, actualDuration > 0 else {
+            ToastCenter.shared.show(String(localized: "音频校验失败，请重试"))
+            return false
+        }
+
+        let descriptorDuration: TimeInterval
+        if track.duration > 0 {
+            if abs(actualDuration - track.duration) <= max(2, track.duration * 0.03) {
+                descriptorDuration = track.duration
+            } else if actualDuration >= track.duration * 0.7 {
+                descriptorDuration = actualDuration
+            } else {
+                descriptorDuration = track.duration
+            }
+        } else {
+            descriptorDuration = actualDuration
+        }
+
+        guard descriptorDuration.isFinite, descriptorDuration > 0 else {
+            ToastCenter.shared.show(String(localized: "音频校验失败，请重试"))
+            return false
+        }
+
+        let identity = OfflineAudioIdentity(
+            accountScope: scope,
+            trackID: track.id,
+            source: CustomSourceDownload.source,
+            quality: cached.quality.rawValue,
+            format: cached.format,
+            contentMD5: ""
+        )
+        let descriptor = OfflineAudioDescriptor(
+            identity: identity,
+            byteCount: cached.byteCount,
+            duration: descriptorDuration
+        )
+        do {
+            try descriptor.validate()
+        } catch {
+            ToastCenter.shared.show(Self.message(for: error))
+            return false
+        }
+
+        try? await metadata.save(track: track, scope: scope)
+
+        let owner = "single:\(track.id)"
+        let quality = cached.quality.rawValue
+        let createdFreshJob: Bool
+        let jobIndex: Int
+        if let existing = catalog.jobs.firstIndex(where: { $0.track.id == track.id && $0.quality == quality }) {
+            createdFreshJob = false
+            catalog.jobs[existing].owners.insert(owner)
+            catalog.jobs[existing].allowsMetered = true
+            catalog.jobs[existing].status = .verifying
+            catalog.jobs[existing].attempt = UUID()
+            catalog.jobs[existing].receivedBytes = cached.byteCount
+            catalog.jobs[existing].expectedBytes = cached.byteCount
+            catalog.jobs[existing].errorMessage = nil
+            jobIndex = existing
+        } else {
+            createdFreshJob = true
+            var newJob = DownloadJob(track: track, quality: quality, owner: owner, allowsMetered: true)
+            newJob.status = .verifying
+            newJob.attempt = UUID()
+            newJob.receivedBytes = cached.byteCount
+            newJob.expectedBytes = cached.byteCount
+            catalog.jobs.append(newJob)
+            jobIndex = catalog.jobs.endIndex - 1
+        }
+        let job = catalog.jobs[jobIndex]
+        publish()
+        try? await persist()
+
+        do {
+            let preferredName = Self.downloadBaseName(for: track)
+            let tagMetadata = await prepareTagMetadata(for: track, jobID: job.id)
+            try await store.importDownload(
+                at: tempURL,
+                descriptor: descriptor,
+                preferredBaseName: preferredName,
+                tagMetadata: tagMetadata
+            )
+            await complete(job: job, descriptor: descriptor)
+            ToastCenter.shared.show(String(localized: "已保存到本地下载"))
+            return true
+        } catch {
+            if createdFreshJob {
+                catalog.jobs.removeAll { $0.id == job.id }
+                publish()
+                try? await persist()
+            } else {
+                await fail(job: job, error: error)
+            }
+            ToastCenter.shared.show(Self.message(for: error))
+            return false
+        }
+    }
+
+    private func prepareTagMetadata(for track: Track, jobID: UUID? = nil) async -> AudioTagMetadata {
+        if let jobID, let worker = displayWorkers[jobID]?.task {
             await worker.value
         }
         var artworkData: Data? = nil
-        if let originalURL = job.track.album.picUrl.flatMap(URL.init(string:)) {
+        if let originalURL = track.album.picUrl.flatMap(URL.init(string:)) {
             artworkData = await metadata.artwork(url: originalURL, scope: scope)
+            if artworkData == nil {
+                let candidates = [
+                    track.album.picUrl?.resizedImageURL(800),
+                    track.album.picUrl?.resizedImageURL(1536),
+                    track.album.picUrl?.resizedImageURL(512),
+                    originalURL
+                ].compactMap { $0 }
+                for url in candidates {
+                    if let cachedImage = ImageCache.shared.cachedImage(for: url),
+                       let encoded = Self.encodeArtworkJPEG(cachedImage) {
+                        artworkData = encoded
+                        break
+                    }
+                }
+            }
             if artworkData == nil,
                (!network.isKnown || network.connected),
-               let fetchURL = job.track.album.picUrl?.resizedImageURL(800) {
+               let fetchURL = track.album.picUrl?.resizedImageURL(800) {
                 var request = URLRequest(url: fetchURL.imageSourceURL)
                 request.timeoutInterval = 6
                 if let (data, response) = try? await URLSession.shared.data(for: request),
@@ -1192,7 +1484,17 @@ final class DownloadManager: ObservableObject {
                 }
             }
         }
-        return AudioTagMetadata(track: job.track, artworkData: artworkData)
+        return AudioTagMetadata(track: track, artworkData: artworkData)
+    }
+
+    private static func encodeArtworkJPEG(_ image: PlatformImage) -> Data? {
+        #if os(iOS)
+        return image.jpegData(compressionQuality: 0.9)
+        #else
+        guard let cgImage = image.cgImageRef else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+        #endif
     }
 
     private func observeForeground() {

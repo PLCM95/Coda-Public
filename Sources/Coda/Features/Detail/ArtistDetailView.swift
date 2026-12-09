@@ -141,6 +141,7 @@ struct ArtistDetailView: View {
 
     private func load(force: Bool = true) async {
         guard !isUpdatingFollow else { return }
+        if force { refreshGate.invalidate() }
         let binding = MusicProviderContext.shared.authenticationKey
         if authentication != binding {
             authentication = binding; isFollowed = false; similar = []
@@ -190,7 +191,7 @@ struct ArtistDetailView: View {
                     similar = result
                 }
             } else { similar = [] }
-            success = refreshGate.accepts(ticket) && binding == MusicProviderContext.shared.authenticationKey
+            success = errorMessage == nil && refreshGate.accepts(ticket) && binding == MusicProviderContext.shared.authenticationKey
         } catch {
             guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
             isLoading = false
