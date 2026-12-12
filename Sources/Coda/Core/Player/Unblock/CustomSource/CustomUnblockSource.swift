@@ -61,8 +61,10 @@ struct CustomUnblockSource: UnblockSource {
                 group.addTask {
                     do {
                         let (runtime, capabilities) = try await store.runtime(for: script.id)
-                        return .finished(index, .found(try await Self.resolve(
-                            query, quality: quality, runtime: runtime, capabilities: capabilities)))
+                        var stream = try await Self.resolve(
+                            query, quality: quality, runtime: runtime, capabilities: capabilities)
+                        stream.sourceName = script.name
+                        return .finished(index, .found(stream))
                     } catch {
                         return .finished(index, .failed(PlaybackFailure.describe(error)))
                     }

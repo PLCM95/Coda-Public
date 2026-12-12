@@ -116,6 +116,7 @@ private struct DockedPlayerBar: View {
                 NowPlayingTrackMoreMenu(track: track, tint: .primary,
                                         accessibilityID: "iPadDockMoreMenu", showsLyricsAdjustment: false,
                                         showsPlaybackControls: true, showsPlaybackPanels: !showsPanelControls)
+                    .equatable()
             } else {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 22, weight: .medium))
@@ -217,6 +218,7 @@ struct PlayerIconButton: View {
 struct PlayerHeartIcon: View {
     let liked: Bool
     var size: CGFloat = 22
+    var weight: Font.Weight = .regular
     var tint: Color = .primary
     var likedTint: Color? = nil
     var feedbackTrigger = 0
@@ -236,7 +238,7 @@ struct PlayerHeartIcon: View {
                 .foregroundStyle(resolvedLikedTint)
                 .opacity(liked ? 1 : 0)
         }
-        .font(.system(size: size, weight: .regular))
+        .font(.system(size: size, weight: weight))
         .foregroundStyle(tint)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: liked)
         .modifier(PlayerSymbolBounce(trigger: feedbackTrigger))
@@ -249,12 +251,14 @@ struct PlayerHeartIcon: View {
 struct PlayerFavoriteButton: View {
     let trackID: Int?
     var size: CGFloat = 22
+    var weight: Font.Weight = .regular
     var side: CGFloat = 44
     var tint: Color = .primary
     var likedTint: Color? = nil
+    var circleBackgroundDiameter: CGFloat? = nil
 
     var body: some View {
-        PlayerFavoriteButtonBody(trackID: trackID, size: size, side: side, tint: tint, likedTint: likedTint)
+        PlayerFavoriteButtonBody(trackID: trackID, size: size, weight: weight, side: side, tint: tint, likedTint: likedTint, circleBackgroundDiameter: circleBackgroundDiameter)
             .id(trackID)
     }
 }
@@ -262,9 +266,11 @@ struct PlayerFavoriteButton: View {
 private struct PlayerFavoriteButtonBody: View {
     let trackID: Int?
     let size: CGFloat
+    let weight: Font.Weight
     let side: CGFloat
     let tint: Color
     let likedTint: Color?
+    let circleBackgroundDiameter: CGFloat?
     @EnvironmentObject private var account: AccountStore
     @State private var feedbackTrigger = 0
     @State private var isUpdating = false
@@ -283,8 +289,15 @@ private struct PlayerFavoriteButtonBody: View {
                 }
             }
         } label: {
-            PlayerHeartIcon(liked: liked, size: size, tint: tint, likedTint: likedTint, feedbackTrigger: feedbackTrigger)
+            PlayerHeartIcon(liked: liked, size: size, weight: weight, tint: tint, likedTint: likedTint, feedbackTrigger: feedbackTrigger)
                 .frame(width: side, height: side)
+                .background {
+                    if let diameter = circleBackgroundDiameter {
+                        Circle()
+                            .fill(.white.opacity(0.16))
+                            .frame(width: diameter, height: diameter)
+                    }
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)

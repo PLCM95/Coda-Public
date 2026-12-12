@@ -15,23 +15,22 @@ struct NowPlayingPortraitArtwork: View {
     @State private var bounceScale: CGFloat = 1
 
     var body: some View {
-        ZStack {
-            Rectangle().fill(.white.opacity(0.06))
-                .overlay {
-                    if image == nil {
-                        Image(systemName: "music.note")
-                            .font(.system(size: 48, weight: .light))
-                            .foregroundStyle(.white.opacity(0.3))
-                    }
+        Rectangle()
+            .fill(.white.opacity(0.06))
+            .overlay {
+                if let image {
+                    Image(platformImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 48, weight: .light))
+                        .foregroundStyle(.white.opacity(0.3))
                 }
-            if let image {
-                Image(platformImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: isArtworkPage ? 12 : 5, style: .continuous))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: isArtworkPage ? 12 : 5, style: .continuous))
         .scaleEffect(bounceScale)
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)

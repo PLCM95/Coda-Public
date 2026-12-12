@@ -712,11 +712,6 @@ struct TrackRow: View {
             Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
             ToastCenter.shared.show(String(localized: "链接已复制"))
         }
-        if let url = track.musicShareURL {
-            ShareLink(item: url) {
-                Text("分享")
-            }
-        }
     }
 }
 

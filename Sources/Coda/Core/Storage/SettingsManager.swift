@@ -37,6 +37,17 @@ enum AudioQuality: String, CaseIterable, Identifiable {
         case .jymaster: return String(localized: "超清母带")
         }
     }
+
+    static let playbackChoices: [AudioQuality] = [.standard, .exhigh, .lossless, .hires]
+
+    var normalizedPlaybackChoice: AudioQuality {
+        switch self {
+        case .standard: return .standard
+        case .higher, .exhigh: return .exhigh
+        case .lossless: return .lossless
+        case .hires, .jyeffect, .sky, .jymaster: return .hires
+        }
+    }
 }
 
 /// Downloads come from custom sources, which offer only the unified tiers.
@@ -410,10 +421,10 @@ final class SettingsManager: ObservableObject {
     }
     private init() {
         let defaults = UserDefaults.standard
-        let initialQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
+        let initialQuality = (defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh).normalizedPlaybackChoice
         audioQuality = initialQuality
-        wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality).flatMap(AudioQuality.init) ?? initialQuality
-        cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality).flatMap(AudioQuality.init) ?? .exhigh
+        wifiAudioQuality = (defaults.string(forKey: Keys.wifiQuality).flatMap(AudioQuality.init) ?? initialQuality).normalizedPlaybackChoice
+        cellularAudioQuality = (defaults.string(forKey: Keys.cellularQuality).flatMap(AudioQuality.init) ?? .exhigh).normalizedPlaybackChoice
         alwaysHighestAudioQuality = false
         autoPreferSource = defaults.bool(forKey: Keys.autoPreferSource)
         preferCurrentPlatformSource = defaults.object(forKey: Keys.preferCurrentPlatformSource) as? Bool ?? true

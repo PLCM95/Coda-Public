@@ -225,6 +225,13 @@ final class CustomSourceStore: ObservableObject {
         Task { await UnblockFailureMemory.shared.removeAll() }
     }
 
+    func rename(_ id: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = sources.firstIndex(where: { $0.id == id }) else { return }
+        sources[index].name = String(trimmed.prefix(48))
+        save()
+    }
+
     func move(fromOffsets offsets: IndexSet, toOffset destination: Int) {
         sources.move(fromOffsets: offsets, toOffset: destination)
         save()

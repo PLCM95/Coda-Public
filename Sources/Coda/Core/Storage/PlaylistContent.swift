@@ -8,8 +8,11 @@ final class PlaylistContent: ObservableObject {
     @Published var tracks: [Track] = [] {
         didSet { orderedTracks = sortOrder.sorted(tracks) }
     }
-    @Published var sortOrder: PlaylistTrackSort = .addedNewestFirst {
-        didSet { orderedTracks = sortOrder.sorted(tracks) }
+    @Published var sortOrder: PlaylistTrackSort {
+        didSet {
+            UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.sortStorageKey(for: playlistID))
+            orderedTracks = sortOrder.sorted(tracks)
+        }
     }
     private(set) var orderedTracks: [Track] = []
     @Published var privileges: [Int: TrackPrivilege] = [:]
@@ -33,10 +36,16 @@ final class PlaylistContent: ObservableObject {
          detailLoader: @escaping (Int) async throws -> NeteaseAPI.PlaylistDetailResponse = { try await NeteaseAPI.playlistDetail(id: $0) },
          tracksLoader: @escaping ([Int]) async throws -> NeteaseAPI.SongDetailResponse = { try await NeteaseAPI.songDetails(ids: $0) }) {
         self.playlistID = playlistID
+        self.sortOrder = UserDefaults.standard.string(forKey: Self.sortStorageKey(for: playlistID))
+            .flatMap(PlaylistTrackSort.init(rawValue:)) ?? .addedNewestFirst
         self.detailLoader = detailLoader
         self.tracksLoader = tracksLoader
         self.snapshots = snapshots
         self.accountScope = accountScope
+    }
+
+    private static func sortStorageKey(for playlistID: Int) -> String {
+        "playlist.sortOrder.\(playlistID)"
     }
 
     var canDownloadAll: Bool {

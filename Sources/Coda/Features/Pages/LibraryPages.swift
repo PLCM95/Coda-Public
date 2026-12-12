@@ -32,7 +32,7 @@ private struct RecentsList: View {
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var filter = ""
     @State private var showSearch = false
-    @State private var sort: MusicLibrarySort = .original
+    @AppStorage("sort.recentSongs") private var sort: MusicLibrarySort = .original
     @State private var confirmsClear = false
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
@@ -222,7 +222,7 @@ private struct CloudList: View {
     @State private var operationError: String?
     @State private var filter = ""
     @State private var showSearch = false
-    @State private var sort: MusicLibrarySort = .original
+    @AppStorage("sort.cloudDrive") private var sort: MusicLibrarySort = .original
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 

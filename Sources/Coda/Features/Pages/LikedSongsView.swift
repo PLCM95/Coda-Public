@@ -34,7 +34,7 @@ struct LikedSongsView: View {
     @State private var selection: MusicProvider?
     @State private var filter = ""
     @State private var showSearch = false
-    @State private var sort: MusicLibrarySort = .original
+    @AppStorage("sort.likedSongs") private var sort: MusicLibrarySort = .original
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 

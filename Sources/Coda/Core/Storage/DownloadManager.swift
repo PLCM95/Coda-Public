@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import ImageIO
 import Network
 #if os(iOS)
 import UIKit
@@ -42,10 +43,28 @@ final class TrackProgressState: ObservableObject {
 /// so another track's progress event cannot re-evaluate every visible row.
 @MainActor
 final class TrackDownloadState: ObservableObject {
+    struct DownloadedAsset: Equatable, Identifiable {
+        let id: String
+        let quality: String
+        let byteCount: Int64
+
+        var displayQuality: String {
+            if let q = AudioQuality(rawValue: quality) {
+                return AudioQualityOption.unifiedTitle(quality: q)
+            }
+            return quality
+        }
+
+        var formattedSize: String {
+            ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file)
+        }
+    }
+
     struct Value: Equatable {
         var jobID: UUID?
         var status: DownloadStatus?
         var isDownloaded = false
+        var downloadedAssets: [DownloadedAsset] = []
         var isCached = false
         var isOffline = false
         var needsNetwork = false
@@ -58,6 +77,7 @@ final class TrackDownloadState: ObservableObject {
     /// The pending job's status, or nil when the track has no unfinished job.
     var status: DownloadStatus? { value.status }
     var isDownloaded: Bool { value.isDownloaded }
+    var downloadedAssets: [DownloadedAsset] { value.downloadedAssets }
     var isCached: Bool { value.isCached }
     var isOffline: Bool { value.isOffline }
     var needsNetwork: Bool { value.needsNetwork }
@@ -304,17 +324,19 @@ final class DownloadManager: ObservableObject {
         try? await persist()
     }
 
-    func enqueue(track: Track, quality: String, allowsMetered: Bool, pin: CustomSourcePin? = nil) async {
-        await enqueue(tracks: [track], owner: "single:\(track.id)", name: nil, quality: quality, allowsMetered: allowsMetered,
-                      pin: pin)
+    func enqueue(track: Track, quality: String, allowsMetered: Bool, pin: CustomSourcePin? = nil, preferOfficial: Bool = false) async {
+        await enqueue(tracks: [track], owner: "single:\(track.id):\(quality)", name: nil, quality: quality, allowsMetered: allowsMetered,
+                      pin: pin, preferOfficial: preferOfficial)
     }
 
     @discardableResult
     func enqueue(tracks: [Track], owner: String, name: String?, quality: String, allowsMetered: Bool,
-                 pin: CustomSourcePin? = nil) async -> Bool {
-        guard await requiresCustomSource() else {
-            errorMessage = CustomSourceDownload.Failure.noSource.localizedDescription
-            return false
+                 pin: CustomSourcePin? = nil, preferOfficial: Bool = false) async -> Bool {
+        if !preferOfficial {
+            guard await requiresCustomSource() else {
+                errorMessage = CustomSourceDownload.Failure.noSource.localizedDescription
+                return false
+            }
         }
         await start()
         guard isReady, !tracks.isEmpty else { return false }
@@ -350,6 +372,7 @@ final class DownloadManager: ObservableObject {
             } else {
                 var job = DownloadJob(track: track, quality: quality, owner: owner, allowsMetered: allowsMetered)
                 job.pin = pin
+                if preferOfficial { job.preferOfficial = true }
                 catalog.jobs.append(job)
             }
         }
@@ -365,8 +388,17 @@ final class DownloadManager: ObservableObject {
         // always sees the complete collection request.
         await resumeJobs(resumableIDs, allowsMetered: allowsMetered, restartingActive: true)
         publish()
-        do { try await persist(); errorMessage = nil; schedule(); return true }
-        catch { errorMessage = String(localized: "无法保存下载任务"); return false }
+        do {
+            try await persist()
+            errorMessage = nil
+            schedule()
+            if tracks.count == 1, let first = tracks.first {
+                ToastCenter.shared.show(String(localized: "开始下载《\(first.name)》"))
+            } else if tracks.count > 1 {
+                ToastCenter.shared.show(String(localized: "已开始下载 \(tracks.count) 首歌曲"))
+            }
+            return true
+        } catch { errorMessage = String(localized: "无法保存下载任务"); return false }
     }
 
     /// Tests inject their own resolver and need no imported source.
@@ -555,6 +587,35 @@ final class DownloadManager: ObservableObject {
         return await cancelJobs(ids, deletingTracks: trackIDs)
     }
 
+    @discardableResult
+    func deleteLocalAudio(assetID: String, trackID: Int) async -> Bool {
+        let matchingJobIDs = Set(catalog.jobs.filter { $0.assetID == assetID || ($0.track.id == trackID && $0.descriptor?.identity.id == assetID) }.map(\.id))
+        for jobID in matchingJobIDs {
+            cancelNetworkRetry(jobID)
+            workers.removeValue(forKey: jobID)?.task.cancel()
+            displayWorkers.removeValue(forKey: jobID)?.task.cancel()
+            if let i = index(jobID) {
+                if let token = catalog.jobs[i].token {
+                    await store.releaseDownloadReservation(token: token)
+                    transport.cancel(token: token)
+                }
+                try? await persistence.saveResumeData(nil, jobID: jobID)
+                progress.values[jobID] = nil
+                catalog.jobs.remove(at: i)
+            }
+        }
+        var succeeded = true
+        do {
+            try await store.removeDownload(id: assetID)
+        } catch {
+            succeeded = false
+        }
+        publish()
+        try? await persist()
+        await refreshLibrary()
+        return succeeded
+    }
+
     func setNetwork(_ value: DownloadNetworkState) {
         network = value
         let metered = value.connected && (value.expensive || value.constrained)
@@ -677,6 +738,8 @@ final class DownloadManager: ObservableObject {
             let resource: OfflineAudioResource
             if let pin = job.pin, checksCustomSource {
                 resource = try await CustomSourceDownload.resource(track: job.track, pin: pin, accountScope: scope)
+            } else if job.preferOfficial == true {
+                resource = try await CustomSourceDownload.officialResource(track: job.track, level: job.quality, accountScope: scope)
             } else {
                 resource = try await resolver(job.track, job.quality, scope)
             }
@@ -831,7 +894,7 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    private func complete(job: DownloadJob, descriptor: OfflineAudioDescriptor) async {
+    private func complete(job: DownloadJob, descriptor: OfflineAudioDescriptor, notifyToast: Bool = true) async {
         guard current(job) else { return }
         do {
             try await store.retain(id: descriptor.identity.id, owner: job.retentionOwner)
@@ -867,8 +930,12 @@ final class DownloadManager: ObservableObject {
             if let token = job.token { await store.releaseDownloadReservation(token: token) }
             await mergeLibraryEntry(trackID: job.track.id)
             guard current(job), let i = index(job.id) else { return }
+            let isSingleDownload = catalog.jobs[i].owners.contains { $0.hasPrefix("single:") }
             fetchMetadata(catalog.jobs[i])
             if workers[job.id]?.attempt == job.attempt { workers[job.id] = nil }
+            if notifyToast && isSingleDownload {
+                ToastCenter.shared.show(String(localized: "《\(job.track.name)》下载成功"))
+            }
             schedule()
         } catch { await fail(job: job, error: error) }
     }
@@ -901,8 +968,17 @@ final class DownloadManager: ObservableObject {
                 self.schedule()
             }
         }
+        let isSingleDownload = catalog.jobs[i].owners.contains { $0.hasPrefix("single:") }
+        let failureMessage = catalog.jobs[i].errorMessage
         publish()
         try? await persist()
+        if !waitsForNetwork && isSingleDownload {
+            if let failureMessage, !failureMessage.isEmpty {
+                ToastCenter.shared.show(String(localized: "《\(job.track.name)》下载失败：\(failureMessage)"))
+            } else {
+                ToastCenter.shared.show(String(localized: "《\(job.track.name)》下载失败"))
+            }
+        }
         schedule()
     }
 
@@ -1329,22 +1405,7 @@ final class DownloadManager: ObservableObject {
         let actualDuration: TimeInterval? = await Task.detached(priority: .userInitiated) {
             do {
                 try FileManager.default.copyItem(at: cached.fileURL, to: tempURL)
-                let audio = try AVAudioFile(forReading: tempURL)
-                guard audio.processingFormat.sampleRate > 0 else { return nil }
-                if let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 16_384) {
-                    var frames: Int64 = 0
-                    while audio.framePosition < audio.length {
-                        let count = AVAudioFrameCount(min(Int64(buffer.frameCapacity), audio.length - audio.framePosition))
-                        try audio.read(into: buffer, frameCount: count)
-                        if buffer.frameLength == 0 { break }
-                        frames += Int64(buffer.frameLength)
-                    }
-                    if frames > 0 {
-                        return Double(frames) / audio.processingFormat.sampleRate
-                    }
-                }
-                guard audio.length > 0 else { return nil }
-                return Double(audio.length) / audio.processingFormat.sampleRate
+                return OfflineAudioValidator.decodedDuration(at: tempURL)
             } catch {
                 return nil
             }
@@ -1395,8 +1456,8 @@ final class DownloadManager: ObservableObject {
 
         try? await metadata.save(track: track, scope: scope)
 
-        let owner = "single:\(track.id)"
         let quality = cached.quality.rawValue
+        let owner = "single:\(track.id):\(quality)"
         let createdFreshJob: Bool
         let jobIndex: Int
         if let existing = catalog.jobs.firstIndex(where: { $0.track.id == track.id && $0.quality == quality }) {
@@ -1432,8 +1493,8 @@ final class DownloadManager: ObservableObject {
                 preferredBaseName: preferredName,
                 tagMetadata: tagMetadata
             )
-            await complete(job: job, descriptor: descriptor)
-            ToastCenter.shared.show(String(localized: "已保存到本地下载"))
+            await complete(job: job, descriptor: descriptor, notifyToast: false)
+            ToastCenter.shared.show(String(localized: "《\(track.name)》已保存到本地下载"))
             return true
         } catch {
             if createdFreshJob {
@@ -1452,14 +1513,27 @@ final class DownloadManager: ObservableObject {
         if let jobID, let worker = displayWorkers[jobID]?.task {
             await worker.value
         }
+        var effectiveTrack = track
+        var picURLString = effectiveTrack.album.picUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (picURLString == nil || picURLString?.isEmpty == true),
+           effectiveTrack.id > 0, effectiveTrack.platformSong == nil,
+           (!network.isKnown || network.connected),
+           let detail = try? await NeteaseAPI.songDetails(ids: [effectiveTrack.id]).songs.first {
+            effectiveTrack = detail
+            picURLString = detail.album.picUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         var artworkData: Data? = nil
-        if let originalURL = track.album.picUrl.flatMap(URL.init(string:)) {
+        if let picURLString, !picURLString.isEmpty, let originalURL = URL(string: picURLString) {
             artworkData = await metadata.artwork(url: originalURL, scope: scope)
             if artworkData == nil {
                 let candidates = [
-                    track.album.picUrl?.resizedImageURL(800),
-                    track.album.picUrl?.resizedImageURL(1536),
-                    track.album.picUrl?.resizedImageURL(512),
+                    picURLString.resizedImageURL(800),
+                    picURLString.resizedImageURL(1536),
+                    picURLString.resizedImageURL(1000),
+                    picURLString.resizedImageURL(600),
+                    picURLString.resizedImageURL(512),
+                    picURLString.resizedImageURL(300),
+                    picURLString.resizedImageURL(200),
                     originalURL
                 ].compactMap { $0 }
                 for url in candidates {
@@ -1470,21 +1544,36 @@ final class DownloadManager: ObservableObject {
                     }
                 }
             }
-            if artworkData == nil,
-               (!network.isKnown || network.connected),
-               let fetchURL = track.album.picUrl?.resizedImageURL(800) {
-                var request = URLRequest(url: fetchURL.imageSourceURL)
-                request.timeoutInterval = 6
-                if let (data, response) = try? await URLSession.shared.data(for: request),
-                   let http = response as? HTTPURLResponse,
-                   (200..<300).contains(http.statusCode),
-                   !data.isEmpty {
-                    try? await metadata.saveArtwork(data, url: originalURL, scope: scope)
-                    artworkData = data
+            if artworkData == nil, (!network.isKnown || network.connected) {
+                let httpsOriginal: URL? = {
+                    guard var comps = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) else { return originalURL }
+                    if comps.scheme == "http" { comps.scheme = "https" }
+                    return comps.url ?? originalURL
+                }()
+                var fetchCandidates: [URL] = []
+                for candidate in [picURLString.resizedImageURL(800)?.imageSourceURL,
+                                  picURLString.resizedImageURL(500)?.imageSourceURL,
+                                  httpsOriginal] {
+                    if let candidate, !fetchCandidates.contains(candidate) {
+                        fetchCandidates.append(candidate)
+                    }
+                }
+                for fetchURL in fetchCandidates {
+                    var request = URLRequest(url: fetchURL)
+                    request.timeoutInterval = 10
+                    if let (data, response) = try? await URLSession.shared.data(for: request),
+                       let http = response as? HTTPURLResponse,
+                       (200..<300).contains(http.statusCode),
+                       !data.isEmpty,
+                       CGImageSourceCreateWithData(data as CFData, nil) != nil {
+                        try? await metadata.saveArtwork(data, url: originalURL, scope: scope)
+                        artworkData = data
+                        break
+                    }
                 }
             }
         }
-        return AudioTagMetadata(track: track, artworkData: artworkData)
+        return AudioTagMetadata(track: effectiveTrack, artworkData: artworkData)
     }
 
     private static func encodeArtworkJPEG(_ image: PlatformImage) -> Data? {
@@ -1588,7 +1677,22 @@ final class DownloadManager: ObservableObject {
         let isCached = cachedTrackIDs.contains(state.trackID)
         let cachedOffline = network.isKnown && !network.connected && isCached
         let isOffline = offlineTracksByID[state.trackID] != nil || cachedOffline
+        let downloadedAssets: [TrackDownloadState.DownloadedAsset] = (offlineTracksByID[state.trackID]?.assets ?? [])
+            .filter { !$0.retainedBy.isEmpty }
+            .sorted { lhs, rhs in
+                let l = AudioQuality(rawValue: lhs.descriptor.identity.quality).map { AudioQuality.allCases.firstIndex(of: $0) ?? 0 } ?? 0
+                let r = AudioQuality(rawValue: rhs.descriptor.identity.quality).map { AudioQuality.allCases.firstIndex(of: $0) ?? 0 } ?? 0
+                return l != r ? l < r : lhs.expectedFileSize < rhs.expectedFileSize
+            }
+            .map {
+                TrackDownloadState.DownloadedAsset(
+                    id: $0.id,
+                    quality: $0.descriptor.identity.quality,
+                    byteCount: $0.expectedFileSize
+                )
+            }
         state.apply(.init(jobID: job?.id, status: job?.status, isDownloaded: downloadedTrackIDs.contains(state.trackID),
+                          downloadedAssets: downloadedAssets,
                           isCached: isCached,
                           isOffline: isOffline, needsNetwork: network.isKnown && !network.connected && !isOffline))
         state.progress.apply(job.flatMap { progress.fraction(for: $0) })

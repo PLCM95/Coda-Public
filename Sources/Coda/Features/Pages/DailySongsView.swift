@@ -3,7 +3,7 @@ import SwiftUI
 struct DailySongsView: View {
     @ObservedObject private var resource = SidebarResources.daily
     @State private var filter = ""
-    @State private var sort: MusicLibrarySort = .original
+    @AppStorage("sort.dailySongs") private var sort: MusicLibrarySort = .original
     private var trackLayout = MusicLibraryTrackLayout()
     @State private var replacements: [Int: Track] = [:]
     private var tracks: [Track] { resource.value.map { replacements[$0.id] ?? $0 } }

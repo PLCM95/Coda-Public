@@ -20,6 +20,13 @@ struct DownloadedMusicView: View {
 
     init(collectionID: String? = nil) {
         self.collectionID = collectionID
+        let savedSort = UserDefaults.standard.string(forKey: Self.sortStorageKey(for: collectionID))
+            .flatMap(MusicLibrarySort.init(rawValue:)) ?? .original
+        _sort = State(initialValue: savedSort)
+    }
+
+    private static func sortStorageKey(for collectionID: String?) -> String {
+        "sort.downloads.\(collectionID ?? "all")"
     }
 
     private var collection: DownloadCollection? { downloads.collections.first { $0.id == collectionID } }
@@ -29,6 +36,7 @@ struct DownloadedMusicView: View {
     var body: some View {
         let displayed = trackLayout.usesPanel ? sort.tracks(tracks, matching: filter) : tracks
         let visible = !downloads.isReady && downloads.errorMessage == nil ? [] : displayed
+        ScrollViewReader { proxy in
         TrackListScrollView(trackIDs: visible.map(\.id)) {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 if !downloads.isReady && downloads.errorMessage == nil {
@@ -58,6 +66,7 @@ struct DownloadedMusicView: View {
                         .frame(minHeight: 300)
                 }
             }
+            .id("downloadsTop")
         } rows: { layout in
             let usesPhoneHeader = trackLayout.phoneLayout.isEnabled
             TrackListView(tracks: visible, style: trackLayout.usesPanel ? .likedMusic : .full,
@@ -70,6 +79,16 @@ struct DownloadedMusicView: View {
                 .musicLibraryTrackPanel(trackLayout.usesPanel)
         } footer: {
             PlayerClearanceSpacer()
+        }
+        .onChange(of: isSelecting) { selecting in
+            guard selecting else { return }
+            DispatchQueue.main.async {
+                proxy.scrollTo("downloadsTop", anchor: .top)
+            }
+        }
+        .onChange(of: sort) { newSort in
+            UserDefaults.standard.set(newSort.rawValue, forKey: Self.sortStorageKey(for: collectionID))
+        }
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled && !isSelecting)
@@ -411,8 +430,47 @@ struct TrackDownloadActions: View {
 
     @ViewBuilder private var downloadBody: some View {
         if state.isDownloaded {
-            Button(role: .destructive) { Task { await downloads.deleteLocalAudio(trackID: track.id) } } label: {
-                actionLabel("移除下载", systemImage: "trash")
+            Menu {
+                if let jobID = state.jobID, let status = state.status,
+                   [.queued, .resolving, .downloading, .verifying, .waitingNetwork].contains(status) {
+                    if status != .verifying {
+                        Button { Task { await downloads.pause(jobID) } } label: { actionLabel("暂停下载", systemImage: "pause") }
+                    }
+                    Button(role: .destructive) { Task { await downloads.cancel(jobID) } } label: {
+                        actionLabel("取消下载", systemImage: "xmark")
+                    }
+                    Divider()
+                }
+                Button {
+                    MeteredDownloadCenter.shared.chooseSource(for: track)
+                } label: {
+                    actionLabel("下载其他音质", systemImage: "arrow.down.circle")
+                }
+                Button {
+                    if let onOpenDestination { onOpenDestination(.downloaded) }
+                    else { openDestination(.downloaded) }
+                } label: {
+                    actionLabel("查看下载", systemImage: "arrow.down.circle.fill")
+                }
+                Divider()
+                if state.downloadedAssets.count > 1 {
+                    ForEach(state.downloadedAssets) { asset in
+                        let title = String(localized: "移除\(asset.displayQuality)（\(asset.formattedSize)）")
+                        Button(role: .destructive) {
+                            Task { await downloads.deleteLocalAudio(assetID: asset.id, trackID: track.id) }
+                        } label: {
+                            actionTextLabel(title, systemImage: "trash")
+                        }
+                    }
+                } else {
+                    Button(role: .destructive) {
+                        Task { await downloads.deleteLocalAudio(trackID: track.id) }
+                    } label: {
+                        actionLabel("移除下载", systemImage: "trash")
+                    }
+                }
+            } label: {
+                actionLabel("下载…", systemImage: "arrow.down.circle.fill")
             }
         } else if let jobID = state.jobID, let status = state.status,
                   [.queued, .resolving, .downloading, .verifying, .waitingNetwork].contains(status) {
@@ -438,6 +496,12 @@ struct TrackDownloadActions: View {
 
     @ViewBuilder
     private func actionLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
+        if showsIcons { Label(title, systemImage: systemImage) }
+        else { Text(title) }
+    }
+
+    @ViewBuilder
+    private func actionTextLabel(_ title: String, systemImage: String) -> some View {
         if showsIcons { Label(title, systemImage: systemImage) }
         else { Text(title) }
     }

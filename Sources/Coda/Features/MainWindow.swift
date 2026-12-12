@@ -895,12 +895,12 @@ struct ToastView: View {
 
     var body: some View {
         Text(toast.message)
-            .font(.system(size: 12.5, weight: .medium))
-            .multilineTextAlignment(.leading)
+            .font(.system(size: 13, weight: .medium))
+            .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .compatGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .compatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
     }
 }

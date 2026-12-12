@@ -131,7 +131,23 @@ actor OfflineStore {
             // Removed while it plays: the file goes when playback lets go of it,
             // and this copy has to wait for that.
             guard existing.state != .deleting else { throw OfflineAudioError.busy }
-            if existing.state == .complete { return }
+            if existing.state == .complete {
+                if !existing.isTagged, let tagMetadata, tagMetadata.hasAnyMetadata {
+                    let target = audioURL(existing)
+                    if let taggedByteCount = await AudioFileTagger.embedIfSupported(
+                        at: target,
+                        descriptor: existing.descriptor,
+                        metadata: tagMetadata
+                    ) {
+                        var updated = existing
+                        updated.storedByteCount = taggedByteCount
+                        updated.isTagged = true
+                        updated.verifiedModificationDate = try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                        try? db.save(updated)
+                    }
+                }
+                return
+            }
             record = existing
         } else {
             record = OfflineAudioRecord(descriptor: descriptor)
@@ -297,6 +313,18 @@ actor OfflineStore {
         let db = try preparedDatabase()
         guard var record = try db.record(id: id) else { return }
         guard record.retainedBy.isEmpty else { throw OfflineAudioError.retained }
+        record.state = .deleting
+        try db.save(record)
+        guard !leases.values.contains(id), !validating.contains(id), !importing.contains(id) else { return }
+        try removeFiles(record)
+        try db.remove(id: id)
+    }
+
+    /// Explicit removal of a single downloaded quality record.
+    func removeDownload(id: String) throws {
+        let db = try preparedDatabase()
+        guard var record = try db.record(id: id) else { return }
+        record.retainedBy.removeAll()
         record.state = .deleting
         try db.save(record)
         guard !leases.values.contains(id), !validating.contains(id), !importing.contains(id) else { return }

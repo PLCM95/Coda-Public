@@ -54,16 +54,10 @@ final class MeteredDownloadCenter: ObservableObject {
         confirmNetwork(bulk: bulk, count: count, network: network, run: run)
     }
 
-    /// One song: opens the source list, so the user sees what every enabled
-    /// source offers before picking. Also opens for locally cached tracks so
-    /// the cached file can be saved directly without custom sources.
+    /// One song: opens the download source sheet (cached, official tiers, and
+    /// on-demand custom sources).
     func chooseSource(for track: Track) {
         let hasSources = CustomSourceStore.shared.hasEnabledSources
-        let isCached = DownloadManager.shared.cachedTrackIDs.contains(track.id)
-        guard hasSources || isCached else {
-            ToastCenter.shared.show(CustomSourceDownload.Failure.noSource.localizedDescription)
-            return
-        }
         if hasSources && !hasAcceptedNotice {
             presentAfterMenuDismiss {
                 self.notice = DownloadNoticePrompt { [weak self] in

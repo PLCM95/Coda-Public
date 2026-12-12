@@ -51,6 +51,8 @@ struct DownloadJob: Codable, Identifiable {
     var retries = 0
     /// The source the user picked for this song; nil lets every source race.
     var pin: CustomSourcePin?
+    /// When true, resolve directly from the track's own platform instead of custom sources.
+    var preferOfficial: Bool?
     let createdAt: Date
 
     init(track: Track, quality: String, owner: String, allowsMetered: Bool) {

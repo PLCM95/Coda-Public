@@ -144,6 +144,11 @@ struct NowPlayingView: View {
         .task(id: player.currentTrack?.id) {
             await player.loadCurrentLyricsIfNeeded()
         }
+        .task(id: player.showNowPlaying ? player.currentTrack?.id : nil) {
+            guard player.showNowPlaying, let track = player.currentTrack else { return }
+            guard (try? await Task.sleep(for: .seconds(1))) != nil else { return }
+            await PlaybackPlatforms.shared.prepare(track)
+        }
         #endif
         .onAppear {
             if iPadPanel == .comments, let track = player.currentTrack, iPadComments?.trackID != track.id {
@@ -1115,16 +1120,16 @@ struct NowPlayingView: View {
                 if let customIcon {
                     customIcon.resizable()
                         .scaledToFit()
-                        .frame(width: 28, height: 20)
+                        .frame(width: 22, height: 16)
                 } else {
                     Image(systemName: icon)
-                        .font(.system(size: 20, weight: .medium))
+                        .font(.system(size: 16, weight: .medium))
                 }
             }
                 .foregroundStyle(.white.opacity(selected ? 1 : 0.65))
                 .frame(width: 44, height: 44)
                 .background {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    Circle()
                         .fill(.white.opacity(selected ? 0.16 : 0))
                         .padding(3)
                 }
@@ -1301,22 +1306,24 @@ struct NowPlayingView: View {
     }
 
     private func artworkSurface(size: CGFloat, cornerRadius: CGFloat? = nil) -> some View {
-        ZStack {
-            Rectangle()
-                .fill(.white.opacity(0.06))
-                .overlay(
-                    Image(systemName: "music.note")
-                        .font(.system(size: 48, weight: .light))
-                        .foregroundStyle(.white.opacity(0.3))
-                )
-            if let artworkImage {
-                Image(platformImage: artworkImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .transition(.opacity)
+        Rectangle()
+            .fill(.white.opacity(0.06))
+            .overlay {
+                Image(systemName: "music.note")
+                    .font(.system(size: 48, weight: .light))
+                    .foregroundStyle(.white.opacity(0.3))
             }
-        }
-        .modifier(PlayerArtworkFrame(size: size, style: .detail, cornerRadius: cornerRadius))
+            .overlay {
+                if let artworkImage {
+                    Image(platformImage: artworkImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: size, height: size)
+                        .clipped()
+                        .transition(.opacity)
+                }
+            }
+            .modifier(PlayerArtworkFrame(size: size, style: .detail, cornerRadius: cornerRadius))
         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
         .animation(.easeIn(duration: 0.25), value: artworkImage != nil)
         .scaleEffect(player.isPlaying ? 1 : 0.95)
@@ -1509,7 +1516,8 @@ private struct NowPlayingTrackInfoRow: View {
                     HStack {
                         favoriteButton(for: track)
                         Spacer()
-                        NowPlayingTrackMoreMenu(track: track, onAddToPlaylist: triggerAddToPlaylist, onOpenDestination: onOpenDestination)
+                        NowPlayingTrackMoreMenu(track: track, circleBackgroundDiameter: 34, onAddToPlaylist: triggerAddToPlaylist, onOpenDestination: onOpenDestination)
+                            .equatable()
                     }
                 }
             } else {
@@ -1520,9 +1528,12 @@ private struct NowPlayingTrackInfoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if let track = player.currentTrack {
-                        favoriteButton(for: track)
-                        if !movesMoreToDeviceRow || showsMoreBesideFavorite {
-                            NowPlayingTrackMoreMenu(track: track, onAddToPlaylist: triggerAddToPlaylist, onOpenDestination: onOpenDestination)
+                        HStack(spacing: 2) {
+                            favoriteButton(for: track)
+                            if !movesMoreToDeviceRow || showsMoreBesideFavorite {
+                                NowPlayingTrackMoreMenu(track: track, circleBackgroundDiameter: 34, onAddToPlaylist: triggerAddToPlaylist, onOpenDestination: onOpenDestination)
+                                    .equatable()
+                            }
                         }
                     }
                 }
@@ -1595,12 +1606,12 @@ private struct NowPlayingTrackInfoRow: View {
     }
 
     private func favoriteButton(for track: Track) -> some View {
-        PlayerFavoriteButton(trackID: track.id, size: 22, side: 44, tint: .white, likedTint: .white)
+        PlayerFavoriteButton(trackID: track.id, size: 16, weight: .semibold, side: 44, tint: .white, likedTint: .white, circleBackgroundDiameter: 34)
             .accessibilityIdentifier("immersiveFavoriteButton")
     }
 }
 
-struct NowPlayingTrackMoreMenu: View {
+struct NowPlayingTrackMoreMenu: View, Equatable {
     // Do NOT observe `PlayerService` via `@EnvironmentObject` here: playback and
     // lyric ticks would invalidate this view while the iOS `UIMenu` is open,
     // causing UIKit to rebuild the menu, jump back to the top, and drop taps on
@@ -1613,6 +1624,7 @@ struct NowPlayingTrackMoreMenu: View {
     var showsPlaybackControls = false
     var showsPlaybackPanels = false
     var usesPortraitStyle = true
+    var circleBackgroundDiameter: CGFloat? = nil
     var onAddToPlaylist: (() -> Void)? = nil
     var onOpenDestination: ((Destination) -> Void)? = nil
 
@@ -1621,13 +1633,22 @@ struct NowPlayingTrackMoreMenu: View {
     @State private var showsMorePopover = false
     #endif
 
+    static func == (lhs: NowPlayingTrackMoreMenu, rhs: NowPlayingTrackMoreMenu) -> Bool {
+        lhs.track.id == rhs.track.id
+            && lhs.track.name == rhs.track.name
+            && lhs.track.provider == rhs.track.provider
+            && lhs.track.album.id == rhs.track.album.id
+            && lhs.tint == rhs.tint
+            && lhs.accessibilityID == rhs.accessibilityID
+            && lhs.showsLyricsAdjustment == rhs.showsLyricsAdjustment
+            && lhs.showsPlaybackControls == rhs.showsPlaybackControls
+            && lhs.showsPlaybackPanels == rhs.showsPlaybackPanels
+            && lhs.usesPortraitStyle == rhs.usesPortraitStyle
+            && lhs.circleBackgroundDiameter == rhs.circleBackgroundDiameter
+    }
+
     var body: some View {
-        menu.task(id: usesPortraitStyle ? track.id : nil) {
-            // Skipping through songs should not search for each of them.
-            guard PlayerService.shared.showNowPlaying, usesPortraitStyle,
-                  (try? await Task.sleep(for: .seconds(1))) != nil else { return }
-            await PlaybackPlatforms.shared.prepare(track)
-        }
+        menu
     }
 
     @ViewBuilder
@@ -1686,9 +1707,19 @@ struct NowPlayingTrackMoreMenu: View {
 
     private var moreButtonLabel: some View {
         Image(systemName: "ellipsis")
-            .font(usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium))
+            .font(circleBackgroundDiameter != nil
+                  ? .system(size: 16, weight: .semibold)
+                  : (usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium)))
             .foregroundStyle(tint)
-            .frame(width: usesPortraitStyle ? 40 : 44, height: usesPortraitStyle ? 40 : 44)
+            .frame(width: circleBackgroundDiameter != nil ? 44 : (usesPortraitStyle ? 40 : 44),
+                   height: circleBackgroundDiameter != nil ? 44 : (usesPortraitStyle ? 40 : 44))
+            .background {
+                if let diameter = circleBackgroundDiameter {
+                    Circle()
+                        .fill(.white.opacity(0.16))
+                        .frame(width: diameter, height: diameter)
+                }
+            }
             .contentShape(Circle())
     }
 
@@ -1716,18 +1747,11 @@ struct NowPlayingTrackMoreMenu: View {
             } label: {
                 Label("添加到歌单", systemImage: "text.badge.plus")
             }
-            Divider()
         }
-        PlaybackPlatformMenu(track: track)
-        playbackSourceButton
-        LyricsSourceMenu()
-        if showsLyricsAdjustment {
-            lyricsTimingControls
-        }
-        #if os(iOS)
+        TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
         Divider()
-        SleepTimerMenu(player: player)
-        #endif
+        PlaybackPlatformMenu(track: track)
+        LyricsSourceMenu()
         Divider()
         if track.album.id != 0 {
             let album = track.album
@@ -1747,24 +1771,16 @@ struct NowPlayingTrackMoreMenu: View {
                 }
             } label: { Label("查看歌手", systemImage: "music.mic") }
         }
-        Divider()
-        if let url = track.musicShareURL {
-            ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
+        if showsLyricsAdjustment {
+            Divider()
+            lyricsTimingControls
         }
-        TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
-    }
-
-    private var playbackSourceButton: some View {
-        Button {
-            #if os(macOS)
-            showsMorePopover = false
-            #endif
-            MeteredDownloadCenter.shared.choosePlaybackSource(for: track)
-        } label: {
-            Label("音源优选", systemImage: "slider.horizontal.3")
+        #if os(iOS)
+        if !showsLyricsAdjustment {
+            Divider()
         }
-        .disabled(player.currentTrack?.id != track.id)
-        .accessibilityIdentifier("playbackSourcePicker")
+        SleepTimerMenu(player: player)
+        #endif
     }
 
     @ViewBuilder
@@ -1782,8 +1798,9 @@ struct NowPlayingTrackMoreMenu: View {
             } label: {
                 Label("添加到歌单", systemImage: "text.badge.plus")
             }
-            Divider()
         }
+        TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
+        Divider()
         Button {
             Platform.copyToPasteboard(string: track.musicShareURL?.absoluteString ?? "")
             ToastCenter.shared.show(String(localized: "链接已复制"))
@@ -1794,21 +1811,19 @@ struct NowPlayingTrackMoreMenu: View {
             Label("复制链接", systemImage: "link")
         }
 
-        #if os(iOS)
-        Divider()
-        SleepTimerMenu(player: player)
-        #endif
-
         Divider()
         PlaybackPlatformMenu(track: track)
-        playbackSourceButton
         LyricsSourceMenu()
         if showsLyricsAdjustment {
+            Divider()
             lyricsTimingControls
         }
-
-        Divider()
-        TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
+        #if os(iOS)
+        if !showsLyricsAdjustment {
+            Divider()
+        }
+        SleepTimerMenu(player: player)
+        #endif
     }
 
     @ViewBuilder
@@ -2132,7 +2147,7 @@ struct NowPlayingScrubber: View {
 private struct PlaybackPlatformMenu: View {
     let track: Track
     private var player: PlayerService { .shared }
-    @ObservedObject private var platforms = PlaybackPlatforms.shared
+    private var platforms: PlaybackPlatforms { .shared }
 
     var body: some View {
         let providers = platforms.providers(for: track)
@@ -2191,7 +2206,7 @@ private struct LyricsSourceMenu: View {
                 Text(selectedSourceTitle)
             }
         } label: {
-            Label(player.lyricsSourceLoading ? "歌词来源（加载中…）" : "歌词来源", systemImage: "quote.bubble")
+            Label("歌词来源", systemImage: "quote.bubble")
         }
         .disabled(player.currentTrack == nil)
         .accessibilityIdentifier("lyricsSourceMenu")

@@ -508,7 +508,7 @@ private struct AggregateSongsPage: View {
     let home: AggregateProviderHome?
     let tracks: [Track]
     @State private var filter = ""
-    @State private var sort: MusicLibrarySort = .original
+    @AppStorage("sort.aggregateSongs") private var sort: MusicLibrarySort = .original
     @State private var searchFocused = false
     @State private var showSearch = false
     private var phoneLayout = PhonePageLayout()

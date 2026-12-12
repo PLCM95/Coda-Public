@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import ImageIO
+import os.log
 import UniformTypeIdentifiers
 
 struct AudioTagMetadata: Sendable {
@@ -36,6 +37,8 @@ struct AudioTagMetadata: Sendable {
 /// and verifies full PCM decode before replacing the staging file; any
 /// unrecognized container quirk leaves the verified untagged audio intact.
 enum AudioFileTagger {
+    private static let log = Logger(subsystem: "wow.caicai.coda", category: "audio-tagger")
+
     private struct NormalizedArtwork {
         let data: Data
         let mimeType: String
@@ -48,6 +51,14 @@ enum AudioFileTagger {
         case mp3
         case flac
         case m4a
+
+        var fileExtension: String {
+            switch self {
+            case .mp3: return "mp3"
+            case .flac: return "flac"
+            case .m4a: return "m4a"
+            }
+        }
     }
 
     /// Returns the new file byte count when tagging succeeds, or `nil` if the
@@ -59,7 +70,12 @@ enum AudioFileTagger {
     ) async -> Int64? {
         guard metadata.hasAnyMetadata else { return nil }
         return await Task.detached(priority: .utility) {
-            try? await embed(at: url, descriptor: descriptor, metadata: metadata)
+            do {
+                return try await embed(at: url, descriptor: descriptor, metadata: metadata)
+            } catch {
+                log.error("Failed to embed tags for \(descriptor.identity.format.rawValue, privacy: .public) track \(descriptor.identity.trackID): \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
         }.value
     }
 
@@ -71,7 +87,7 @@ enum AudioFileTagger {
         let kind = try detectContainer(at: url, fallbackFormat: descriptor.identity.format)
         let artwork = metadata.artworkData.flatMap(normalizeArtwork)
         let tempURL = url.deletingLastPathComponent()
-            .appendingPathComponent("tagging-\(UUID().uuidString).\(descriptor.identity.format.rawValue)")
+            .appendingPathComponent("tagging-\(UUID().uuidString).\(kind.fileExtension)")
         defer {
             if FileManager.default.fileExists(atPath: tempURL.path) {
                 try? FileManager.default.removeItem(at: tempURL)
@@ -92,12 +108,19 @@ enum AudioFileTagger {
             return nil
         }
 
-        try OfflineAudioValidator.validate(
-            url: tempURL,
-            descriptor: descriptor,
-            expectedByteCount: newSize,
-            skipsTransportMD5: true
-        )
+        if kind == .flac {
+            // Original audio frames were already fully PCM-verified before tagging,
+            // and `writeFLAC` copies those frames verbatim. Verify the rewritten
+            // FLAC container opens and decodes cleanly without re-decoding the whole file.
+            try verifyTaggedFLAC(at: tempURL)
+        } else {
+            try OfflineAudioValidator.validate(
+                url: tempURL,
+                descriptor: descriptor,
+                expectedByteCount: newSize,
+                skipsTransportMD5: true
+            )
+        }
 
         _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
         return newSize
@@ -322,6 +345,9 @@ enum AudioFileTagger {
         var sawStreamInfo = false
         var reachedLast = false
 
+        let newPictureBody = artwork.flatMap(buildFLACPictureBlock).flatMap { $0.count <= 0xFF_FFFF ? $0 : nil }
+        let keptTypes: Set<UInt8> = newPictureBody != nil ? [0, 2, 3, 5] : [0, 2, 3, 5, 6]
+
         while cursor + 4 <= fileEnd, !reachedLast {
             try reader.seek(toOffset: cursor)
             guard let hdrData = try reader.read(upToCount: 4), hdrData.count == 4 else {
@@ -339,11 +365,10 @@ enum AudioFileTagger {
                 guard blockType == 0, length == 34 else { throw OfflineAudioError.invalidAudio }
                 sawStreamInfo = true
             }
-            // Keep STREAMINFO (0), APPLICATION (2), SEEKTABLE (3), CUESHEET (5);
-            // replace PADDING (1), VORBIS_COMMENT (4), and PICTURE (6).
-            if [0, 2, 3, 5].contains(blockType) {
-                let body = (length > 0 ? (try reader.read(upToCount: length)) : Data()) ?? Data()
-                guard body.count == length else { throw OfflineAudioError.invalidAudio }
+            // Keep STREAMINFO (0), APPLICATION (2), SEEKTABLE (3), CUESHEET (5),
+            // and keep existing PICTURE (6) when no replacement artwork is available.
+            if keptTypes.contains(blockType) {
+                let body = length > 0 ? try readExact(length, from: reader) : Data()
                 keptBlocks.append((type: blockType, body: body))
             }
             cursor += UInt64(length)
@@ -359,8 +384,8 @@ enum AudioFileTagger {
         if vorbisBody.count <= 0xFF_FFFF {
             outputBlocks.append((type: 4, body: vorbisBody))
         }
-        if let artwork, let picBody = buildFLACPictureBlock(artwork: artwork), picBody.count <= 0xFF_FFFF {
-            outputBlocks.append((type: 6, body: picBody))
+        if let newPictureBody {
+            outputBlocks.append((type: 6, body: newPictureBody))
         }
 
         FileManager.default.createFile(atPath: outputURL.path, contents: nil)
@@ -382,6 +407,53 @@ enum AudioFileTagger {
             try writer.write(contentsOf: block.body)
         }
         try copyStream(from: reader, startOffset: cursor, endOffset: fileEnd, to: writer)
+        try writer.synchronize()
+    }
+
+    private static func verifyTaggedFLAC(at url: URL) throws {
+        if let audio = try? AVAudioFile(forReading: url),
+           audio.processingFormat.sampleRate > 0,
+           let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 16_384),
+           (try? audio.read(into: buffer)) != nil,
+           buffer.frameLength > 0 {
+            return
+        }
+        // Fallback to AVAssetReader for Hi-Res / non-standard FLAC streams that
+        // `OfflineAudioValidator` accepted via AVAssetReader when AVAudioFile could not open them.
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .audio).first,
+              let reader = try? AVAssetReader(asset: asset) else {
+            throw OfflineAudioError.invalidAudio
+        }
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw OfflineAudioError.invalidAudio }
+        reader.add(output)
+        guard reader.startReading() else { throw OfflineAudioError.invalidAudio }
+        defer { reader.cancelReading() }
+        guard let sampleBuffer = output.copyNextSampleBuffer() else {
+            throw OfflineAudioError.invalidAudio
+        }
+        CMSampleBufferInvalidate(sampleBuffer)
+    }
+
+    private static func readExact(_ count: Int, from reader: FileHandle) throws -> Data {
+        var result = Data()
+        result.reserveCapacity(count)
+        while result.count < count {
+            guard let chunk = try reader.read(upToCount: count - result.count), !chunk.isEmpty else {
+                throw OfflineAudioError.invalidAudio
+            }
+            result.append(chunk)
+        }
+        return result
     }
 
     private static func buildVorbisCommentBlock(metadata: AudioTagMetadata) -> Data {

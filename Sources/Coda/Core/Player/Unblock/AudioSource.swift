@@ -49,6 +49,8 @@ struct UnblockStream: Sendable, Equatable {
     var bitrate: Int? = nil
     /// The unified quality title, with the reported or estimated bitrate.
     var title: String? = nil
+    /// Specific custom script name when resolved by a custom source.
+    var sourceName: String? = nil
 }
 
 struct ResolvedAudioSource: Sendable {
@@ -59,8 +61,10 @@ struct ResolvedAudioSource: Sendable {
     let bitrate: Int?
     /// The unified quality title, with the reported or estimated bitrate.
     let title: String?
+    /// Specific custom script name when resolved by a custom source.
+    let sourceName: String?
 
-    var displayName: String { id.displayName }
+    var displayName: String { sourceName ?? id.displayName }
 
     init(id: AudioSourceID, stream: UnblockStream) {
         self.id = id
@@ -68,6 +72,7 @@ struct ResolvedAudioSource: Sendable {
         quality = stream.quality
         bitrate = stream.bitrate
         title = stream.title
+        sourceName = stream.sourceName
     }
 }
 

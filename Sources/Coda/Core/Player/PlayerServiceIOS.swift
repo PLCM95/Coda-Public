@@ -794,7 +794,7 @@ final class PlayerService: ObservableObject {
                 unblockSource = source
                 externalQualityTitle = cachedQualityTitle(cached, track: track)
                 externalBitrate = cached.metadata.servedBitrate
-                currentUnblockSourceID = AudioSourceID(rawValue: source)
+                currentUnblockSourceID = AudioSourceID(rawValue: source) ?? .custom
             } else {
                 unblockSource = nil
                 externalQualityTitle = nil
@@ -1561,6 +1561,7 @@ final class PlayerService: ObservableObject {
                     servedQishuiQualityOption = nil
                     if case .unblock(let source) = cached.metadata.source {
                         unblockSource = source
+                        currentUnblockSourceID = AudioSourceID(rawValue: source) ?? .custom
                         externalQualityTitle = cachedQualityTitle(cached, track: track)
                     }
                     _ = await installResolvedAsset(
@@ -1743,6 +1744,7 @@ final class PlayerService: ObservableObject {
             servedQishuiQualityOption = nil
             if case .unblock(let source) = cached.metadata.source {
                 unblockSource = source
+                currentUnblockSourceID = AudioSourceID(rawValue: source) ?? .custom
                 externalQualityTitle = cachedQualityTitle(cached, track: track)
             }
             _ = await installResolvedAsset(

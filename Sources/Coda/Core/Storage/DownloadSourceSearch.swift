@@ -67,7 +67,45 @@ final class DownloadSourceSearch: ObservableObject {
         let name: String
         var platforms: [Platform] = []
         var failure: String?
-        var isLoading = true
+        var hasStarted = false
+        var isLoading = false
+
+        /// All candidate rows flattened with available (`.found`) tiers first
+        /// (highest quality first), followed by in-flight rows, then failures.
+        var sortedEntries: [(platform: Platform, row: Row)] {
+            let flat = platforms.flatMap { platform in
+                platform.rows.map { (platform: platform, row: $0) }
+            }
+            var found: [(platform: Platform, row: Row, value: DownloadCandidateResult.Found)] = []
+            var pending: [(platform: Platform, row: Row)] = []
+            var failed: [(platform: Platform, row: Row)] = []
+            for entry in flat {
+                switch entry.row.result {
+                case .found(let value)?:
+                    found.append((entry.platform, entry.row, value))
+                case nil:
+                    pending.append(entry)
+                case .failed?:
+                    failed.append(entry)
+                }
+            }
+            found.sort { lhs, rhs in
+                let l = DownloadSourceSearch.rank(lhs.value.quality)
+                let r = DownloadSourceSearch.rank(rhs.value.quality)
+                if l != r { return l > r }
+                return lhs.value.byteCount > rhs.value.byteCount
+            }
+            return found.map { ($0.platform, $0.row) } + pending + failed
+        }
+
+        var foundCount: Int {
+            platforms.reduce(0) { total, platform in
+                total + platform.rows.filter {
+                    if case .found? = $0.result { return true }
+                    return false
+                }.count
+            }
+        }
     }
 
     @Published private(set) var sources: [Source] = []
@@ -79,6 +117,7 @@ final class DownloadSourceSearch: ObservableObject {
     /// enough to learn the best a source offers, at a fraction of the requests.
     private let firstFoundOnly: Bool
     private var task: Task<Void, Never>?
+    private var sourceTasks: [String: Task<Void, Never>] = [:]
 
     init(track: Track, store: CustomSourceStore? = nil, firstFoundOnly: Bool = false) {
         self.track = track
@@ -99,7 +138,10 @@ final class DownloadSourceSearch: ObservableObject {
         return (pin, found)
     }
 
-    deinit { task?.cancel() }
+    deinit {
+        task?.cancel()
+        sourceTasks.values.forEach { $0.cancel() }
+    }
 
     /// Results found so far, best first: higher tier, then larger file.
     var bestPin: CustomSourcePin? {
@@ -124,11 +166,48 @@ final class DownloadSourceSearch: ObservableObject {
         }
     }
 
-    func start() {
-        task?.cancel()
+    /// Populates enabled custom sources without firing any network requests.
+    func prepare() {
+        cancel()
+        sources = store.enabledSources.map { Source(id: $0.id, name: $0.name, hasStarted: false, isLoading: false) }
+        isSearching = false
+    }
+
+    /// Queries a single custom source on demand (e.g. when the user expands it).
+    func startSource(id: String, force: Bool = false) {
+        if sources.isEmpty {
+            sources = store.enabledSources.map { Source(id: $0.id, name: $0.name, hasStarted: false, isLoading: false) }
+        }
+        guard let idx = sources.firstIndex(where: { $0.id == id }) else { return }
+        if !force, sources[idx].hasStarted { return }
+        sourceTasks[id]?.cancel()
+        let script = (id: sources[idx].id, name: sources[idx].name)
+        sources[idx].platforms = []
+        sources[idx].failure = nil
+        sources[idx].hasStarted = true
+        sources[idx].isLoading = true
+        updateSearchingState()
+
         let query = UnblockQuery(track: track)
         let duration = track.duration
-        sources = store.enabledSources.map { Source(id: $0.id, name: $0.name) }
+        let store = store
+        let firstFoundOnly = firstFoundOnly
+        sourceTasks[id] = Task { [weak self] in
+            await Self.search(script: script, query: query, duration: duration, store: store,
+                              firstFoundOnly: firstFoundOnly) { [weak self] update in
+                await self?.apply(sourceID: script.id, update)
+            }
+            guard !Task.isCancelled else { return }
+            self?.sourceTasks[id] = nil
+            self?.updateSearchingState()
+        }
+    }
+
+    func start() {
+        cancel()
+        let query = UnblockQuery(track: track)
+        let duration = track.duration
+        sources = store.enabledSources.map { Source(id: $0.id, name: $0.name, hasStarted: true, isLoading: true) }
         isSearching = !sources.isEmpty
         let scripts = sources.map { (id: $0.id, name: $0.name) }
         let store = store
@@ -145,14 +224,23 @@ final class DownloadSourceSearch: ObservableObject {
                 }
             }
             guard !Task.isCancelled else { return }
-            self?.isSearching = false
+            self?.updateSearchingState()
         }
     }
 
     func cancel() {
         task?.cancel()
         task = nil
+        sourceTasks.values.forEach { $0.cancel() }
+        sourceTasks.removeAll()
+        for i in sources.indices {
+            sources[i].isLoading = false
+        }
         isSearching = false
+    }
+
+    private func updateSearchingState() {
+        isSearching = sources.contains(where: \.isLoading)
     }
 
     private enum Update: Sendable {

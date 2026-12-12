@@ -55,12 +55,12 @@ struct SettingsView: View {
 
                 Section("播放音质") {
                     Picker("Wi-Fi 播放音质", selection: $settings.wifiAudioQuality) {
-                        ForEach(AudioQuality.allCases, id: \.self) { quality in
+                        ForEach(AudioQuality.playbackChoices, id: \.self) { quality in
                             Text(AudioQualityOption.unifiedTitle(quality: quality)).tag(quality)
                         }
                     }
                     Picker("移动网络播放音质", selection: $settings.cellularAudioQuality) {
-                        ForEach(AudioQuality.allCases, id: \.self) { quality in
+                        ForEach(AudioQuality.playbackChoices, id: \.self) { quality in
                             Text(AudioQualityOption.unifiedTitle(quality: quality)).tag(quality)
                         }
                     }

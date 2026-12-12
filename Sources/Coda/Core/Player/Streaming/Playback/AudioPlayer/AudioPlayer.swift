@@ -139,6 +139,8 @@ open class AudioPlayer {
 
     /// Keeps track of the player's state before being paused.
     private var stateBeforePaused: InternalState = .initial
+    private var pauseGeneration: UInt64 = 0
+    private var isPendingPause = false
 
     /// The underlying `AVAudioEngine` object
     private let audioEngine: AVAudioEngine
@@ -271,6 +273,8 @@ open class AudioPlayer {
 
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
+            isPendingPause = false
+            pauseGeneration &+= 1
             clearQueue()
             entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             playerContext.setInternalState(to: .pendingNext)
@@ -394,13 +398,62 @@ open class AudioPlayer {
         }
     }
 
+    func setRenderGain(_ gain: Float, rampDuration: TimeInterval = 0) {
+        playerRenderProcessor.setGain(gain, rampDuration: rampDuration)
+    }
+
+    public func fadeOutAndStop(clearQueue: Bool = true, duration: TimeInterval = 0.015) {
+        var shouldFade = false
+        serializationQueue.sync {
+            isPendingPause = false
+            pauseGeneration &+= 1
+            shouldFade = duration > 0 && playerContext.internalState == .playing && isEngineRunning
+        }
+        guard shouldFade else {
+            stop(clearQueue: clearQueue)
+            return
+        }
+
+        var didFinish = false
+        let finishStop = {
+            self.serializationQueue.async {
+                guard !didFinish else { return }
+                didFinish = true
+                self.stopEngine(reason: .userAction)
+                self.checkRenderWaitingAndNotifyIfNeeded()
+                self.sourceQueue.async {
+                    self.playerContext.audioReadingEntry?.delegate = nil
+                    self.playerContext.audioReadingEntry?.close()
+                    if let playingEntry = self.playerContext.audioPlayingEntry {
+                        self.processFinishPlaying(entry: playingEntry, with: nil)
+                    }
+                    if clearQueue {
+                        self.clearQueue()
+                    }
+                    self.playerContext.entriesLock.lock()
+                    self.playerContext.audioReadingEntry = nil
+                    self.playerContext.audioPlayingEntry = nil
+                    self.playerContext.entriesLock.unlock()
+                    self.processSource()
+                }
+            }
+        }
+
+        playerRenderProcessor.setGain(0, rampDuration: duration, completion: finishStop)
+        serializationQueue.asyncAfter(deadline: .now() + .milliseconds(60), execute: finishStop)
+    }
+
     /// Stops the audio playback
     public func stop(clearQueue: Bool = true) {
-        guard playerContext.internalState != .stopped else { return }
-
+        var didStop = false
         serializationQueue.sync {
+            isPendingPause = false
+            pauseGeneration &+= 1
+            guard playerContext.internalState != .stopped else { return }
             stopEngine(reason: .userAction)
+            didStop = true
         }
+        guard didStop else { return }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
@@ -424,12 +477,41 @@ open class AudioPlayer {
 
     /// Pauses the audio playback
     public func pause() {
-        if playerContext.internalState != .paused, playerContext.internalState.contains(.running) {
-            stateBeforePaused = playerContext.internalState
-            playerContext.setInternalState(to: .paused)
-            serializationQueue.sync {
-                pauseEngine()
+        var didPauseImmediately = false
+        serializationQueue.sync {
+            guard playerContext.internalState != .paused,
+                  !isPendingPause,
+                  playerContext.internalState.contains(.running) else {
+                return
             }
+            if !isEngineRunning || playerContext.internalState != .playing {
+                stateBeforePaused = playerContext.internalState
+                playerContext.setInternalState(to: .paused)
+                pauseEngine()
+                didPauseImmediately = true
+            } else {
+                stateBeforePaused = playerContext.internalState
+                isPendingPause = true
+                pauseGeneration &+= 1
+                let gen = pauseGeneration
+                let finishPause = { [weak self] in
+                    guard let self else { return }
+                    self.serializationQueue.async {
+                        guard self.isPendingPause, self.pauseGeneration == gen else { return }
+                        self.isPendingPause = false
+                        self.playerContext.setInternalState(to: .paused)
+                        self.pauseEngine()
+                        self.playerContext.audioPlayingEntry?.suspend()
+                        self.sourceQueue.async { [weak self] in
+                            self?.processSource()
+                        }
+                    }
+                }
+                playerRenderProcessor.setGain(0, rampDuration: 0.015, completion: finishPause)
+                serializationQueue.asyncAfter(deadline: .now() + .milliseconds(60), execute: finishPause)
+            }
+        }
+        if didPauseImmediately {
             playerContext.audioPlayingEntry?.suspend()
             sourceQueue.async { [weak self] in
                 self?.processSource()
@@ -439,8 +521,15 @@ open class AudioPlayer {
 
     /// Resumes the audio playback, if previous paused
     public func resume() {
-        guard playerContext.internalState == .paused else { return }
+        var shouldProcessSource = false
         serializationQueue.sync {
+            if isPendingPause {
+                isPendingPause = false
+                pauseGeneration &+= 1
+                playerRenderProcessor.setGain(1, rampDuration: 0.012)
+                return
+            }
+            guard playerContext.internalState == .paused else { return }
             do {
                 #if os(iOS)
                 // A suspended app may have lost its session while paused.
@@ -459,9 +548,14 @@ open class AudioPlayer {
                 }
                 playingEntry.resume()
             }
+            playerRenderProcessor.setGain(0, rampDuration: 0)
+            playerRenderProcessor.setGain(1, rampDuration: 0.012)
             startPlayer(resetBuffers: false)
+            shouldProcessSource = true
         }
-        sourceQueue.async { [weak self] in self?.processSource() }
+        if shouldProcessSource {
+            sourceQueue.async { [weak self] in self?.processSource() }
+        }
     }
 
     /// Seeks the audio to the specified time.

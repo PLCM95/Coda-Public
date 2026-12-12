@@ -69,7 +69,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         get { outputVolume }
         set {
             outputVolume = newValue
-            if isReady { player?.volume = newValue }
+            player?.volume = newValue
         }
     }
 
@@ -93,7 +93,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             outputFormat: format, httpDataSink: httpDataSink, cachedChunkReader: cachedChunkReader)
         self.player = player
         channelCount = format?.channelCount ?? 2
-        player.volume = 0
+        player.volume = outputVolume
+        player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
         if let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
@@ -133,7 +134,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         seekLoadingTask = nil
         isSeeking = true
         finishedPosition = nil
-        player.volume = 0
+        player.setRenderGain(0, rampDuration: 0.010)
         if player.state == .stopped, let source {
             transition(to: .loading)
             initialSeek = max(seconds, 0)
@@ -154,7 +155,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         finishedPosition = nil
         currentEntryID = nil
         player?.delegate = nil
-        player?.stop()
+        player?.fadeOutAndStop()
         player = nil
         initialSeek = nil
         isSeeking = false
@@ -190,8 +191,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             seekLoadingTask = nil
             let completedSeek = isSeeking
             isSeeking = false
-            if !wantsPlayback { player.pause() }
             player.volume = outputVolume
+            if wantsPlayback {
+                player.setRenderGain(1, rampDuration: 0.012)
+            } else {
+                player.pause()
+            }
             transition(to: wantsPlayback ? .playing : .paused)
             loadContinuation?.resume(returning: true)
             loadContinuation = nil
