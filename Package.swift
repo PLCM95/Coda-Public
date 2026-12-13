@@ -50,20 +50,18 @@ let package = Package(
             name: "CodaCore",
             dependencies: [
                 .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
-                .target(name: "CodaObjC", condition: .when(platforms: [.macOS])),
             ],
             path: "Sources/Coda",
             exclude: ["Resources"],
-            resources: [.copy("Features/Home/QishuiModeIcons"), .copy("Core/API/QishuiVerificationAssets")],
+            resources: [
+                .copy("Features/Home/QishuiModeIcons"),
+                // BeatNet, precompiled with `xcrun coremlcompiler compile` from
+                // MeloX's BeatNetBDA.mlpackage (CC BY 4.0, ThirdPartyNotices/BeatNet.md).
+                .copy("Core/Player/AutoMix/BeatNet"),
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
             ]
-        ),
-        // Objective-C exception catching for the playback engine (macOS only):
-        // AVFAudio reports some failures as NSExceptions Swift cannot catch.
-        .target(
-            name: "CodaObjC",
-            path: "Sources/CodaObjC"
         ),
         .executableTarget(
             name: "CodaLauncher",
@@ -82,10 +80,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CodaCoreTests",
-            dependencies: [
-                "CodaCore",
-                .target(name: "CodaObjC", condition: .when(platforms: [.macOS])),
-            ],
+            dependencies: ["CodaCore"],
             path: "Tests/CodaCoreTests",
             resources: [.copy("Fixtures")],
             swiftSettings: [

@@ -266,6 +266,7 @@ final class DownloadManager: ObservableObject {
             // Existing completed files recover a crash between importing audio
             // and saving a complete job. No second download is necessary.
             await reconcileCompletedAssets()
+            await publishCompletedAssets()
             try? await store.removeUnretained(keeping: storageAssetIDs)
             for job in catalog.jobs {
                 guard let token = job.token, let receivedBytes = received[token],
@@ -332,6 +333,9 @@ final class DownloadManager: ObservableObject {
     @discardableResult
     func enqueue(tracks: [Track], owner: String, name: String?, quality: String, allowsMetered: Bool,
                  pin: CustomSourcePin? = nil, preferOfficial: Bool = false) async -> Bool {
+        RunLog.info(.download, tracks.count == 1
+                    ? "添加下载 \(PlaybackDiagnostics.name(tracks[0]))，音质 \(quality)\(allowsMetered ? "，允许蜂窝网络" : "")"
+                    : "添加下载 \(tracks.count) 首（\(owner.split(separator: ":").first ?? "")），音质 \(quality)\(allowsMetered ? "，允许蜂窝网络" : "")")
         if !preferOfficial {
             guard await requiresCustomSource() else {
                 errorMessage = CustomSourceDownload.Failure.noSource.localizedDescription
@@ -344,10 +348,15 @@ final class DownloadManager: ObservableObject {
             catalog.collections.removeAll { $0.id == owner }
             catalog.collections.append(.init(id: owner, name: name, tracks: tracks, savedAt: Date()))
         }
+        var existingIndexByTrack: [Int: Int] = [:]
+        existingIndexByTrack.reserveCapacity(catalog.jobs.count)
+        for (idx, job) in catalog.jobs.enumerated() where job.quality == quality {
+            if existingIndexByTrack[job.track.id] == nil { existingIndexByTrack[job.track.id] = idx }
+        }
         var seen: Set<Int> = []
         var resumableIDs: Set<UUID> = []
         for track in tracks where seen.insert(track.id).inserted {
-            if let i = catalog.jobs.firstIndex(where: { $0.track.id == track.id && $0.quality == quality }) {
+            if let i = existingIndexByTrack[track.id] {
                 catalog.jobs[i].owners.insert(owner)
                 if let pin, catalog.jobs[i].pin != pin, catalog.jobs[i].status != .complete {
                     // Another source was picked: the old address and its bytes no longer apply.
@@ -406,7 +415,7 @@ final class DownloadManager: ObservableObject {
 
     private func requiresCustomSource() async -> Bool {
         guard checksCustomSource else { return true }
-        return await CustomUnblockSource().isAvailable()
+        return await CustomAudioSource().isAvailable()
     }
 
     func pause(_ id: UUID) async {
@@ -420,6 +429,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func pauseJobs(_ ids: Set<UUID>) async {
+        if !ids.isEmpty { RunLog.info(.download, "暂停下载 \(ids.count) 项") }
         var paused: [(job: DownloadJob, stamp: UUID)] = []
         for i in catalog.jobs.indices where ids.contains(catalog.jobs[i].id) {
             let job = catalog.jobs[i]
@@ -460,6 +470,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func resumeJobs(_ ids: Set<UUID>, allowsMetered: Bool? = nil, restartingActive: Bool = false) async {
+        if !ids.isEmpty, !restartingActive { RunLog.info(.download, "继续下载 \(ids.count) 项") }
         var resumed: [DownloadJob] = []
         for i in catalog.jobs.indices where ids.contains(catalog.jobs[i].id) {
             let job = catalog.jobs[i]
@@ -511,6 +522,11 @@ final class DownloadManager: ObservableObject {
 
     @discardableResult
     private func cancelJobs(_ ids: Set<UUID>, owner: String? = nil, deletingTracks: Set<Int> = []) async -> Bool {
+        if !deletingTracks.isEmpty {
+            RunLog.info(.download, "删除已下载歌曲 \(deletingTracks.count) 首")
+        } else if !ids.isEmpty {
+            RunLog.info(.download, "取消下载 \(ids.count) 项")
+        }
         var cancelled: [DownloadJob] = []
         var changed = false
         // Invalidate every selected attempt before yielding so completion and
@@ -619,6 +635,8 @@ final class DownloadManager: ObservableObject {
     func setNetwork(_ value: DownloadNetworkState) {
         network = value
         let metered = value.connected && (value.expensive || value.constrained)
+        // Offline says nothing about which slider applies; keep the last one.
+        if value.connected { SettingsManager.shared.updateNetwork(metered: metered) }
         // Transfers approved for cellular after their Wi-Fi-only request started
         // would stall here; rebuild them with the approved policy.
         let widened = Set(catalog.jobs.filter {
@@ -848,12 +866,11 @@ final class DownloadManager: ObservableObject {
             try? await persist()
             guard current(job) else { transport.acknowledge(receipt); return }
             do {
-                let preferredName = Self.downloadBaseName(for: job.track)
                 let tagMetadata = checksCustomSource ? await prepareTagMetadata(for: job.track, jobID: job.id) : nil
                 try await store.importDownload(
                     at: transport.inbox.appendingPathComponent(receipt.fileName),
                     descriptor: descriptor,
-                    preferredBaseName: preferredName,
+                    name: Self.fileName(for: job.track),
                     tagMetadata: tagMetadata
                 )
                 if current(job) { await complete(job: job, descriptor: descriptor) }
@@ -907,6 +924,7 @@ final class DownloadManager: ObservableObject {
             catalog.jobs[i].receivedBytes = descriptor.byteCount
             catalog.jobs[i].expectedBytes = descriptor.byteCount
             catalog.jobs[i].status = .complete
+            RunLog.info(.download, "下载完成 \(PlaybackDiagnostics.name(job.track))，\(ByteCountFormatter.string(fromByteCount: descriptor.byteCount, countStyle: .file))")
             cancelNetworkRetry(job.id)
             catalog.jobs[i].errorMessage = nil
             publish()
@@ -950,6 +968,11 @@ final class DownloadManager: ObservableObject {
             && (!network.permits(catalog.jobs[i]) || retries < delays.count)
         catalog.jobs[i].status = waitsForNetwork ? .waitingNetwork : ((error as? OfflineAudioError) == .unavailable ? .unavailable : .failed)
         catalog.jobs[i].errorMessage = waitsForNetwork ? nil : Self.message(for: error)
+        if waitsForNetwork {
+            RunLog.warning(.download, "下载 \(job.track.id) 等待网络（第 \(retries + 1) 次）：\(Self.message(for: error))")
+        } else {
+            RunLog.error(.download, "下载失败 \(PlaybackDiagnostics.name(job.track))：\(Self.message(for: error))")
+        }
         catalog.jobs[i].attempt = nil
         if workers[job.id]?.attempt == job.attempt { workers[job.id] = nil }
         if waitsForNetwork, network.permits(catalog.jobs[i]) {
@@ -1013,8 +1036,8 @@ final class DownloadManager: ObservableObject {
             return withCode(String(localized: "音源拒绝了下载请求，请重试"), errorCode(rejected))
         }
         if let failure = error as? CustomSourceDownload.Failure { return failure.localizedDescription }
-        if let miss = error as? UnblockMiss { return miss.localizedDescription }
-        if error is CustomUnblockSource.Failure || error is UnblockResolver.TimeoutError {
+        if let miss = error as? AudioSourceMiss { return miss.localizedDescription }
+        if error is CustomAudioSource.Failure || error is AudioSourceResolver.TimeoutError {
             return String(localized: "自定义音源未能提供此歌曲：\(error.localizedDescription)")
         }
         let code = (error as NSError).code
@@ -1113,6 +1136,33 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    /// `歌手 - 歌名`, the song's name in the Files app.
+    static func fileName(for track: Track) -> String {
+        let artists = track.artists.map(\.name).filter { !$0.isEmpty }.joined(separator: ", ")
+        return artists.isEmpty ? track.name : "\(artists) - \(track.name)"
+    }
+
+    /// Songs downloaded by earlier builds move into the folder the Files app
+    /// shows, once; the folder is made even before the first download so
+    /// Coda appears there.
+    private func publishCompletedAssets() async {
+        guard let folder = store.publicDirectory else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var moved = 0
+        for job in catalog.jobs where job.status == .complete {
+            guard let assetID = job.assetID else { continue }
+            do {
+                if try await store.record(id: assetID)?.fileName == nil {
+                    try await store.publish(id: assetID, name: Self.fileName(for: job.track))
+                    if try await store.record(id: assetID)?.fileName != nil { moved += 1 }
+                }
+            } catch {
+                RunLog.warning(.download, "无法将 \(PlaybackDiagnostics.name(job.track)) 移到“文件”中的下载文件夹：\(Self.errorCode(error))")
+            }
+        }
+        if moved > 0 { RunLog.info(.download, "已将 \(moved) 首已下载歌曲移到“文件”中的下载文件夹") }
+    }
+
     private func fetchMetadata(_ job: DownloadJob) {
         guard !job.owners.isEmpty, network.permits(job), displayWorkers[job.id] == nil else { return }
         let workerID = UUID()
@@ -1186,6 +1236,11 @@ final class DownloadManager: ObservableObject {
             if catalog.jobs[i].metadataPending { fetchMetadata(catalog.jobs[i]) }
         }
         if changed { publish(); try? await persist() }
+        // Downloads made before lyrics were kept with them look for them once.
+        for job in catalog.jobs where job.status == .complete && !job.metadataPending && !job.owners.isEmpty {
+            guard libraryScanID == requestID, !Task.isCancelled else { return }
+            if !(await metadata.hasLyrics(trackID: job.track.id, scope: scope)) { fetchMetadata(job) }
+        }
         await pruneCollections()
         await refreshCachedTracks()
         // Metadata outlives audio only for downloads on their way and for the
@@ -1202,12 +1257,8 @@ final class DownloadManager: ObservableObject {
     }
 
     static func platformCachedTrackIDs() async -> Set<Int> {
-        #if os(macOS)
-        return await EngineAudioCache.shared.cachedTrackIDs()
-        #else
         guard SettingsManager.shared.enableAudioCache else { return [] }
         return (try? await AudioCache.shared.cachedTrackIDs()) ?? []
-        #endif
     }
 
     nonisolated private static func precedes(_ lhs: OfflineLibraryTrack, _ rhs: OfflineLibraryTrack) -> Bool {
@@ -1619,7 +1670,8 @@ final class DownloadManager: ObservableObject {
         let monitor = NWPathMonitor()
         let queue = DispatchQueue(label: "wow.caicai.coda.download-network")
         monitor.pathUpdateHandler = { [weak self] path in
-            let value = DownloadNetworkState(connected: Self.isPathConnected(path), expensive: path.isExpensive, constrained: path.isConstrained)
+            let value = DownloadNetworkState(connected: Self.isPathConnected(path), expensive: Self.isCellular(path),
+                                             constrained: path.isConstrained)
             Task { @MainActor in self?.setNetwork(value) }
         }
         monitor.start(queue: queue)
@@ -1629,6 +1681,15 @@ final class DownloadManager: ObservableObject {
             setNetwork(value)
         }
         self.monitor = monitor
+    }
+
+    /// Cellular or a personal hotspot. A VPN tunnel can hide both from
+    /// `isExpensive`, so the physical interface it runs over decides too.
+    nonisolated private static func isCellular(_ path: NWPath) -> Bool {
+        if path.isExpensive || path.usesInterfaceType(.cellular) { return true }
+        guard path.usesInterfaceType(.other) else { return false }
+        let physical = path.availableInterfaces.first { $0.type != .other && $0.type != .loopback }
+        return physical?.type == .cellular
     }
 
     private func current(_ job: DownloadJob) -> Bool {

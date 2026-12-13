@@ -1,4 +1,3 @@
-#if os(iOS) || CODA_STREAMING_TESTS
 import Foundation
 
 public struct CachedAudioSlice: Sendable {
@@ -142,4 +141,3 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         completion(result)
     }
 }
-#endif

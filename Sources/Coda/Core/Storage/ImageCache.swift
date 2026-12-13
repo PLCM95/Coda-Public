@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import SwiftUI
 
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
@@ -18,6 +19,9 @@ actor ImageCache {
     private let maximumDiskBytes: Int64
     private nonisolated let now: @Sendable () -> Date
     private var diskBytes: Int64?
+    /// Tracks filenames currently present on disk once scanned so misses skip
+    /// redundant open()/stat() syscalls (especially 14-size variant probes).
+    private nonisolated let diskKeys = OSAllocatedUnfairLock<Set<String>?>(initialState: nil)
     nonisolated let directory: URL
     private let session: URLSession
     private let offlineArtwork: @Sendable (URL) async -> Data?
@@ -40,18 +44,20 @@ actor ImageCache {
         self.maximumDiskBytes = max(0, maximumDiskBytes)
         self.now = now
         #if os(macOS)
-        // Small decoded covers for a large playlist can fit within the byte
-        // budget; avoid evicting them after scrolling only a few hundred songs.
+        // Keep covers across an aggregated multi-platform recommendation page
+        // and large playlists resident so scrolling back and forth never thrashes disk/decode.
         memory.countLimit = 2_000
+        memory.totalCostLimit = 192 * 1024 * 1024
         #else
         memory.countLimit = 300
-        #endif
         memory.totalCostLimit = 64 * 1024 * 1024
+        #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
-        await OfflineMetadataStore.shared.artwork(url: url, scope: DownloadManager.scope)
+        let scope = await MainActor.run { DownloadManager.scope }
+        return OfflineMetadataStore.shared.cachedArtworkData(url: url, scope: scope)
     }
 
     /// Surface local pixels before waiting for a larger version. The returned
@@ -83,16 +89,12 @@ actor ImageCache {
             }
             // Probe other sizes once per load; a failed network request can
             // reuse this decoded preview instead of repeating the disk probes.
-            let preview: PlatformImage?
-            if let existing = resident?.image ?? exact {
-                preview = existing
-            } else {
-                preview = await cachedVariant(for: url)
-            }
+            var preview = resident?.image ?? exact
+            if preview == nil { preview = await cachedVariant(for: url) }
             if inflight[key]?.generation == requestGeneration { inflight[key]?.preview = preview }
             if let onCachedImage, let preview { await onCachedImage(preview) }
-            let offlineData = await offlineArtwork(sourceURL)
-            let offline: PlatformImage? = if let offlineData { await Self.decodeAsync(offlineData, for: url) } else { nil }
+            var offline: PlatformImage?
+            if let data = await offlineArtwork(sourceURL) { offline = await Self.decoded(data, for: url) }
             if exact == nil, resident == nil, let offline {
                 if Self.thumbnailLimit(for: url).map({ Self.longestPixelDimension(offline) >= $0 }) ?? true {
                     store(offline, url: url, fetchedAt: now(), generation: requestGeneration)
@@ -108,7 +110,7 @@ actor ImageCache {
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
             guard let (data, response) = try? await session.data(for: request),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                  let image = await Self.decodeAsync(data, for: url) else { return stale }
+                  let image = await Self.decoded(data, for: url) else { return stale }
             if generation == requestGeneration {
                 write(data, to: fileURL)
                 store(image, url: url, fetchedAt: now(), generation: requestGeneration)
@@ -130,9 +132,13 @@ actor ImageCache {
             guard let onCachedImage, let composed = Self.likedPlaylistCover(preview) else { return }
             onCachedImage(composed)
         }
-        guard let source, let composed = Self.likedPlaylistCover(source) else { return nil }
+        guard let source, let composed = await Self.composedLikedPlaylistCover(source) else { return nil }
         store(composed, url: url, fetchedAt: now(), generation: requestGeneration)
         return composed
+    }
+
+    @concurrent private nonisolated static func composedLikedPlaylistCover(_ image: PlatformImage) async -> PlatformImage? {
+        likedPlaylistCover(image)
     }
 
     /// NetEase-style 「我喜欢」 artwork: the first song's cover, lightly dimmed,
@@ -202,11 +208,14 @@ actor ImageCache {
             try data.write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
             touch(url)
+            let name = url.lastPathComponent
+            diskKeys.withLock { $0?.insert(name) }
             if let diskBytes { self.diskBytes = diskBytes - Int64(oldSize) + Int64(data.count) }
             if diskBytes.map({ $0 > maximumDiskBytes }) ?? true { try trimDisk() }
         } catch {
             // A failed disk write must not prevent displaying the fetched image.
             diskBytes = nil
+            diskKeys.withLock { $0 = nil }
         }
     }
 
@@ -218,27 +227,28 @@ actor ImageCache {
             guard values.isRegularFile == true else { return nil }
             return (url, Int64(values.fileSize ?? 0), values.contentAccessDate ?? values.contentModificationDate ?? .distantPast)
         }
+        var keys = Set<String>(minimumCapacity: entries.count)
+        for (url, _, _) in entries { keys.insert(url.lastPathComponent) }
         var bytes = entries.reduce(Int64(0)) { $0 + $1.1 }
         for (url, size, _) in entries.sorted(by: { $0.2 < $1.2 }) where bytes > maximumDiskBytes {
             try FileManager.default.removeItem(at: url)
+            keys.remove(url.lastPathComponent)
             bytes -= size
         }
         diskBytes = bytes
+        diskKeys.withLock { $0 = keys }
     }
 
-    private nonisolated static func decodeAsync(_ data: Data, for url: URL) async -> PlatformImage? {
-        await Task.detached(priority: .userInitiated) {
-            Self.decode(data, for: url)
-        }.value
+    /// Disk reads and decoding run off the actor: one large cover must not
+    /// queue every other row's lookup, write and inflight bookkeeping behind it.
+    @concurrent private nonisolated func diskImage(for key: String, requestedURL: URL) async -> PlatformImage? {
+        if let known = diskKeys.withLock({ $0 }), !known.contains(key) { return nil }
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(key)) else { return nil }
+        return Self.decode(data, for: requestedURL)
     }
 
-    private func diskImage(for key: String, requestedURL: URL) async -> PlatformImage? {
-        let fileURL = directory.appendingPathComponent(key)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
-        return await Task.detached(priority: .userInitiated) {
-            guard let data = try? Data(contentsOf: fileURL) else { return nil }
-            return Self.decode(data, for: requestedURL)
-        }.value
+    @concurrent private nonisolated static func decoded(_ data: Data, for url: URL) async -> PlatformImage? {
+        decode(data, for: url)
     }
 
     private static func longestPixelDimension(_ image: PlatformImage) -> Int {
@@ -322,18 +332,17 @@ actor ImageCache {
         #endif
     }
 
-    private func cachedVariant(for url: URL) async -> PlatformImage? {
-        let sourceURL = url.imageSourceURL
-        guard var components = URLComponents(url: sourceURL, resolvingAgainstBaseURL: false) else { return nil }
+    @concurrent private nonisolated func cachedVariant(for url: URL) async -> PlatformImage? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         let host = components.host?.lowercased() ?? ""
         if String.isQQImageHost(host) {
-            let pattern = #"(T00[12])(?:R\d+x\d+)?(M000)"#
+            let pattern = String.qqPhotoPattern
             guard components.path.range(of: pattern, options: .regularExpression) != nil else { return nil }
             let originalPath = components.path
             for tier in [nil] + String.qqImageTiers.reversed().map(Optional.some) {
                 let replacement = tier.map { "$1R\($0)x\($0)$2" } ?? "$1$2"
                 components.path = originalPath.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
-                guard let candidate = components.url, candidate != sourceURL else { continue }
+                guard let candidate = components.url, candidate != url else { continue }
                 if let entry = memory.object(forKey: candidate.absoluteString as NSString),
                    let preview = Self.preview(entry.image, for: url) { return preview }
                 let key = Self.cacheKey(for: candidate)
@@ -372,6 +381,7 @@ actor ImageCache {
     func clear() throws {
         generation += 1
         diskBytes = 0
+        diskKeys.withLock { $0 = [] }
         memory.removeAllObjects()
         if FileManager.default.fileExists(atPath: directory.path) {
             let info = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -476,18 +486,22 @@ struct CachedAsyncImage<Placeholder: View>: View {
     }
 }
 
-extension CachedAsyncImage where Placeholder == AnyView {
+struct DefaultCachedImagePlaceholder: View {
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.quaternary.opacity(0.5))
+            Image(systemName: "music.note")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(.quaternary)
+        }
+    }
+}
+
+extension CachedAsyncImage where Placeholder == DefaultCachedImagePlaceholder {
     /// Default placeholder: a quiet neutral fill with a music note.
     init(url: URL?, animated: Bool = true) {
         self.init(url: url, animated: animated) {
-            AnyView(
-                ZStack {
-                    Rectangle().fill(.quaternary.opacity(0.5))
-                    Image(systemName: "music.note")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(.quaternary)
-                }
-            )
+            DefaultCachedImagePlaceholder()
         }
     }
 }

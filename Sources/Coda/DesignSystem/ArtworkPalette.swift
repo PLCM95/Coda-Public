@@ -14,43 +14,38 @@ struct ArtworkColors: Equatable {
 }
 
 enum ArtworkPalette {
-    private static var cache: [String: ArtworkColors] = [:]
-    private static var cacheOrder: [String] = []
+    private final class Box: NSObject {
+        let colors: ArtworkColors
+        init(_ colors: ArtworkColors) { self.colors = colors }
+    }
+
+    private nonisolated(unsafe) static let cache: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 256
+        return cache
+    }()
 
     @MainActor
     static func extract(from image: PlatformImage, cacheKey: String) -> ArtworkColors {
-        if let cached = cache[cacheKey] {
-            return cached
+        if let cached = cache.object(forKey: cacheKey as NSString) {
+            return cached.colors
         }
         let colors = compute(from: image.cgImageRef)
-        store(colors, forKey: cacheKey)
+        cache.setObject(Box(colors), forKey: cacheKey as NSString)
         return colors
     }
 
     @MainActor
     static func extractAsync(from image: PlatformImage, cacheKey: String) async -> ArtworkColors {
-        if let cached = cache[cacheKey] {
-            return cached
+        if let cached = cache.object(forKey: cacheKey as NSString) {
+            return cached.colors
         }
         guard let cgImage = image.cgImageRef else { return .fallback }
         let colors = await Task.detached(priority: .utility) {
             Self.compute(from: cgImage)
         }.value
-        store(colors, forKey: cacheKey)
+        cache.setObject(Box(colors), forKey: cacheKey as NSString)
         return colors
-    }
-
-    @MainActor
-    private static func store(_ colors: ArtworkColors, forKey key: String) {
-        if cache[key] == nil {
-            if cacheOrder.count >= 256 {
-                let evicted = cacheOrder.prefix(64)
-                for oldKey in evicted { cache.removeValue(forKey: oldKey) }
-                cacheOrder.removeFirst(evicted.count)
-            }
-            cacheOrder.append(key)
-        }
-        cache[key] = colors
     }
 
     private nonisolated static func compute(from cgImage: CGImage?) -> ArtworkColors {

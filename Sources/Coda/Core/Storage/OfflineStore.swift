@@ -4,21 +4,13 @@ import Foundation
 /// file arrives whole from a finished transfer, is verified in a staging
 /// directory and only then becomes playable.
 actor OfflineStore {
-    static let shared: OfflineStore = {
-        let base = CodaPaths.applicationSupport.appendingPathComponent("Offline", isDirectory: true)
-        #if os(iOS)
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-        let publicDir = documents?.appendingPathComponent("下载", isDirectory: true)
-        return OfflineStore(directory: base, publicDownloadsDirectory: publicDir)
-        #else
-        return OfflineStore(directory: base)
-        #endif
-    }()
+    static let shared = OfflineStore(directory: CodaPaths.applicationSupport.appendingPathComponent("Offline", isDirectory: true),
+                                     publicDirectory: CodaPaths.publicDownloads)
 
     nonisolated let directory: URL
-    /// When set (iOS), verified downloads are stored here under `歌手 - 歌名.<ext>`
-    /// so they appear directly in the Files app (`我的 iPhone › Coda › 下载`).
-    nonisolated let publicDownloadsDirectory: URL?
+    /// Verified songs go here under readable names when set; the index,
+    /// staging files and everything else stay in `directory`.
+    nonisolated let publicDirectory: URL?
     private let minimumFreeBytes: Int64
     private var database: OfflineAudioDatabase?
     /// Assets whose file is being moved into place, so two transfers of the
@@ -30,7 +22,7 @@ actor OfflineStore {
     private let validateAudio: @Sendable (URL, OfflineAudioDescriptor) async throws -> Void
     private let freeSpace: @Sendable (URL) throws -> Int64
 
-    init(directory: URL, publicDownloadsDirectory: URL? = nil, minimumFreeBytes: Int64? = nil,
+    init(directory: URL, publicDirectory: URL? = nil, minimumFreeBytes: Int64? = nil,
          validateAudio: @escaping @Sendable (URL, OfflineAudioDescriptor) async throws -> Void = { url, descriptor in
              try await Task.detached(priority: .utility) { try OfflineAudioValidator.validate(url: url, descriptor: descriptor) }.value
          },
@@ -40,7 +32,7 @@ actor OfflineStore {
              return free.int64Value
          }) {
         self.directory = directory
-        self.publicDownloadsDirectory = publicDownloadsDirectory
+        self.publicDirectory = publicDirectory
         self.validateAudio = validateAudio
         self.freeSpace = freeSpace
         #if os(macOS)
@@ -113,12 +105,7 @@ actor OfflineStore {
 
     /// Background URLSession already owns a whole temporary file. Move it onto
     /// this volume, verify it, embed audio tags/artwork if supplied, then publish it.
-    func importDownload(
-        at url: URL,
-        descriptor: OfflineAudioDescriptor,
-        preferredBaseName: String? = nil,
-        tagMetadata: AudioTagMetadata? = nil
-    ) async throws {
+    func importDownload(at url: URL, descriptor: OfflineAudioDescriptor, name: String? = nil, tagMetadata: AudioTagMetadata? = nil) async throws {
         try descriptor.validate()
         let db = try preparedDatabase()
         let id = descriptor.identity.id
@@ -152,15 +139,21 @@ actor OfflineStore {
         } else {
             record = OfflineAudioRecord(descriptor: descriptor)
         }
-        if let publicDownloadsDirectory, record.fileName == nil {
-            try makeDirectory(publicDownloadsDirectory)
-            record.fileName = uniquePublicFileName(
-                preferredBaseName: preferredBaseName,
-                descriptor: descriptor,
-                excludingID: id,
-                database: db,
-                in: publicDownloadsDirectory
-            )
+        // A file that went missing may have had its name taken since.
+        if record.state == .missing { record.fileName = nil }
+        if record.fileName == nil, let publicDirectory {
+            if let name {
+                record.fileName = try availableFileName(name, format: record.descriptor.identity.format, for: record.id, database: db)
+            } else {
+                try makeDirectory(publicDirectory)
+                record.fileName = uniquePublicFileName(
+                    preferredBaseName: nil,
+                    descriptor: descriptor,
+                    excludingID: id,
+                    database: db,
+                    in: publicDirectory
+                )
+            }
         }
         try makeDirectory(stagingURL(record).deletingLastPathComponent())
         try makeDirectory(audioURL(record).deletingLastPathComponent())
@@ -224,13 +217,18 @@ actor OfflineStore {
         }
     }
 
+    /// - Parameter accepts: which tiers may play, when not every one may;
+    ///   overrides `allowLowerQuality`.
     func acquire(accountScope: String, trackID: Int, preferredQuality: String,
-                 allowLowerQuality: Bool = true) throws -> OfflinePlaybackLease? {
+                 allowLowerQuality: Bool = true,
+                 accepts: (@Sendable (String) -> Bool)? = nil) throws -> OfflinePlaybackLease? {
         let db = try preparedDatabase()
         let records = try playbackRecords(accountScope: accountScope, trackID: trackID, preferredQuality: preferredQuality)
         let qualities = AudioQuality.allCases.map(\.rawValue)
         for candidate in records {
-            if !allowLowerQuality {
+            if let accepts {
+                guard accepts(candidate.descriptor.identity.quality) else { continue }
+            } else if !allowLowerQuality {
                 guard let requested = qualities.firstIndex(of: preferredQuality),
                       let stored = qualities.firstIndex(of: candidate.descriptor.identity.quality), stored >= requested else { continue }
             }
@@ -242,6 +240,26 @@ actor OfflineStore {
             return OfflinePlaybackLease(token: token, descriptor: record.descriptor, url: audioURL(record))
         }
         return nil
+    }
+
+    /// The song's downloaded copies that may play, best tier first, for
+    /// 音源优选. Read only: nothing is checked or leased here.
+    func playableCopies(accountScope: String, trackID: Int) throws -> [OfflineAudioResource] {
+        try playbackRecords(accountScope: accountScope, trackID: trackID, preferredQuality: "")
+            .map { OfflineAudioResource(descriptor: $0.descriptor, url: audioURL($0)) }
+    }
+
+    /// Leases one downloaded copy the user picked, checked like any other.
+    func acquire(id: String) throws -> OfflinePlaybackLease? {
+        let db = try preparedDatabase()
+        guard let candidate = try db.record(id: id), candidate.state == .complete,
+              OfflineAudioIdentity.downloadSources.contains(candidate.descriptor.identity.source),
+              var record = try availableRecord(candidate, database: db) else { return nil }
+        record.lastPlayed = Date()
+        try db.save(record)
+        let token = UUID()
+        leases[token] = record.id
+        return OfflinePlaybackLease(token: token, descriptor: record.descriptor, url: audioURL(record))
     }
 
     private func playbackRecords(accountScope: String, trackID: Int, preferredQuality: String) throws -> [OfflineAudioRecord] {
@@ -293,7 +311,7 @@ actor OfflineStore {
     func retain(id: String, owner: String) throws {
         let db = try preparedDatabase()
         guard !owner.isEmpty, var record = try db.record(id: id), record.state == .complete else { throw OfflineAudioError.unavailable }
-        record.retainedBy.insert(owner)
+        guard record.retainedBy.insert(owner).inserted else { return }
         try db.save(record)
     }
 
@@ -385,6 +403,7 @@ actor OfflineStore {
                 if existing.state != .complete, record.state == .complete, existing.descriptor == adopted.descriptor {
                     try removeFiles(existing)
                     try moveFiles(from: record, to: adopted)
+                    existing.fileName = adopted.fileName
                     existing.state = .complete
                     existing.verifiedModificationDate = adopted.verifiedModificationDate
                     existing.storedByteCount = adopted.storedByteCount
@@ -404,11 +423,61 @@ actor OfflineStore {
 
     private func moveFiles(from source: OfflineAudioRecord, to destination: OfflineAudioRecord) throws {
         for (from, to) in [(audioURL(source), audioURL(destination)), (stagingURL(source), stagingURL(destination))]
-        where FileManager.default.fileExists(atPath: from.path) {
+        where from.standardizedFileURL != to.standardizedFileURL && FileManager.default.fileExists(atPath: from.path) {
             try makeDirectory(to.deletingLastPathComponent())
             if FileManager.default.fileExists(atPath: to.path) { try FileManager.default.removeItem(at: to) }
             try FileManager.default.moveItem(at: from, to: to)
         }
+    }
+
+    /// Moves a song kept in the private store by an earlier build into the
+    /// user-visible folder under a readable name. A song that is playing,
+    /// being verified or already moved is left as it is.
+    func publish(id: String, name: String) throws {
+        guard publicDirectory != nil else { return }
+        let db = try preparedDatabase()
+        guard var record = try db.record(id: id), record.state == .complete, record.fileName == nil,
+              !leases.values.contains(id), !validating.contains(id), !importing.contains(id) else { return }
+        let source = privateAudioURL(record)
+        guard FileManager.default.fileExists(atPath: source.path) else { return }
+        record.fileName = try availableFileName(name, format: record.descriptor.identity.format, for: id, database: db)
+        let destination = audioURL(record)
+        try makeDirectory(destination.deletingLastPathComponent())
+        try FileManager.default.moveItem(at: source, to: destination)
+        do {
+            try protect(destination)
+            try db.save(record)
+        } catch {
+            try? FileManager.default.moveItem(at: destination, to: source)
+            throw error
+        }
+    }
+
+    /// `歌手 - 歌名.flac`, made safe for the file system and unique against
+    /// both the folder and every other song's recorded name.
+    private func availableFileName(_ name: String, format: OfflineAudioFormat, for id: String,
+                                   database db: OfflineAudioDatabase) throws -> String {
+        let base = Self.safeFileName(name)
+        let taken = Set(try db.allRecords().filter { $0.id != id }.compactMap { $0.fileName?.lowercased() })
+        for n in 1...999 {
+            let candidate = (n == 1 ? base : "\(base) (\(n))") + "." + format.rawValue
+            guard !taken.contains(candidate.lowercased()),
+                  let folder = publicDirectory,
+                  !FileManager.default.fileExists(atPath: folder.appendingPathComponent(candidate).path) else { continue }
+            return candidate
+        }
+        return "\(base) \(id.prefix(8)).\(format.rawValue)"
+    }
+
+    static func safeFileName(_ name: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters).union(.newlines)
+        var cleaned = String(String.UnicodeScalarView(name.unicodeScalars.map { forbidden.contains($0) ? "_" : $0 }))
+            .trimmingCharacters(in: .whitespaces)
+        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
+        // Leave room for a counter and the extension within the 255-byte limit.
+        while cleaned.utf8.count > 200 { cleaned.removeLast() }
+        cleaned = cleaned.trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? "Untitled" : cleaned
     }
 
     /// Audio no download owns. Earlier builds kept such files as a playback
@@ -494,10 +563,12 @@ actor OfflineStore {
     }
 
     private func audioURL(_ record: OfflineAudioRecord) -> URL {
-        if let publicDownloadsDirectory, let fileName = record.fileName, !fileName.isEmpty {
-            return publicDownloadsDirectory.appendingPathComponent(fileName)
-        }
-        return directory.appendingPathComponent(record.descriptor.identity.scopeDirectory)
+        if let fileName = record.fileName, let publicDirectory { return publicDirectory.appendingPathComponent(fileName) }
+        return privateAudioURL(record)
+    }
+
+    private func privateAudioURL(_ record: OfflineAudioRecord) -> URL {
+        directory.appendingPathComponent(record.descriptor.identity.scopeDirectory)
             .appendingPathComponent("audio/\(record.id).\(record.descriptor.identity.format.rawValue)")
     }
 
@@ -543,7 +614,9 @@ actor OfflineStore {
     }
 
     private func removeFiles(_ record: OfflineAudioRecord) throws {
-        for url in [stagingURL(record), audioURL(record)] where FileManager.default.fileExists(atPath: url.path) {
+        // The private path too: an earlier build may have left the song there.
+        for url in Set([stagingURL(record), audioURL(record), privateAudioURL(record)])
+        where FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
     }

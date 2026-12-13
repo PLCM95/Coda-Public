@@ -1,4 +1,3 @@
-#if os(iOS)
 import Foundation
 
 @MainActor
@@ -11,6 +10,7 @@ final class StreamingAudioCacheWriter {
 
     static func make(url: URL, track: Track, requestedQuality: String, servedQuality: String?,
                      source: AudioCacheSource, servedBitrate: Int? = nil,
+                     origin: AudioCacheOrigin = AudioCacheOrigin(),
                      onProgress: (@MainActor @Sendable (Double) -> Void)? = nil,
                      onCompleted: (@MainActor @Sendable () -> Void)? = nil) async -> StreamingAudioCacheWriter? {
         let cache = AudioCache.shared
@@ -21,7 +21,7 @@ final class StreamingAudioCacheWriter {
             let ext = CachingAudioResourceLoader.fileExtension(for: url, contentType: nil) ?? "audio"
             let session = try await cache.beginWrite(trackID: track.id, requestedQuality: requestedQuality,
                 servedQuality: servedQuality, source: source, servedBitrate: servedBitrate,
-                fileExtension: ext, maximumSizeMB: limit)
+                origin: origin, fileExtension: ext, maximumSizeMB: limit)
             var box: StreamingAudioCacheWriter?
             do {
                 let file = try StreamingAudioCacheFile(
@@ -99,4 +99,3 @@ final class StreamingAudioCacheWriter {
         }
     }
 }
-#endif

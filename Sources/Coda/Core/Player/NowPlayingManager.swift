@@ -21,16 +21,19 @@ final class NowPlayingManager {
         let center = MPRemoteCommandCenter.shared()
 
         center.playCommand.addTarget { [weak player] _ in
+            PlaybackDiagnostics.note("remote play playing=\(player?.isPlaying == true)")
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             if !player.isPlaying { player.togglePlayPause() }
             return .success
         }
         center.pauseCommand.addTarget { [weak player] _ in
+            PlaybackDiagnostics.note("remote pause playing=\(player?.isPlaying == true)")
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             if player.isPlaying { player.togglePlayPause() }
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak player] _ in
+            PlaybackDiagnostics.note("remote togglePlayPause playing=\(player?.isPlaying == true)")
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             player.togglePlayPause()
             return .success

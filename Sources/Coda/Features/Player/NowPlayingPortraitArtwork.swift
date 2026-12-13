@@ -15,8 +15,10 @@ struct NowPlayingPortraitArtwork: View {
     @State private var bounceScale: CGFloat = 1
 
     var body: some View {
-        Rectangle()
-            .fill(.white.opacity(0.06))
+        // The rectangle sets the (square) bounds; the cover fills it from an
+        // overlay so non-square artwork is center-cropped instead of growing
+        // the view past the frame the parent assigned.
+        Rectangle().fill(.white.opacity(0.06))
             .overlay {
                 if let image {
                     Image(platformImage: image)

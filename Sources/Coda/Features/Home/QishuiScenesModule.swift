@@ -9,7 +9,7 @@ struct QishuiScenesModule: View {
     let scenes: [QishuiListeningScene]
     let isLoading: Bool
     #if os(macOS)
-    @State private var modeIcons: [String: CGImage] = [:]
+    @State private var modeIcons: [String: CGImage] = ListeningModeIcons.cachedThumbnails ?? [:]
     #endif
 
     var body: some View {
@@ -17,7 +17,8 @@ struct QishuiScenesModule: View {
         #if os(macOS)
         QishuiSceneShelf(scenes: shown, isLoading: isLoading, modeIcons: modeIcons)
             .task {
-                let icons = await ListeningModeIcons.thumbnails.value
+                guard modeIcons.isEmpty else { return }
+                let icons = await ListeningModeIcons.loadThumbnails()
                 if !Task.isCancelled { modeIcons = icons }
             }
         #else
@@ -70,7 +71,7 @@ private struct QishuiSceneShelf: View {
         let columns = (scenes.count + Self.rows - 1) / Self.rows
         return HorizontalPagingScrollView(itemCount: columns, resetKey: scenes.first?.id, pageSize: 10,
                                           horizontalInset: Theme.Layout.contentInset,
-                                          spacing: Self.spacing) { visibleCount in
+                                          spacing: Self.spacing, paginatesLocally: false) { visibleCount in
             LazyHStack(alignment: .top, spacing: Self.spacing) {
                 ForEach(0..<visibleCount, id: \.self) { column in
                     VStack(spacing: Self.spacing) {
@@ -109,6 +110,7 @@ private struct QishuiSceneShelf: View {
                           status: status(of: scene)) {
             player.playQishuiScene(scene)
         }
+        .equatable()
     }
 
     private var skeleton: some View {
