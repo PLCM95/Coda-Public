@@ -1008,7 +1008,7 @@ public struct IOSMainWindow: View {
         } else {
             let activeCoverFlow = isPhoneLandscape && PhoneCoverFlow.Page(tab: selectedTab, path: binding(for: selectedTab).wrappedValue) != nil
             tabInterface
-                .environment(\.isMainTabVisible, !activeCoverFlow && !playerChrome.showNowPlaying)
+                .environment(\.isMainTabVisible, !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
                 .overlay {
                     let path = binding(for: selectedTab)
                     Group {
@@ -1115,15 +1115,15 @@ public struct IOSMainWindow: View {
         return TabView(selection: $nativeTab) {
             Tab("推荐", systemImage: "house", value: .home) {
                 tabStack(.home) { HomeView() }
-                    .environment(\.isMainTabVisible, nativeTab == .home && !activeCoverFlow && !playerChrome.showNowPlaying)
+                    .environment(\.isMainTabVisible, nativeTab == .home && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             }
             Tab("探索", systemImage: "safari", value: .explore) {
                 tabStack(.explore) { ExploreView().id(account.sessionRevision) }
-                    .environment(\.isMainTabVisible, nativeTab == .explore && !activeCoverFlow && !playerChrome.showNowPlaying)
+                    .environment(\.isMainTabVisible, nativeTab == .explore && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             }
             Tab(value: .library) {
                 tabStack(.library) { LibraryView(showLogin: $showLogin) }
-                    .environment(\.isMainTabVisible, nativeTab == .library && !activeCoverFlow && !playerChrome.showNowPlaying)
+                    .environment(\.isMainTabVisible, nativeTab == .library && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             } label: {
                 Label {
                     Text("音乐库")
@@ -1134,7 +1134,7 @@ public struct IOSMainWindow: View {
             }
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 tabStack(.search) { SearchView(query: "").id(account.sessionRevision) }
-                    .environment(\.isMainTabVisible, nativeTab == .search && !activeCoverFlow && !playerChrome.showNowPlaying)
+                    .environment(\.isMainTabVisible, nativeTab == .search && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             }
         }
         .tint(Theme.accent)
@@ -1416,7 +1416,7 @@ public struct IOSMainWindow: View {
         let activeCoverFlow = isPhoneLandscape && PhoneCoverFlow.Page(tab: selectedTab, path: binding(for: selectedTab).wrappedValue) != nil
         let side: CGFloat = Self.order(of: tab) < Self.order(of: pagerTab) ? -1 : 1
         content()
-            .environment(\.isMainTabVisible, isShown && leavingTab == nil && !activeCoverFlow && !playerChrome.showNowPlaying)
+            .environment(\.isMainTabVisible, isShown && leavingTab == nil && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             // Pages keep their last rows clear of the landscape bar.
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isPhoneLandscape { Color.clear.frame(height: LandscapeChromeBar.height) }
@@ -1753,6 +1753,7 @@ private struct NativeTabBarVisibility: UIViewRepresentable {
 
     final class Probe: UIView {
         var hidesBar = false
+        var didApplyOnce = false
         private let glassSync = TabAccessoryGlassSync()
 
         override func didMoveToWindow() {

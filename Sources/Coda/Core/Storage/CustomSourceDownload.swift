@@ -38,15 +38,15 @@ enum CustomSourceDownload {
     static func officialResource(track: Track, level: String, accountScope: String) async throws -> OfflineAudioResource {
         guard track.id != 0, track.duration > 0 else { throw OfflineAudioError.unavailable }
         let quality = AudioQuality(rawValue: level) ?? .exhigh
-        guard let data = try await NeteaseAPI.preferredSongURL(id: track.id, quality: quality, alwaysHighest: false) else {
-            throw UnblockMiss.noStream(String(localized: "官方音源未返回可下载地址"))
+        guard let data = try await MusicLibrary.preferredSongURL(id: track.id, quality: quality, alwaysHighest: false) else {
+            throw AudioSourceMiss.noStream(String(localized: "官方音源未返回可下载地址"))
         }
         try Task.checkCancellation()
         if data.freeTrialInfo != nil {
-            throw UnblockMiss.noStream(String(localized: "官方音源仅提供试听片段"))
+            throw AudioSourceMiss.noStream(String(localized: "官方音源仅提供试听片段"))
         }
         guard let rawURL = data.url, let url = track.playbackURL(rawURL) else {
-            throw UnblockMiss.noStream(String(localized: "官方音源未返回可下载地址"))
+            throw AudioSourceMiss.noStream(String(localized: "官方音源未返回可下载地址"))
         }
         let reported = data.level.flatMap(AudioQuality.init(rawValue:))
         return try await resource(track: track, url: url, reported: reported, wanted: quality, accountScope: accountScope)

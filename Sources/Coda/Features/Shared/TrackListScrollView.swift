@@ -575,6 +575,7 @@ struct MusicLibraryHeaderSkeleton: View {
 
 /// Card-based collections retain card geometry while sharing the same shimmer.
 struct MusicLibraryCardLoadingView: View {
+    var circularCover = false
 
     var body: some View {
         CardGrid(compactColumns: circularCover ? 3 : 2) {

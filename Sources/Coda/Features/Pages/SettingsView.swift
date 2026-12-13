@@ -21,6 +21,7 @@ enum SettingsPage: Hashable {
 /// The settings root: account management in place, everything else one level down.
 struct SettingsView: View {
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
+    @ObservedObject private var settings = SettingsManager.shared
     #if os(iOS)
     /// Edit mode for the Form, read by the account cards.
     @State private var editMode: EditMode = .inactive

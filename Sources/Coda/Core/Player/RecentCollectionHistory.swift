@@ -65,7 +65,7 @@ final class RecentCollectionHistory: ObservableObject {
         }
         guard context.id != 0 else { return }
         let resolvedProvider = provider
-            ?? PlatformMusicAPI.shared.provider(ofID: context.id)
+            ?? PlatformCatalogStore.shared.provider(ofID: context.id)
             ?? .netease
         let authoritative = lookupAuthoritativeCover(kind: kind, id: context.id, provider: resolvedProvider)
         if let authoritative {
@@ -124,7 +124,7 @@ final class RecentCollectionHistory: ObservableObject {
         if let known = knownCovers[key], !known.isEmpty { return known }
         switch kind {
         case .playlist:
-            if let cover = PlatformMusicAPI.shared.likedCover(for: id), !cover.isEmpty { return cover }
+            if let cover = PlatformCatalogStore.shared.likedCover(for: id), !cover.isEmpty { return cover }
             if let summary = AccountStore.shared.userPlaylists.first(where: { $0.id == id }),
                let cover = summary.coverURL, !cover.isEmpty { return cover }
             if let summary = AggregateMode.shared.playlists(of: provider).first(where: { $0.id == id }),
@@ -148,15 +148,15 @@ final class RecentCollectionHistory: ObservableObject {
         verifyingIDs.insert(item.id)
         Task { @MainActor [weak self] in
             defer { self?.verifyingIDs.remove(item.id) }
-            let fetched: String? = await MusicProviderContext.scope(item.provider) {
+            let fetched: String? = await MusicProviderContext.scope(item.provider) { () async -> String? in
                 switch item.kind {
                 case .playlist:
-                    if let liked = PlatformMusicAPI.shared.likedCover(for: item.itemID), !liked.isEmpty {
+                    if let liked = PlatformCatalogStore.shared.likedCover(for: item.itemID), !liked.isEmpty {
                         return liked
                     }
-                    return try? await NeteaseAPI.playlistCover(id: item.itemID)
+                    return try? await MusicLibrary.playlistCover(id: item.itemID)
                 case .album:
-                    return (try? await NeteaseAPI.album(id: item.itemID))?.album.picUrl
+                    return (try? await MusicLibrary.album(id: item.itemID))?.album.picUrl
                 }
             }
             guard let self, let fetched, !fetched.isEmpty else { return }

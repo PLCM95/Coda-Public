@@ -503,6 +503,7 @@ struct AccountDetailsView: View {
     @State private var week = true
     /// The period of a platform with its own ranking periods (`PlatformRankingPeriods`).
     @State private var rankPeriod = 2
+    @State private var selectedRankingProvider: MusicProvider?
     @State private var records: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
     @State private var recordError: String?

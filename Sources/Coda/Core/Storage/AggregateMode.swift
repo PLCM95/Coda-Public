@@ -235,7 +235,7 @@ final class AggregateMode: ObservableObject {
                 let uid = Int(userID) ?? 0
                 let playlists = try await MusicLibrary.userPlaylists(uid: uid)
                 guard accepts(ticket, gate, provider, userID) else { return }
-                libraries[provider]?.playlists = playlists.map(PlatformMusicAPI.shared.applyingLikedCover)
+                libraries[provider]?.playlists = playlists.map(PlatformCatalogStore.shared.applyingLikedCover)
                 account.objectWillChange.send()
                 let liked: [Int]
                 if provider == .netease || provider == .qq {

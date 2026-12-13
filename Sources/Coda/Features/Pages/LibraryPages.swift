@@ -121,7 +121,7 @@ private struct RecentsList: View {
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
         #endif
         .environment(\.trackVersions, platforms)
-        .phoneCoverFlow(title: String(localized: "最近播放"), tracks: displayedSongs, isLoading: isLoading && error == nil, cover: nil,
+        .phoneCoverFlow(title: String(localized: "最近播放"), tracks: displayed.map(\.song), isLoading: isLoading && error == nil, cover: nil,
                         source: .none, context: .recents)
         .loadingCrossfade(isLoading && records.isEmpty)
         .musicLibraryArtworkBackground(records.first?.song.album.picUrl)

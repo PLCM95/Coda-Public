@@ -151,6 +151,7 @@ enum AudioFileTagger {
         case .mp3: return .mp3
         case .flac: return .flac
         case .m4a: return .m4a
+        default: throw OfflineAudioError.invalidAudio
         }
     }
 

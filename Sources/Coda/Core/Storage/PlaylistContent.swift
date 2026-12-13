@@ -127,8 +127,8 @@ final class PlaylistContent: ObservableObject {
             let known = Dictionary((tracks + loaded.tracks).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
             loaded.tracks = loaded.trackIds.compactMap { known[$0.id] }
             if loaded.specialType == 5, let firstTrack = loaded.tracks.first {
-                PlatformMusicAPI.shared.rememberLikedCover(id: loaded.id, firstTrack: firstTrack)
-                if let cover = PlatformMusicAPI.shared.likedCover(for: loaded.id) {
+                PlatformCatalogStore.shared.rememberLikedCover(id: loaded.id, firstTrack: firstTrack)
+                if let cover = PlatformCatalogStore.shared.likedCover(for: loaded.id) {
                     loaded.coverImgUrl = cover
                 }
             }

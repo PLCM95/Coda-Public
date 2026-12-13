@@ -494,14 +494,14 @@ actor OfflineStore {
     private func preparedDatabase() throws -> OfflineAudioDatabase {
         if let database { return database }
         try makeDirectory(directory)
-        if let publicDownloadsDirectory {
-            try? makeDirectory(publicDownloadsDirectory)
+        if let publicDirectory {
+            try? makeDirectory(publicDirectory)
         }
         let db = try OfflineAudioDatabase(url: directory.appendingPathComponent("index.sqlite"))
         // Recover interrupted verifications, discard deletion tombstones, and
         // on iOS clear legacy private-directory downloads so Files app storage starts fresh.
         for var record in try db.allRecords() {
-            if publicDownloadsDirectory != nil, record.fileName == nil {
+            if publicDirectory != nil, record.fileName == nil {
                 try removeFiles(record)
                 try db.remove(id: record.id)
                 continue

@@ -2991,7 +2991,7 @@ final class PlayerService: ObservableObject {
         RecentCollectionHistory.shared.record(
             context: context,
             coverURL: fallbackAlbumCover,
-            provider: PlatformMusicAPI.shared.provider(ofID: context.id) ?? sample?.provider
+            provider: PlatformCatalogStore.shared.provider(ofID: context.id) ?? sample?.provider
         )
     }
 

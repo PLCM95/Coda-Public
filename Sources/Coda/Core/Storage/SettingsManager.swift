@@ -368,7 +368,8 @@ final class SettingsManager: ObservableObject {
     }
 
     var preferredPlaybackQuality: AudioQuality {
-        DownloadManager.shared.network.expensive ? cellularAudioQuality : wifiAudioQuality
+        let level = usesCellularQuality ? cellularPlaybackQuality : wifiPlaybackQuality
+        return level.quality ?? .jymaster
     }
 
     /// Kept per device: what fits one device's storage may not fit another's.

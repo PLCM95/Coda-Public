@@ -227,23 +227,21 @@ struct CustomSourcesSection: View {
             } label: {
                 Label("删除", systemImage: "trash")
             }
-        })
+        }
         #if os(iOS)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if !isReordering {
-                Button(role: .destructive) {
-                    presentation.pendingDeletion = source
-                } label: {
-                    Label("删除", systemImage: "trash")
-                }
-                Button {
-                    presentation.renameText = source.name
-                    presentation.pendingRename = source
-                } label: {
-                    Label("重命名", systemImage: "pencil")
-                }
-                .tint(.blue)
+            Button(role: .destructive) {
+                presentation.pendingDeletion = source
+            } label: {
+                Label("删除", systemImage: "trash")
             }
+            Button {
+                presentation.renameText = source.name
+                presentation.pendingRename = source
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            .tint(.blue)
         }
         #endif
     }
@@ -288,6 +286,7 @@ struct CustomSourcesSection: View {
             store.move(fromOffsets: [current], toOffset: target > current ? target + 1 : target)
         }
     }
+    #endif
 
     /// Green when the script loaded and declared platforms, red when it failed,
     /// gray (breathing while loading) when it is off or not loaded yet.

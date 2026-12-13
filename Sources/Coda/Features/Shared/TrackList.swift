@@ -523,12 +523,8 @@ struct TrackRow: View {
                         .foregroundStyle(Theme.accent)
                         .accessibilityLabel(playback.snapshot.isPlaying ? "正在播放" : "已暂停")
                 }
-                if showsLikeButton && account.provider(for: track).supportsFavoriteChanges && account.isLiked(track.id) {
-                    PlayerHeartIcon(liked: true, size: 16)
-                        .frame(width: 22, height: 22)
-                        .allowsHitTesting(false)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("已喜欢")
+                if showsLikeButton {
+                    TrackRowFavoriteIcon(track: track)
                 }
                 moreMenuButton
             } else if showsDuration {
@@ -893,18 +889,10 @@ final class SpectrumBarsView: PlatformView {
         super.layout()
         positionBars()
     }
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        updateRunningState()
-    }
     #else
     override func layoutSubviews() {
         super.layoutSubviews()
         positionBars()
-    }
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        updateRunningState()
     }
     #endif
 
@@ -913,15 +901,6 @@ final class SpectrumBarsView: PlatformView {
             bar.position = CGPoint(
                 x: CGFloat(i) * (Self.barWidth + Self.spacing) + Self.barWidth / 2,
                 y: bounds.midY)
-        }
-    }
-
-    private func updateRunningState() {
-        let shouldRun = animating && window != nil && MainWindowVisibility.shared.isVisible
-        if shouldRun {
-            start()
-        } else {
-            stop()
         }
     }
 

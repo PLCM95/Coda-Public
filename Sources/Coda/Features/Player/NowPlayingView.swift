@@ -144,11 +144,6 @@ struct NowPlayingView: View {
         .task(id: player.currentTrack?.id) {
             await player.loadCurrentLyricsIfNeeded()
         }
-        .task(id: player.showNowPlaying ? player.currentTrack?.id : nil) {
-            guard player.showNowPlaying, let track = player.currentTrack else { return }
-            guard (try? await Task.sleep(for: .seconds(1))) != nil else { return }
-            await PlaybackPlatforms.shared.prepare(track)
-        }
         #endif
         .onAppear {
             if iPadPanel == .comments, let track = player.currentTrack, iPadComments?.trackID != track.id {
@@ -1516,7 +1511,7 @@ private struct NowPlayingTrackInfoRow: View {
                     HStack {
                         favoriteButton(for: track)
                         Spacer()
-                        NowPlayingTrackMoreMenu(track: track, circleBackgroundDiameter: 34, onAddToPlaylist: triggerAddToPlaylist, onOpenDestination: onOpenDestination)
+                        NowPlayingTrackMoreMenu(track: track, compactButtonSize: 34, onOpenDestination: onOpenDestination)
                             .equatable()
                     }
                 }
@@ -1642,7 +1637,7 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             && lhs.showsPlaybackControls == rhs.showsPlaybackControls
             && lhs.showsPlaybackPanels == rhs.showsPlaybackPanels
             && lhs.usesPortraitStyle == rhs.usesPortraitStyle
-            && lhs.circleBackgroundDiameter == rhs.circleBackgroundDiameter
+            && lhs.compactButtonSize == rhs.compactButtonSize
     }
 
     var body: some View {
@@ -1734,9 +1729,6 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             lyricsTimingControls
         }
         TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
-        Divider()
-        PlaybackPlatformMenu(track: track)
-        LyricsSourceMenu()
         Divider()
         if track.album.id != 0 {
             let album = track.album

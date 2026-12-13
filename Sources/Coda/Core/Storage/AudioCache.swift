@@ -236,8 +236,7 @@ actor AudioCache {
     /// meets the goal's tier, or one that was the best every source had for
     /// the same goal or a higher one, within `bestLifetime`.
     func entry(for trackID: Int, goal: QualityRace.Goal, now: Date = Date()) throws -> AudioCacheEntry? {
-        guard let entry = try loadEntry(trackID: trackID),
-              Self.satisfies(entry.metadata, goal: goal, now: now) else { return nil }
+        guard let entry = try entries(for: trackID).first(where: { Self.satisfies($0.metadata, goal: goal, now: now) }) else { return nil }
         try touch(entry.fileURL)
         return entry
     }
@@ -255,7 +254,7 @@ actor AudioCache {
     /// Whether a stream served at `served` would replace the song's cached
     /// copy: never with a worse one. A stream of unknown tier ranks lowest.
     func keeps(trackID: Int, served: String?) throws -> Bool {
-        guard let previous = try loadEntry(trackID: trackID) else { return true }
+        guard let previous = try bestEntry(for: trackID) else { return true }
         return Self.rank(served) >= Self.rank(previous.metadata.servedQuality)
     }
 
@@ -300,7 +299,7 @@ actor AudioCache {
     /// The song's cached copy, for 音源优选 to show; unlike `fallbackEntry`
     /// it does not count as a use.
     func storedEntry(for trackID: Int) throws -> AudioCacheEntry? {
-        try loadEntry(trackID: trackID)
+        try bestEntry(for: trackID)
     }
 
     /// Tracks with a complete cached copy this player may use, for offline
@@ -336,7 +335,7 @@ actor AudioCache {
     ) throws -> AudioCacheWriteSession {
         self.maximumSizeMB = max(maximumSizeMB, 0)
         try ensureDirectories()
-        if let previous = try loadEntry(trackID: trackID),
+        if let previous = try bestEntry(for: trackID),
            Self.rank(servedQuality) < Self.rank(previous.metadata.servedQuality) {
             // Every source was asked and the best is below the cached copy:
             // the cached copy is still the best there is for that goal.
@@ -540,7 +539,7 @@ actor AudioCache {
 
     /// The resolution for `goal` found nothing better than the song's copy.
     func confirmBest(trackID: Int, for goal: QualityRace.Goal) throws {
-        guard let entry = try loadEntry(trackID: trackID) else { return }
+        guard let entry = try bestEntry(for: trackID) else { return }
         try confirmBest(entry, for: goal)
     }
 

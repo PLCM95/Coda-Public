@@ -1536,12 +1536,11 @@ final class DownloadManager: ObservableObject {
         try? await persist()
 
         do {
-            let preferredName = Self.downloadBaseName(for: track)
             let tagMetadata = await prepareTagMetadata(for: track, jobID: job.id)
             try await store.importDownload(
                 at: tempURL,
                 descriptor: descriptor,
-                preferredBaseName: preferredName,
+                name: Self.fileName(for: track),
                 tagMetadata: tagMetadata
             )
             await complete(job: job, descriptor: descriptor, notifyToast: false)
@@ -1569,7 +1568,7 @@ final class DownloadManager: ObservableObject {
         if (picURLString == nil || picURLString?.isEmpty == true),
            effectiveTrack.id > 0, effectiveTrack.platformSong == nil,
            (!network.isKnown || network.connected),
-           let detail = try? await NeteaseAPI.songDetails(ids: [effectiveTrack.id]).songs.first {
+           let detail = try? await MusicLibrary.songDetails(ids: [effectiveTrack.id]).songs.first {
             effectiveTrack = detail
             picURLString = detail.album.picUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
         }

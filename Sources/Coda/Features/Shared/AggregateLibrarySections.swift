@@ -99,130 +99,6 @@ struct PlatformPlaylistsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .toolbar {
-            if !selectableIDs.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
-                    Button(isSelecting ? "取消" : "选择") {
-                        withAnimation(AppAnimation.quick) {
-                            isSelecting.toggle()
-                            selectedIDs.removeAll()
-                        }
-                    }
-                    .disabled(isDeleting)
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if isSelecting {
-                selectionActionBar(selectableIDs: selectableIDs)
-            }
-        }
-        .alert("删除选中的 \(selectedIDs.count) 个歌单？", isPresented: $confirmsDelete) {
-            Button("删除", role: .destructive) {
-                Task { await deleteSelected(from: playlists) }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("自建歌单将被永久删除，收藏的歌单将取消收藏。")
-        }
-        .onChange(of: playlists.map(\.id)) { ids in
-            selectedIDs.formIntersection(Set(ids))
-        }
-    }
-
-    private func selectableCard(_ playlist: PlaylistSummary) -> some View {
-        let enabled = canSelect(playlist)
-        let isSelected = selectedIDs.contains(playlist.id)
-        return Button {
-            guard enabled, !isDeleting else { return }
-            if isSelected {
-                selectedIDs.remove(playlist.id)
-            } else {
-                selectedIDs.insert(playlist.id)
-            }
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                PlaylistCoverCard(playlist: playlist,
-                                  subtitle: String(localized: "\(playlist.trackCount) 首歌曲"))
-                    .opacity(enabled ? 1 : 0.42)
-                if enabled {
-                    ZStack {
-                        Circle()
-                            .fill(isSelected ? Color.white : Color.black.opacity(0.32))
-                            .frame(width: 24, height: 24)
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(isSelected ? Theme.accent : Color.white.opacity(0.92))
-                    }
-                    .padding(8)
-                }
-            }
-        }
-        .buttonStyle(.interactiveCard)
-        .disabled(!enabled || isDeleting)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-
-    private func selectionActionBar(selectableIDs: Set<Int>) -> some View {
-        let allSelected = !selectableIDs.isEmpty && selectableIDs.isSubset(of: selectedIDs)
-        return SelectionBatchActionBar(
-            allSelected: allSelected,
-            selectedCount: selectedIDs.count,
-            destructiveTitle: String(localized: "删除"),
-            isBusy: isDeleting,
-            onToggleSelectAll: {
-                if allSelected {
-                    selectedIDs.removeAll()
-                } else {
-                    selectedIDs = selectableIDs
-                }
-            },
-            onDelete: { confirmsDelete = true }
-        )
-    }
-
-    private func deleteSelected(from playlists: [PlaylistSummary]) async {
-        let targets = playlists.filter { selectedIDs.contains($0.id) && canSelect($0) }
-        guard !targets.isEmpty else { return }
-        isDeleting = true
-        defer { isDeleting = false }
-
-        var succeeded = 0
-        var failed = 0
-        for playlist in targets {
-            do {
-                try await MusicProviderContext.scope(provider) {
-                    if mode.isCreated(playlist, on: provider) {
-                        try await NeteaseAPI.deletePlaylist(id: playlist.id)
-                    } else {
-                        try await NeteaseAPI.subscribePlaylist(id: playlist.id, subscribe: false)
-                    }
-                }
-                succeeded += 1
-            } catch is CancellationError {
-                break
-            } catch {
-                failed += 1
-            }
-        }
-
-        if provider == account.provider {
-            await account.refreshLibrary(force: true)
-        }
-        await mode.refresh(force: true)
-
-        withAnimation(AppAnimation.quick) {
-            isSelecting = false
-            selectedIDs.removeAll()
-        }
-
-        if failed == 0, succeeded > 0 {
-            ToastCenter.shared.show(String(localized: "已删除 \(succeeded) 个歌单"))
-        } else if succeeded > 0 {
-            ToastCenter.shared.show(String(localized: "已删除 \(succeeded) 个歌单，\(failed) 个失败"))
-        } else if failed > 0 {
-            ToastCenter.shared.show(String(localized: "删除歌单失败"))
-        }
     }
 }
 
@@ -438,6 +314,7 @@ struct LibraryPlaylistEntry: Identifiable {
 struct AggregateLibrarySections: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var collections = AggregateCollections.shared
     @ObservedObject private var recentCollections = RecentCollectionHistory.shared
     @Environment(\.openDestination) private var openDestination
     var sectionSpacing: CGFloat = Theme.Spacing.control
