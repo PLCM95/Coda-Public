@@ -1078,15 +1078,21 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var tabInterface: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            iOS26TabInterface
-        } else {
+        Group {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                iOS26TabInterface
+            } else {
+                customTabInterface
+            }
+            #else
             customTabInterface
+            #endif
         }
-        #else
-        customTabInterface
-        #endif
+        .modifier(MiniPlayerAccessoryModifier(
+            transitionNamespace: nowPlayingTransition,
+            isEnabled: !isPhoneLandscape
+        ))
     }
 
     #if compiler(>=6.2)
@@ -1168,23 +1174,12 @@ public struct IOSMainWindow: View {
             }
 
             if !isPhoneLandscape {
-                legacyBottomBar
-                    .padding(.bottom, 6)
+                GlassTabBar(items: IOSTab.barItems, selection: tabSelection, onReselect: popToRoot)
+                    .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
+                    .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
+                    .padding(.bottom, Theme.Layout.FloatingChrome.bottomMargin)
             }
         }
-    }
-
-    /// The mini player sits above a tab bar that always stays expanded.
-    private var legacyBottomBar: some View {
-        VStack(spacing: Theme.Layout.FloatingChrome.barSpacing) {
-            IOSMiniPlayerBar(presentation: .legacyOverlay)
-                .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
-                .nowPlayingTransitionSource(in: nowPlayingTransition)
-
-            GlassTabBar(items: IOSTab.barItems, selection: tabSelection, onReselect: popToRoot)
-                .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
-        }
-        .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
     }
 
     /// With the title bar hidden in landscape, pages below the root still need a way back.
@@ -1764,12 +1759,14 @@ private struct NativeTabBarVisibility: UIViewRepresentable {
         func apply() {
             guard window != nil else { return glassSync.stop() }
             // At launch this view arrives before the tab bar controller does, so the
-            // sync keeps looking for it by itself.
-            glassSync.start { [weak self] in
-                self?.window?.rootViewController.flatMap(Self.tabBarController)
-            }
-            guard let root = window?.rootViewController,
-                  let tabs = Self.tabBarController(in: root) else { return }
+            // sync keeps looking for it by itself; launched turned, the bar hides once found.
+            glassSync.start { [weak self] in self?.updatedTabBarController() }
+            updatedTabBarController()
+        }
+
+        @discardableResult
+        private func updatedTabBarController() -> UITabBarController? {
+            guard let tabs = window?.rootViewController.flatMap(Self.tabBarController) else { return nil }
             didApplyOnce = true
             let accent = UIColor(Theme.accent)
             if tabs.tabBar.tintColor != accent {
@@ -1785,6 +1782,7 @@ private struct NativeTabBarVisibility: UIViewRepresentable {
                 tabs.tabBarMinimizeBehavior = .onScrollDown
             }
             if tabs.isTabBarHidden != hidesBar { tabs.setTabBarHidden(hidesBar, animated: false) }
+            return tabs
         }
 
         private static func tabBarController(in controller: UIViewController) -> UITabBarController? {
@@ -1928,7 +1926,12 @@ private final class TabAccessoryGlassSync {
     }
 }
 
-@available(iOS 26.0, *)
+#endif
+
+/// Docks the mini player above the tab bar on every release: the same bar and, from
+/// iOS 18 on, the same system zoom into the player. iOS 26 holds it as the tab bar's own
+/// accessory and gives it Liquid Glass; before that the app places it over `GlassTabBar`,
+/// on the system material.
 private struct MiniPlayerAccessoryModifier: ViewModifier {
     let transitionNamespace: Namespace.ID
     /// Off while the phone is turned: `LandscapeChromeBar` carries the mini player.
@@ -1947,11 +1950,29 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
     /// which has no `isEnabled:`; otherwise its zoom source would share its ID
     /// with `LandscapeChromeBar`'s while out of sight.
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.1, *) {
             content.tabViewBottomAccessory(isEnabled: isEnabled) { accessory }
-        } else {
+        } else if #available(iOS 26.0, *) {
             content.tabViewBottomAccessory {
                 if isEnabled { accessory }
+            }
+        } else {
+            docked(content)
+        }
+        #else
+        docked(content)
+        #endif
+    }
+
+    private func docked(_ content: Content) -> some View {
+        content.overlay(alignment: .bottom) {
+            if isEnabled {
+                IOSMiniPlayerBar(presentation: .legacyOverlay, transitionNamespace: transitionNamespace)
+                    .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
+                    .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
+                    .padding(.bottom, Theme.Layout.FloatingChrome.bottomMargin
+                        + Theme.Layout.FloatingChrome.tabBarHeight + Theme.Layout.FloatingChrome.barSpacing)
             }
         }
     }
@@ -1959,11 +1980,15 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
     /// No `colorScheme` override: the content takes the tab bar's title color, which
     /// Liquid Glass switches to stay legible over what scrolls beneath (white over
     /// a dark artist hero, black otherwise); see `TabAccessoryGlassSync`.
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
     private var accessory: some View {
         IOSMiniPlayerAccessory(transitionNamespace: transitionNamespace)
     }
+    #endif
 }
 
+#if compiler(>=6.2)
 @available(iOS 26.0, *)
 private struct IOSMiniPlayerAccessory: View {
     private final class PlacementMemory {
@@ -1995,11 +2020,16 @@ private struct IOSMiniPlayerAccessory: View {
 extension View {
     @ViewBuilder
     func nowPlayingTransitionSource(in namespace: Namespace.ID?) -> some View {
-        if #available(iOS 18.0, *), let namespace {
-            matchedTransitionSource(
-                id: NowPlayingTransitionID.surface,
-                in: namespace
-            )
+        if #available(iOS 26.0, *), let namespace {
+            // Unclipped: a clip applies at rest too and would cut off the bar's shadow,
+            // leaving Liquid Glass without an edge over a white page.
+            matchedTransitionSource(id: NowPlayingTransitionID.surface, in: namespace)
+        } else if #available(iOS 18.0, *), let namespace {
+            // Without its shape the player lands square behind the material.
+            // Every player bar is 52pt tall or has this corner radius.
+            matchedTransitionSource(id: NowPlayingTransitionID.surface, in: namespace) {
+                $0.clipShape(RoundedRectangle(cornerRadius: Theme.Layout.iPadChromeCornerRadius, style: .continuous))
+            }
         } else {
             // Pre-18 the cover zooms out of the mini player by hand (see
             // CoverZoomMotion), so it needs the mini player's frame.
