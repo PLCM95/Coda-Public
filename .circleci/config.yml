@@ -1,0 +1,108 @@
+# CircleCI pipeline that builds an unsigned iOS IPA for sideload re-signing.
+#
+# The GitHub Actions workflows pin Xcode 26.3, but CircleCI removed the
+# 26.3.0 image on 2026-10-30, so this uses 26.4.1, the closest image
+# CircleCI still offers. The app is built with code signing disabled and
+# packaged as Payload/CodaIOS.app inside a zip, which is the IPA layout
+# AltStore, SideStore and similar tools expect to re-sign.
+
+version: 2.1
+
+# Builds run only when triggered through the CircleCI API with
+# run_build=true, so ordinary pushes never spend macOS credits.
+parameters:
+  run_build:
+    type: boolean
+    default: false
+
+jobs:
+  build-unsigned-ipa:
+    macos:
+      xcode: 26.4.1
+    resource_class: m4pro.medium
+    environment:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - checkout
+
+      - run:
+          name: Show toolchain
+          command: |
+            xcodebuild -version
+            swift --version
+
+      - run:
+          name: Configure iOS build (CarPlay off)
+          command: bash Scripts/configure-ios.sh
+
+      - restore_cache:
+          keys:
+            - spm-v1-{{ checksum "Package.resolved" }}
+            - spm-v1-
+
+      - run:
+          name: Resolve Swift packages
+          command: |
+            mkdir -p build
+            xcodebuild -resolvePackageDependencies \
+              -workspace ios/CodaIOS.xcworkspace \
+              -scheme CodaIOS \
+              -derivedDataPath build/DerivedData
+
+      - save_cache:
+          key: spm-v1-{{ checksum "Package.resolved" }}
+          paths:
+            - build/DerivedData/SourcePackages
+            - ~/Library/Caches/org.swift.swiftpm
+
+      - run:
+          name: Build unsigned Release app
+          no_output_timeout: 30m
+          command: |
+            set -o pipefail
+            xcodebuild build \
+              -workspace ios/CodaIOS.xcworkspace \
+              -scheme CodaIOS \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath build/DerivedData \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              2>&1 | tee build/xcodebuild.log
+
+      - run:
+          name: Package unsigned IPA
+          command: |
+            APP="build/DerivedData/Build/Products/Release-iphoneos/CodaIOS.app"
+            test -d "$APP"
+            test -f "$APP/CodaIOS"
+            rm -rf build/Payload build/Coda-unsigned.ipa
+            mkdir -p build/Payload
+            cp -R "$APP" build/Payload/
+            rm -rf build/Payload/CodaIOS.app/_CodeSignature
+            rm -f build/Payload/CodaIOS.app/embedded.mobileprovision
+            (cd build && zip -qry Coda-unsigned.ipa Payload)
+            ls -lh build/Coda-unsigned.ipa
+            unzip -l build/Coda-unsigned.ipa | head -n 50
+
+      - store_artifacts:
+          path: build/Coda-unsigned.ipa
+          destination: ipa
+
+      - store_artifacts:
+          path: build/xcodebuild.log
+          destination: logs
+          when: always
+
+workflows:
+  unsigned-ipa:
+    when: << pipeline.parameters.run_build >>
+    jobs:
+      - build-unsigned-ipa:
+          filters:
+            branches:
+              only:
+                - my-ui-dev
