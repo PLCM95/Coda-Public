@@ -246,6 +246,7 @@ struct IOSMiniPlayerBar: View {
     }
 
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     let presentation: Presentation
     /// Marks the bar as the Now Playing zoom source (bars that draw their own glass).
     var transitionNamespace: Namespace.ID? = nil
@@ -319,7 +320,8 @@ struct IOSMiniPlayerBar: View {
             id: player.currentTrack?.id ?? 0,
             name: player.currentTrack?.name ?? String(localized: "未在播放"),
             artistNames: player.currentTrack?.artistNames ?? "Coda",
-            picUrl: player.currentTrack?.album.picUrl
+            picUrl: player.currentTrack?.album.picUrl,
+            lyricText: player.currentLyricLineText
         )
     }
 
@@ -404,12 +406,15 @@ private struct MiniPlayerTrackSnapshot: Equatable {
     let name: String
     let artistNames: String
     let picUrl: String?
+    /// Current lyric line; only the playing track's snapshot carries one.
+    let lyricText: String?
 
-    init(id: Int, name: String, artistNames: String, picUrl: String?) {
+    init(id: Int, name: String, artistNames: String, picUrl: String?, lyricText: String? = nil) {
         self.id = id
         self.name = name
         self.artistNames = artistNames
         self.picUrl = picUrl
+        self.lyricText = lyricText
     }
 
     init(track: Track) {
@@ -417,6 +422,7 @@ private struct MiniPlayerTrackSnapshot: Equatable {
         self.name = track.name
         self.artistNames = track.artistNames
         self.picUrl = track.album.picUrl
+        self.lyricText = nil
     }
 }
 
@@ -791,8 +797,8 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         func configure(track: MiniPlayerTrackSnapshot, artworkSize: CGFloat) {
             currentArtworkSize = artworkSize
-            titleLabel.text = track.name
-            duplicateLabel.text = track.name
+            titleLabel.text = track.lyricText ?? track.name
+            duplicateLabel.text = track.lyricText ?? track.name
             setNeedsLayout()
             layoutIfNeeded()
             scheduleMarqueeIfNeeded()
@@ -817,8 +823,8 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             imageTask?.cancel()
             loadedURL = other.loadedURL
             imageView.image = other.imageView.image
-            titleLabel.text = track.name
-            duplicateLabel.text = track.name
+            titleLabel.text = track.lyricText ?? track.name
+            duplicateLabel.text = track.lyricText ?? track.name
             isMarqueePaused = false
             setNeedsLayout()
             layoutIfNeeded()
@@ -904,19 +910,19 @@ private struct MiniPlayerCurrentRow: View, Equatable {
                 .shadow(color: isInline ? .clear : .black.opacity(0.15), radius: isInline ? 0 : 4, y: isInline ? 0 : 1)
 
             SyncedMarqueePair(
-                resetKey: "\(track.id)-\(track.name)-\(track.artistNames)-\(isInline)",
+                resetKey: "\(track.id)-\(track.name)-\(track.artistNames)-\(track.lyricText ?? "")-\(isInline)",
                 spacing: 0,
                 alignment: .leading,
                 showsSecondary: !isInline
             ) {
-                Text(track.name)
+                Text(track.lyricText ?? track.name)
                     .font(isInline ? .footnote.weight(.semibold) : .system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             } secondary: {
                 // Use primary with alpha instead of `.secondary` so iOS 26 Liquid Glass
                 // vibrancy does not delay rendering the artist name after dismissing Now Playing.
-                Text(track.artistNames)
+                Text(track.lyricText == nil ? track.artistNames : "\(track.name) - \(track.artistNames)")
                     .font(.system(size: 12))
                     .foregroundStyle(.primary.opacity(0.62))
                     .lineLimit(1)

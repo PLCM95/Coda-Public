@@ -224,6 +224,12 @@ private struct GeneralSettingsPage: View {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
                 }
             }
+            Section {
+                toggle("锁屏歌词", detail: "锁屏与控制中心显示当前歌词，副标题显示歌名与歌手", isOn: $settings.lockScreenLyrics)
+                toggle("歌词页面自动全屏", detail: "歌词界面 3 秒无操作后自动收起控制按钮", isOn: $settings.lyricsAutoFullscreen)
+            } header: {
+                Text("歌词")
+            }
             if UIDevice.current.userInterfaceIdiom == .phone {
                 Section {
                     toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)

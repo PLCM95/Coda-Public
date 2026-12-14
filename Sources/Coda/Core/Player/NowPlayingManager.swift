@@ -19,6 +19,7 @@ final class NowPlayingManager {
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
     private var elapsedAnchor: (elapsed: TimeInterval, rate: Double, uptime: TimeInterval)?
+    private var lastRate: Double = 1.0
 
     private init() {}
 
@@ -130,6 +131,27 @@ final class NowPlayingManager {
                 }
             }
             .store(in: &playbackStateCancellables)
+
+        #if os(iOS)
+        // Lock-screen lyrics: re-derive the title/subtitle whenever the
+        // current line, the lyrics themselves, or the setting changes.
+        player.lyricsCursor.$activeIndex
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.applyLyricPresentation() }
+            }
+            .store(in: &playbackStateCancellables)
+        player.$lyrics
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.applyLyricPresentation() }
+            }
+            .store(in: &playbackStateCancellables)
+        SettingsManager.shared.$lockScreenLyrics
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.applyLyricPresentation() }
+            }
+            .store(in: &playbackStateCancellables)
+        #endif
     }
 
     /// Reflects the current track's hearted state on the like command.
@@ -157,7 +179,11 @@ final class NowPlayingManager {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = .playing
         elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
+        lastRate = 1.0
         refreshLikeState()
+        #if os(iOS)
+        applyLyricPresentation()
+        #endif
 
         artworkTask?.cancel()
         #if os(iOS)
@@ -184,6 +210,7 @@ final class NowPlayingManager {
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
+        lastRate = rate
         let now = ProcessInfo.processInfo.systemUptime
         if let anchor = elapsedAnchor, anchor.rate == rate {
             let projected = anchor.elapsed + max(0, now - anchor.uptime) * anchor.rate
@@ -197,6 +224,34 @@ final class NowPlayingManager {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
     }
+
+    #if os(iOS)
+    /// Swaps the system title/subtitle between the standard song metadata
+    /// and the current lyric line. Mutates the persistent info dict so
+    /// artwork and duration survive, and re-anchors the elapsed time so
+    /// the lock-screen progress bar does not jump between the throttled
+    /// elapsed updates.
+    private func applyLyricPresentation() {
+        guard let player, let track = player.currentTrack, !info.isEmpty else { return }
+        let title: String
+        let artist: String
+        if SettingsManager.shared.lockScreenLyrics, let line = player.currentLyricLineText {
+            title = line
+            artist = "\(track.name) - \(track.artistNames)"
+        } else {
+            title = track.name
+            artist = track.artistNames
+        }
+        guard info[MPMediaItemPropertyTitle] as? String != title
+                || info[MPMediaItemPropertyArtist] as? String != artist else { return }
+        info[MPMediaItemPropertyTitle] = title
+        info[MPMediaItemPropertyArtist] = artist
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.progress
+        info[MPNowPlayingInfoPropertyPlaybackRate] = lastRate
+        elapsedAnchor = (player.progress, lastRate, ProcessInfo.processInfo.systemUptime)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+    #endif
 
     func clear() {
         artworkTask?.cancel()

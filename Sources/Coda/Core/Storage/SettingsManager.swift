@@ -251,6 +251,8 @@ final class SettingsManager: ObservableObject {
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
         static let shakeToRotate = "settings.shakeToRotate"
+        static let lockScreenLyrics = "settings.lockScreenLyrics"
+        static let lyricsAutoFullscreen = "settings.lyricsAutoFullscreen"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let wideCoverFlowEnabled = "settings.wideCoverFlowEnabled"
@@ -505,6 +507,18 @@ final class SettingsManager: ObservableObject {
     @Published var shakeToRotate: Bool {
         didSet { RunLog.setting("摇一摇切换横竖屏", oldValue, shakeToRotate); UserDefaults.standard.set(shakeToRotate, forKey: Keys.shakeToRotate) }
     }
+
+    /// Show the current lyric line as the lock-screen / Control Center
+    /// title, with the song and artist as the subtitle.
+    @Published var lockScreenLyrics: Bool {
+        didSet { RunLog.setting("锁屏歌词", oldValue, lockScreenLyrics); UserDefaults.standard.set(lockScreenLyrics, forKey: Keys.lockScreenLyrics) }
+    }
+
+    /// Let the lyrics page hide its controls after 3s without interaction.
+    /// Off keeps the controls visible; manual tap-to-hide still works.
+    @Published var lyricsAutoFullscreen: Bool {
+        didSet { RunLog.setting("歌词页面自动全屏", oldValue, lyricsAutoFullscreen); UserDefaults.standard.set(lyricsAutoFullscreen, forKey: Keys.lyricsAutoFullscreen) }
+    }
     #endif
 
     /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
@@ -590,6 +604,8 @@ final class SettingsManager: ObservableObject {
         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
         motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
+        lockScreenLyrics = defaults.object(forKey: Keys.lockScreenLyrics) as? Bool ?? true
+        lyricsAutoFullscreen = defaults.bool(forKey: Keys.lyricsAutoFullscreen)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true

@@ -81,6 +81,13 @@ extension EnvironmentValues {
     }
 }
 
+/// What tapping a track row does: start the list as the queue, or
+/// insert-play the single track ahead of the current queue.
+enum TrackTapAction {
+    case playQueue
+    case insertPlay
+}
+
 struct TrackRow: View {
     /// Shared with the home chart header to keep its disclosure on the rank centerline.
     static let chartRankColumnWidth: CGFloat = 52
@@ -108,6 +115,7 @@ struct TrackRow: View {
     var onRemoved: (() -> Void)?
     var onRecommendationReduced: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
+    var tapAction: TrackTapAction = .playQueue
     let onPlay: () -> Void
 
     private let player = PlayerService.shared
@@ -140,7 +148,8 @@ struct TrackRow: View {
          showsMoreMenu: Bool = false, omittedArtistName: String? = nil,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
-         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
+         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil,
+         tapAction: TrackTapAction = .playQueue, onPlay: @escaping () -> Void) {
         self.chartGrowthRatio = chartGrowthRatio
         self.chartRank = chartRank
         self.previousChartRank = previousChartRank
@@ -160,6 +169,7 @@ struct TrackRow: View {
         self.removableFromPlaylistID = removableFromPlaylistID
         self.onRemoved = onRemoved
         self.onRecommendationReduced = onRecommendationReduced
+        self.tapAction = tapAction
         self.onPlay = onPlay
         _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
     }
@@ -348,7 +358,11 @@ struct TrackRow: View {
 
     private func playSelectedTrack() {
         guard !needsNetwork, isPlayable else { return }
-        onPlay()
+        if tapAction == .insertPlay {
+            player.insertAndPlay(track)
+        } else {
+            onPlay()
+        }
     }
 
     @ViewBuilder
@@ -1017,6 +1031,9 @@ struct TrackListView: View {
     var selection: Binding<Set<Int>>?
     var layout: Layout = .stack
     var horizontalLayout: HorizontalLayout?
+    /// What tapping a row does; search lists insert-play instead of
+    /// replacing the queue.
+    var tapAction: TrackTapAction = .playQueue
 
     // Playback state belongs to TrackRow; the list only starts playback.
     private let player = PlayerService.shared
@@ -1127,7 +1144,8 @@ struct TrackListView: View {
             onRecommendationReduced: recommendationContext == nil || recommendationHandler == nil
                 ? nil
                 : { replacement in recommendationHandler?(track, replacement) },
-            onDeleteFromCloud: onDeleteFromCloud
+            onDeleteFromCloud: onDeleteFromCloud,
+            tapAction: tapAction
         ) {
             player.play(tracks: playbackQueue ?? tracks, source: source, startAt: track,
                         context: context)

@@ -444,9 +444,12 @@ struct NowPlayingView: View {
             .onChange(of: player.currentTrack?.id) { _ in restartPortraitControlsIdleTimer() }
             .onChange(of: player.isPlaying) { _ in registerPortraitControlsActivity() }
             .onChange(of: playerVoiceOverEnabled) { _ in registerPortraitControlsActivity() }
+            .onChange(of: settings.lyricsAutoFullscreen) { enabled in
+                if enabled { restartPortraitControlsIdleTimer() } else { registerPortraitControlsActivity() }
+            }
             .onChange(of: qualityPopoverPresented) { _ in registerPortraitControlsActivity() }
             .task(id: portraitControlsActivityGeneration) {
-                guard !showsArtwork, player.isPlaying, usesPortraitLyricsInterface, !portraitControlsCollapsed,
+                guard !showsArtwork, settings.lyricsAutoFullscreen, player.isPlaying, usesPortraitLyricsInterface, !portraitControlsCollapsed,
                       !playerVoiceOverEnabled, !portraitControlsInteractionActive, !qualityPopoverPresented else { return }
                 do { try await Task.sleep(for: .seconds(3)) }
                 catch { return }

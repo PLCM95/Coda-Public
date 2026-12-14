@@ -1695,14 +1695,16 @@ private struct ScreenAwake: ViewModifier {
     let enabled: Bool
     @Environment(\.scenePhase) private var scenePhase
 
+    /// Recomputed from every input on each change, so leaving the player,
+    /// flipping the setting, or backgrounding the app always restores the
+    /// idle timer instead of leaving it disabled app-wide.
+    private var awake: Bool { enabled && scenePhase == .active }
+
     func body(content: Content) -> some View {
         content
-            .onAppear { apply(enabled) }
+            .onAppear { apply(awake) }
             .onDisappear { apply(false) }
-            .onChange(of: enabled) { apply($0) }
-            .onChange(of: scenePhase) { phase in
-                if phase == .active { apply(enabled) }
-            }
+            .onChange(of: awake) { apply($0) }
     }
 
     private func apply(_ awake: Bool) {

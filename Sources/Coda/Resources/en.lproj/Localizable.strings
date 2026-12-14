@@ -518,6 +518,10 @@
 "动态封面" = "Motion Covers";
 "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示" = "Finds motion artwork on Apple Music's website by song, artist and album, and fills the player's artwork page with it";
 "播放页常亮" = "Keep Screen On in Player";
+"锁屏歌词" = "Lock Screen Lyrics";
+"锁屏与控制中心显示当前歌词，副标题显示歌名与歌手" = "Show the current lyric line on the lock screen and in Control Center, with the song and artist as the subtitle";
+"歌词页面自动全屏" = "Auto Full-Screen Lyrics";
+"歌词界面 3 秒无操作后自动收起控制按钮" = "Hide the controls after 3 seconds without interaction on the lyrics page";
 "停留在播放页时屏幕不会自动锁定" = "The screen won't auto-lock while the player is open";
 "允许与其他应用同时播放" = "Play Alongside Other Apps";
 "锁屏、控制中心与车载将不显示播放的歌曲" = "The lock screen, Control Center and CarPlay won't show the current song";

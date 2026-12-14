@@ -724,7 +724,7 @@ private struct SearchResultsView: View {
 
     @ViewBuilder
     private func songResults(_ tracks: [Track]) -> some View {
-        MusicTrackPanel(tracks: tracks, onLastTrackAppear: requestMoreSongs)
+        MusicTrackPanel(tracks: tracks, onLastTrackAppear: requestMoreSongs, tapAction: .insertPlay)
     }
 
     private func requestMoreSongs() {
@@ -757,7 +757,7 @@ private struct SearchResultsView: View {
                                     horizontalLoading: .init(hasMore: model.hasMoreSongs,
                                         isLoading: model.isLoadingMoreSongs, error: model.songPageError,
                                         loadMore: { await model.loadMoreSongs() }),
-                                    showsRowSeparators: false)
+                                    showsRowSeparators: false, tapAction: .insertPlay)
                 }
             }
             if !model.artists.isEmpty {

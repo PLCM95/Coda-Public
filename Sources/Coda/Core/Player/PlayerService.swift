@@ -165,7 +165,6 @@ final class PlayerService: ObservableObject {
             || (isPlaying && (trackResolution?.generation == resolveGeneration || isBuffering))
     }
     @Published private var trackResolution: (generation: Int, task: Task<Void, Never>)?
-    private var qishuiPrefetch: (trackID: String, quality: AudioQuality, task: Task<Void, Never>)?
     @Published private(set) var isPlaying = false {
         didSet {
             if oldValue != isPlaying {
@@ -262,6 +261,17 @@ final class PlayerService: ObservableObject {
             updateLyricsCursor(at: livePlaybackTime)
         }
     }
+    /// The lyric line under the playhead, for one-line surfaces (lock
+    /// screen, mini player). Nil when there is nothing to show: no lyrics,
+    /// an instrumental track, or before the first line starts.
+    var currentLyricLineText: String? {
+        guard let lyrics, !lyrics.isEmpty, !lyrics.isInstrumental,
+              let index = lyricsCursor.activeIndex,
+              lyrics.lines.indices.contains(index) else { return nil }
+        let text = lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     /// Lets the lyric clock, sampled many times a second, skip comparing the whole lyrics.
     private var lyricsRevision: UInt = 0
     private var lyricsHaveWordTiming = false
@@ -702,6 +712,25 @@ final class PlayerService: ObservableObject {
             advanceToNext(userInitiated: true)
         } else {
             ToastCenter.shared.show(String(localized: "已添加到下一首播放"))
+        }
+    }
+
+    /// Play a track right away without replacing the queue: it jumps ahead
+    /// of everything queued, and playback returns to the queue after it.
+    func insertAndPlay(_ track: Track) {
+        PlatformCatalogStore.shared.restore(track)
+        guard currentTrack != nil, !isFMMode, !usesOfflineQueue else {
+            play(tracks: [track], source: .none)
+            return
+        }
+        playNextList.removeAll { $0.id == track.id }
+        playNextList.insert(track, at: 0)
+        if isPlaying {
+            advanceToNext(userInitiated: true)
+        } else {
+            // advanceToNext only selects while paused; a tap means play.
+            playNextList.removeFirst()
+            startPlaying(track)
         }
     }
 
@@ -2920,13 +2949,7 @@ final class PlayerService: ObservableObject {
               let current = currentTrack,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
                                       allowsExpensive: allowsExpensive)
-        else { cancelQishuiPrefetch(); queuePrefetcher.update(nil); return }
-        if current.platformSong?.source == .qishui {
-            queuePrefetcher.update(nil)
-            cancelQishuiPrefetch()
-            return
-        }
-        cancelQishuiPrefetch()
+        else { queuePrefetcher.update(nil); return }
         guard !SettingsManager.shared.alwaysHighestAudioQuality else { queuePrefetcher.update(nil); return }
         let upcoming = PrefetchLimits(tracks: prefetchCount).window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
@@ -2937,11 +2960,6 @@ final class PlayerService: ObservableObject {
                                      maxTracks: prefetchCount,
                                      allowsExpensiveNetwork: networkState.expensive && allowsExpensive),
                               held: isBuffering)
-    }
-
-    private func cancelQishuiPrefetch() {
-        qishuiPrefetch?.task.cancel()
-        qishuiPrefetch = nil
     }
 
     /// A downloaded copy of the track. Online it must match the chosen quality
@@ -3278,7 +3296,6 @@ final class PlayerService: ObservableObject {
         resolveGeneration += 1
         trackResolution?.task.cancel()
         trackResolution = nil
-        cancelQishuiPrefetch()
         for reporter in platformReporters { reporter.skipCurrent() }
         pause()
         clearEngine()
