@@ -18,7 +18,7 @@ parameters:
 jobs:
   build-unsigned-ipa:
     macos:
-      xcode: 26.4.1
+      xcode: 26.6
     resource_class: m4pro.medium
     environment:
       HOMEBREW_NO_AUTO_UPDATE: "1"
