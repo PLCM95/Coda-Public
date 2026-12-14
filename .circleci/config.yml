@@ -86,7 +86,8 @@ jobs:
             rm -f build/Payload/CodaIOS.app/embedded.mobileprovision
             (cd build && zip -qry Coda-unsigned.ipa Payload)
             ls -lh build/Coda-unsigned.ipa
-            unzip -l build/Coda-unsigned.ipa | head -n 50
+            unzip -l build/Coda-unsigned.ipa > /tmp/ipa-listing.txt
+            head -n 50 /tmp/ipa-listing.txt
 
       - store_artifacts:
           path: build/Coda-unsigned.ipa
