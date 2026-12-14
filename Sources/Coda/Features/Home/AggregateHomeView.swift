@@ -280,6 +280,8 @@ private struct AggregateSection: Identifiable, Equatable {
                 } else {
                     content = discovery.loadingSlots.contains(slot) && discovery.isLoading ? .loading(title: home.provider.homeTitle(for: slot)) : nil
                 }
+            case .discovery(.radios):
+                content = nil
             case .discovery(let slot):
                 content = shelves[slot].map { .playlists($0, slot: slot) }
             }

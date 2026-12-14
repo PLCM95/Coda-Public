@@ -733,6 +733,7 @@ struct PlayerIconButton: View {
 struct PlayerFavoriteIcon: View {
     let liked: Bool
     var size: CGFloat = 22
+    var weight: Font.Weight = .regular
     var tint: Color = .primary
     var feedbackTrigger = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -744,7 +745,7 @@ struct PlayerFavoriteIcon: View {
             Image(systemName: "star.fill")
                 .opacity(liked ? 1 : 0)
         }
-        .font(.system(size: size, weight: .regular))
+        .font(.system(size: size, weight: weight))
         .foregroundStyle(tint)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: liked)
         .modifier(PlayerSymbolBounce(trigger: feedbackTrigger))
@@ -757,14 +758,16 @@ struct PlayerFavoriteIcon: View {
 struct PlayerFavoriteButton: View {
     let track: Track?
     var size: CGFloat = 22
+    var weight: Font.Weight = .regular
     var side: CGFloat = 44
     var tint: Color = .primary
     var isSelected = false
+    var circleBackgroundDiameter: CGFloat? = nil
     var onOpen: (() -> Void)? = nil
 
     var body: some View {
-        PlayerFavoriteButtonBody(track: track, size: size, side: side, tint: tint,
-                                 isSelected: isSelected, onOpen: onOpen)
+        PlayerFavoriteButtonBody(track: track, size: size, weight: weight, side: side, tint: tint,
+                                 isSelected: isSelected, circleBackgroundDiameter: circleBackgroundDiameter, onOpen: onOpen)
             .id(track?.id)
     }
 }
@@ -772,9 +775,11 @@ struct PlayerFavoriteButton: View {
 private struct PlayerFavoriteButtonBody: View {
     let track: Track?
     let size: CGFloat
+    let weight: Font.Weight
     let side: CGFloat
     let tint: Color
     let isSelected: Bool
+    let circleBackgroundDiameter: CGFloat?
     let onOpen: (() -> Void)?
     @EnvironmentObject private var account: AccountStore
     @State private var feedbackTrigger = 0
@@ -799,10 +804,14 @@ private struct PlayerFavoriteButtonBody: View {
             sheetTrack = track
             #endif
         } label: {
-            PlayerFavoriteIcon(liked: liked, size: size, tint: tint, feedbackTrigger: feedbackTrigger)
+            PlayerFavoriteIcon(liked: liked, size: size, weight: weight, tint: tint, feedbackTrigger: feedbackTrigger)
                 .frame(width: side, height: side)
                 .background {
-                    if isSelected {
+                    if let diameter = circleBackgroundDiameter {
+                        Circle()
+                            .fill(tint.opacity(isSelected ? 0.28 : 0.16))
+                            .frame(width: diameter, height: diameter)
+                    } else if isSelected {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(tint.opacity(0.16))
                             .padding(3)
@@ -1060,9 +1069,10 @@ struct PlayerTransportButton: View {
                 .foregroundStyle(tint)
                 .frame(width: width, height: height)
                 .background {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(tint.opacity(active ? 0.14 : 0))
-                        .frame(width: min(width, size + 16), height: min(height, size + 12))
+                    let diameter = min(width, height, size + 18)
+                    Circle()
+                        .fill(tint.opacity(active ? 0.18 : 0))
+                        .frame(width: diameter, height: diameter)
                 }
                 .contentShape(Rectangle())
         }

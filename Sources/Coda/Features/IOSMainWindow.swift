@@ -1121,7 +1121,11 @@ public struct IOSMainWindow: View {
                 tabStack(.explore) { ExploreView().id(account.sessionRevision) }
                     .environment(\.isMainTabVisible, nativeTab == .explore && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             }
-            Tab(value: .library) {
+            Tab("搜索", systemImage: "magnifyingglass", value: .search) {
+                tabStack(.search) { SearchView(query: "").id(account.sessionRevision) }
+                    .environment(\.isMainTabVisible, nativeTab == .search && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
+            }
+            Tab(value: .library, role: .search) {
                 tabStack(.library) { LibraryView(showLogin: $showLogin) }
                     .environment(\.isMainTabVisible, nativeTab == .library && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             } label: {
@@ -1131,10 +1135,6 @@ public struct IOSMainWindow: View {
                     Image(uiImage: LibraryStackIcon.tabBarImage)
                         .renderingMode(.template)
                 }
-            }
-            Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
-                tabStack(.search) { SearchView(query: "").id(account.sessionRevision) }
-                    .environment(\.isMainTabVisible, nativeTab == .search && !activeCoverFlow && !PlayerChromeState.shared.showNowPlaying)
             }
         }
         .tint(Theme.accent)

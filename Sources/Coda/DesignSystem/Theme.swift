@@ -43,8 +43,8 @@ enum Theme {
         static let small: CGFloat = 6
         static let standard: CGFloat = 8
         static let large: CGFloat = 12
-        /// Playlist and album covers.
-        static let cover: CGFloat = 10
+        /// Playlist and album covers, matching the home radar cards.
+        static let cover: CGFloat = 22
         /// Tall featured / radar cards on the home top row.
         static let featured: CGFloat = 22
         /// Small square artist portraits (shelves, grids, report tiles).

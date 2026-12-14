@@ -74,6 +74,10 @@ struct ArtistDetailView: View {
             }
         }
         .modifier(DetailArtworkBackground(artworkURL: artist?.picUrl))
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        #endif
+        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         .loadingCrossfade(artist == nil && isLoading)
         .musicLibraryNavigationTitle(artist?.name ?? String(localized: "歌手"), enabled: true)
         #if os(iOS)

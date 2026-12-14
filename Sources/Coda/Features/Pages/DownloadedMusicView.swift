@@ -37,22 +37,23 @@ struct DownloadedMusicView: View {
     var body: some View {
         let displayed = trackLayout.usesPanel ? sort.tracks(tracks, matching: filter) : tracks
         let visible = !downloads.isReady && downloads.errorMessage == nil ? [] : displayed
-        ScrollViewReader { proxy in
         SongCollectionSplitPage {
-            if !downloads.isReady && downloads.errorMessage == nil {
-                MusicLibraryHeaderSkeleton(showsSaveButton: false)
-            } else if isSelecting && phoneLayout.isEnabled {
-                selectionHeader(tracks: displayed)
-            } else {
-                MusicLibraryHeader(title: collection?.name ?? String(localized: "已下载"),
-                                   icon: "arrow.down.circle.fill", tracks: tracks,
-                                   filter: $filter, sort: $sort, selectDownloads: {
-                                       selectedIDs = []
-                                       isSelecting = true
-                                   }, downloadTaskCount: pendingCount, openDownloadTasks: {
-                                       openDestination(.downloadTasks)
-                                   }, showSearch: $showSearch) {
-                    player.play(tracks: displayed, source: .none)
+            Group {
+                if !downloads.isReady && downloads.errorMessage == nil {
+                    MusicLibraryHeaderSkeleton(showsSaveButton: false)
+                } else if isSelecting && phoneLayout.isEnabled {
+                    EmptyView()
+                } else {
+                    MusicLibraryHeader(title: collection?.name ?? String(localized: "已下载"),
+                                       icon: "arrow.down.circle.fill", tracks: tracks,
+                                       filter: $filter, sort: $sort, selectDownloads: {
+                                           selectedIDs = []
+                                           isSelecting = true
+                                       }, downloadTaskCount: pendingCount, openDownloadTasks: {
+                                           openDestination(.downloadTasks)
+                                       }, showSearch: $showSearch) {
+                        player.play(tracks: displayed, source: .none)
+                    }
                 }
             }
         } content: {
@@ -80,21 +81,22 @@ struct DownloadedMusicView: View {
                     showsMoreMenu: !isSelecting,
                     selection: isSelecting ? $selectedIDs : nil
                 )
-                .id("downloadsTop")
                 .disabled(isRemoving)
             }
         }
-        .onChange(of: isSelecting) { selecting in
-            guard selecting else { return }
-            DispatchQueue.main.async {
-                proxy.scrollTo("downloadsTop", anchor: .top)
-            }
-        }
+        .id(phoneLayout.isEnabled ? isSelecting : false)
         .onChange(of: sort) { newSort in
             UserDefaults.standard.set(newSort.rawValue, forKey: Self.sortStorageKey(for: collectionID))
         }
-        }
         #if os(iOS)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if isSelecting && phoneLayout.isEnabled {
+                selectionHeader(tracks: displayed)
+                    .padding(.vertical, 10)
+                    .background(.bar)
+                    .overlay(alignment: .bottom) { Divider() }
+            }
+        }
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled && !isSelecting)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled && !isSelecting ? .top : [])
         #endif
@@ -171,7 +173,7 @@ struct DownloadedMusicView: View {
         .buttonStyle(.borderless)
         .disabled(isRemoving)
         .padding(.horizontal, Theme.Layout.contentInset)
-        .pageHeaderTopPadding(Theme.Spacing.control)
+        .padding(.top, phoneLayout.isEnabled ? 0 : Theme.Spacing.control)
     }
 
     private func removeSelection() {

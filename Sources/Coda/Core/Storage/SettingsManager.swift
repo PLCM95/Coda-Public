@@ -20,7 +20,7 @@ enum AudioQuality: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .standard: return String(localized: "标准")
         case .higher: return String(localized: "较高")
-        case .exhigh: return String(localized: "极高")
+        case .exhigh: return String(localized: "高品质")
         case .lossless: return String(localized: "无损")
         case .hires: return "Hi-Res"
         case .jyeffect: return String(localized: "高清臻音")
@@ -145,9 +145,9 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
 
     var summary: String {
         switch self {
-        case .auto: return String(localized: "同时查询所有已启用平台的官方接口与自定义音源，最先返回且满足期望音质的音源用于播放。")
-        case .official: return String(localized: "同时查询所有已启用平台的官方接口（含登录与游客状态），最先返回且满足期望音质的平台用于播放。")
-        case .custom: return String(localized: "只使用已启用的自定义音源，所有歌曲都从自定义音源获取。")
+        case .auto: return String(localized: "优先使用歌曲所属平台的官方音源；无权限或未达到期望音质时，再自动尝试其他已启用平台与自定义音源。")
+        case .official: return String(localized: "仅使用官方音源，优先歌曲所属平台；无权限或未达到期望音质时，再尝试其他已启用平台。")
+        case .custom: return String(localized: "只使用已启用的自定义音源，所有歌曲都从自定义音源获取，不请求官方接口。")
         }
     }
 
@@ -166,7 +166,7 @@ enum PlaybackQualityLevel: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .standard: return String(localized: "标准")
         case .higher: return String(localized: "较高")
-        case .exhigh: return String(localized: "极高")
+        case .exhigh: return String(localized: "高品质")
         case .lossless: return String(localized: "无损")
         case .hires: return String(localized: "Hi-Res")
         case .master: return String(localized: "母带")
@@ -225,7 +225,6 @@ final class SettingsManager: ObservableObject {
         static let highestQuality = "settings.alwaysHighestAudioQuality"
         static let preferSpatialAudio = "settings.preferSpatialAudio"
         static let autoPreferSource = "settings.autoPreferSource"  // replaced by `sourceMode`
-        static let preferCurrentPlatformSource = "settings.preferCurrentPlatformSource"
         static let sourceMode = "settings.playbackSourceMode"
         static let wifiQuality = "settings.wifiPlaybackQuality"
         static let cellularQuality = "settings.cellularPlaybackQuality"
@@ -387,11 +386,6 @@ final class SettingsManager: ObservableObject {
 
     /// Use locally stored audio files before resolving a remote source and
     /// retain completed remote playback for future requests.
-    /// Keep playing a song from the platform it was opened on instead of
-    /// automatically swapping to a higher-ranked platform in account order.
-    @Published var preferCurrentPlatformSource: Bool {
-        didSet { UserDefaults.standard.set(preferCurrentPlatformSource, forKey: Keys.preferCurrentPlatformSource) }
-    }
     @Published var enableAudioCache: Bool {
         didSet { RunLog.setting("歌曲缓存", oldValue, enableAudioCache); UserDefaults.standard.set(enableAudioCache, forKey: Keys.enableAudioCache) }
     }
@@ -565,7 +559,6 @@ final class SettingsManager: ObservableObject {
         }
         preferSpatialAudio = defaults.bool(forKey: Keys.preferSpatialAudio)
         playbackSourceMode = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) ?? .auto
-        preferCurrentPlatformSource = defaults.object(forKey: Keys.preferCurrentPlatformSource) as? Bool ?? true
         defaults.removeObject(forKey: Keys.autoPreferSource)
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true

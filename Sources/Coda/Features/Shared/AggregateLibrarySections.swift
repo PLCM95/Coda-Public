@@ -339,7 +339,6 @@ struct AggregateLibrarySections: View {
                 }
         }
         playlistSection
-        if !collections.albums.isEmpty { albumSection }
     }
 
     private var recentCollectionsSection: some View {

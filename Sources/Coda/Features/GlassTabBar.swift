@@ -10,8 +10,8 @@ extension IOSTab {
     static let barItems: [GlassTabBar.Item] = [
         .init(tab: .home, title: "推荐", icon: "house"),
         .init(tab: .explore, title: "探索", icon: "safari"),
-        .init(tab: .library, title: "音乐库", icon: NavigationSymbol.library),
         .init(tab: .search, title: "搜索", icon: "magnifyingglass"),
+        .init(tab: .library, title: "音乐库", icon: NavigationSymbol.library),
     ]
 }
 

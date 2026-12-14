@@ -909,16 +909,23 @@ private struct AppleMusicLyricRow: View, Equatable {
         }
     }
 
+    private var isTrailing: Bool { line.isTrailingAligned }
+    private var horizontalAlignment: HorizontalAlignment { isTrailing ? .trailing : .leading }
+    private var frameAlignment: Alignment { isTrailing ? .trailing : .leading }
+    private var textAlignment: TextAlignment { isTrailing ? .trailing : .leading }
+    private var nsTextAlignment: NSTextAlignment { isTrailing ? .right : .left }
+    private var scaleAnchor: UnitPoint { isTrailing ? .trailing : .leading }
+
     /// TTML background vocals: the same karaoke renderer at a smaller size,
     /// dimmer than the lead so the two parts read apart.
     @ViewBuilder
     private var backgroundVocal: some View {
         if let background = line.background {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: horizontalAlignment, spacing: 0) {
                 LyricMainText(
-                    line: background.line(id: line.id, time: line.time), isActive: isActive,
+                    line: background.line(id: line.id, time: line.time, agent: line.agent), isActive: isActive,
                     size: fontSize * 0.62, weight: .semibold,
-                    verbatim: settings.verbatimLyrics, inactiveOpacity: 1
+                    verbatim: settings.verbatimLyrics, alignment: nsTextAlignment, inactiveOpacity: 1
                 )
                 .opacity(0.78)
                 if settings.showLyricsTranslation, let translation = background.translation {
@@ -934,13 +941,13 @@ private struct AppleMusicLyricRow: View, Equatable {
 
     var body: some View {
         Button(action: seek) {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: horizontalAlignment, spacing: 0) {
                 romanization
                 // Keep the typesetting constant and animate a transform instead
                 // of changing the font size: wrapping stays stable on line changes.
                 LyricMainText(
                     line: line, isActive: isActive, size: fontSize, weight: .bold,
-                    verbatim: settings.verbatimLyrics, inactiveOpacity: 1
+                    verbatim: settings.verbatimLyrics, alignment: nsTextAlignment, inactiveOpacity: 1
                 )
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
@@ -952,11 +959,11 @@ private struct AppleMusicLyricRow: View, Equatable {
                 backgroundVocal
             }
             .foregroundStyle(.white)
-            .multilineTextAlignment(.leading)
+            .multilineTextAlignment(textAlignment)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: frameAlignment)
             .opacity(opacity)
-            .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: .leading)
+            .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: scaleAnchor)
             // A transparent shadow still costs an offscreen pass per visible row.
             // Karaoke glyphs carry their own glow; blurring the whole row again
             // on every wipe frame drops frames.

@@ -23,6 +23,13 @@ struct LyricLine: Identifiable, Hashable {
     /// Background vocals sung alongside this line (TTML `x-bg`), shown
     /// smaller under the main text.
     var background: LyricBackground?
+    /// Vocalist identity & side alignment from TTML `ttm:agent` or LRC/YRC duet
+    /// tags. `.flipped` aligns the row to the trailing edge (Apple Music style).
+    var agent: LyricAgent?
+
+    var isTrailingAligned: Bool {
+        agent?.alignment == .flipped
+    }
 }
 
 struct LyricBackground: Hashable {
@@ -31,8 +38,8 @@ struct LyricBackground: Hashable {
     let translation: String?
 
     /// The background part as a line of its own, for the shared renderer.
-    func line(id: Int, time: TimeInterval) -> LyricLine {
-        LyricLine(id: id, time: time, text: text, words: words)
+    func line(id: Int, time: TimeInterval, agent: LyricAgent? = nil) -> LyricLine {
+        LyricLine(id: id, time: time, text: text, words: words, agent: agent)
     }
 }
 
@@ -88,7 +95,8 @@ enum LyricsParser {
             words: words(line.syllables),
             background: line.backgroundVocal.map {
                 LyricBackground(text: $0.text, words: words($0.syllables), translation: $0.translation)
-            })
+            },
+            agent: line.agent)
     }
 
     /// Credit and notice lines ("作词：X", "Producer: Y", "Lyrics by Z",

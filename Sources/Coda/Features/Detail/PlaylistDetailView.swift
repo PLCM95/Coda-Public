@@ -254,6 +254,7 @@ struct PlaylistDetailView: View {
                             context: .playlist(id: playlistID, name: detail.name),
                             playbackQueue: playable,
                             showsLikeButton: !isLikedPlaylist,
+                            showsMoreMenu: true,
                             removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
                             onRemoved: { track in Task { await model.remove(track) } },
                             recommendationContext: recommendationContext,

@@ -935,6 +935,7 @@ struct NowPlayingView: View {
                 NowPlayingTrackInfoRow(onOpenDestination: openTrackDestination,
                                        largeMetadata: true, movesMoreToDeviceRow: true,
                                        showsMoreBesideFavorite: true,
+                                       metadataWidth: max(0, coverSize - portraitMetadataActionsWidth),
                                        metadataLineSpacing: 1,
                                        onAddToPlaylist: togglePlaylistPanel)
                     .frame(width: coverSize, height: iPadMetadataHeight)
@@ -1384,6 +1385,7 @@ struct LyricMainText: View {
     let size: CGFloat
     let weight: Font.Weight
     let verbatim: Bool
+    var alignment: NSTextAlignment = .left
     var inactiveOpacity: Double = 0.45
 
     var body: some View {
@@ -1397,12 +1399,13 @@ struct LyricMainText: View {
         LyricText(
             line: line, size: size, weight: weight,
             color: .white.opacity(isActive && !wordTimed ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
+            alignment: alignment,
             coreTextLayout: wordTimed
         )
         .opacity(karaoke ? 0 : 1)
-        .overlay(alignment: .topLeading) {
+        .overlay(alignment: alignment == .right ? .topTrailing : .topLeading) {
             if karaoke {
-                ActiveKaraokeLyricText(line: line, words: words, size: size, weight: weight)
+                ActiveKaraokeLyricText(line: line, words: words, size: size, weight: weight, alignment: alignment)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -1435,6 +1438,7 @@ private struct ActiveKaraokeLyricText: View {
     let words: [LyricWord]
     let size: CGFloat
     let weight: Font.Weight
+    var alignment: NSTextAlignment = .left
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
@@ -1460,6 +1464,7 @@ private struct ActiveKaraokeLyricText: View {
         // playback tick or re-lays out LazyVStack during a karaoke wipe.
         KaraokeLyricLine(
             line: line, words: words, size: size, weight: weight,
+            alignment: alignment,
             revision: cursor.seekRevision,
             playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation && !blurGate.suppressed
         )
@@ -1511,7 +1516,7 @@ private struct NowPlayingTrackInfoRow: View {
                     HStack {
                         favoriteButton(for: track)
                         Spacer()
-                        NowPlayingTrackMoreMenu(track: track, compactButtonSize: 34, onOpenDestination: onOpenDestination)
+                        NowPlayingTrackMoreMenu(track: track, circleBackgroundDiameter: 34, onOpenDestination: onOpenDestination)
                             .equatable()
                     }
                 }
@@ -1523,9 +1528,12 @@ private struct NowPlayingTrackInfoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if let track = player.currentTrack {
-                        favoriteButton(for: track)
-                        if !movesMoreToDeviceRow || showsMoreBesideFavorite {
-                            NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
+                        HStack(spacing: 2) {
+                            favoriteButton(for: track)
+                            if !movesMoreToDeviceRow || showsMoreBesideFavorite {
+                                NowPlayingTrackMoreMenu(track: track, circleBackgroundDiameter: 34, onOpenDestination: onOpenDestination)
+                                    .equatable()
+                            }
                         }
                     }
                 }
@@ -1546,7 +1554,7 @@ private struct NowPlayingTrackInfoRow: View {
         let trackName = player.currentTrack?.name ?? ""
         let artistNames = player.currentTrack?.artistNames ?? ""
         return Group {
-            if usesPortraitHeaderSizing, let availableWidth = metadataWidth, availableWidth > 0 {
+            if let availableWidth = metadataWidth, availableWidth > 0 {
                 SyncedMarqueePair(
                     resetKey: "\(trackID)-\(trackName)-\(artistNames)-\(usesQueueRowSizing)",
                     spacing: metadataLineSpacing ?? (usesQueueRowSizing ? Theme.Spacing.tight : 1),
@@ -1596,8 +1604,9 @@ private struct NowPlayingTrackInfoRow: View {
     /// opens every playlist of the user's, 「我喜欢」 included.
     private func favoriteButton(for track: Track) -> some View {
         PlayerFavoriteButton(
-            track: track, size: 22, side: 44, tint: .white,
+            track: track, size: 16, weight: .semibold, side: 44, tint: .white,
             isSelected: playlistPanelSelected || showAddToPlaylist,
+            circleBackgroundDiameter: 34,
             onOpen: { if let onAddToPlaylist { onAddToPlaylist() } else { showAddToPlaylist = true } }
         )
         .accessibilityIdentifier("iPadAddToPlaylistButton")
@@ -1618,6 +1627,7 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
     var showsPlaybackPanels = false
     var usesPortraitStyle = true
     var compactButtonSize: CGFloat? = nil
+    var circleBackgroundDiameter: CGFloat? = nil
     var onAddToPlaylist: (() -> Void)? = nil
     var onOpenDestination: ((Destination) -> Void)? = nil
 
@@ -1638,6 +1648,7 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             && lhs.showsPlaybackPanels == rhs.showsPlaybackPanels
             && lhs.usesPortraitStyle == rhs.usesPortraitStyle
             && lhs.compactButtonSize == rhs.compactButtonSize
+            && lhs.circleBackgroundDiameter == rhs.circleBackgroundDiameter
     }
 
     var body: some View {
@@ -1699,13 +1710,22 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
     }
 
     private var moreButtonLabel: some View {
-        let side = compactButtonSize ?? (usesPortraitStyle ? 40 : 44)
+        let side = circleBackgroundDiameter != nil ? 44 : (compactButtonSize ?? (usesPortraitStyle ? 40 : 44))
         return Image(systemName: "ellipsis")
-            .font(compactButtonSize != nil
-                  ? .system(size: 16.5, weight: .semibold)
-                  : (usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium)))
+            .font(circleBackgroundDiameter != nil
+                  ? .system(size: 16, weight: .semibold)
+                  : (compactButtonSize != nil
+                     ? .system(size: 16.5, weight: .semibold)
+                     : (usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium))))
             .foregroundStyle(tint)
             .frame(width: side, height: side)
+            .background {
+                if let diameter = circleBackgroundDiameter {
+                    Circle()
+                        .fill(.white.opacity(0.16))
+                        .frame(width: diameter, height: diameter)
+                }
+            }
             .contentShape(Circle())
     }
 
@@ -1748,7 +1768,6 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
                 }
             } label: { Label("查看歌手", systemImage: "music.mic") }
         }
-        TrackDownloadActions(track: track, showsIcons: true)
     }
 
     @ViewBuilder
@@ -2012,7 +2031,10 @@ struct NowPlayingScrubber: View {
         // Keep quality controls outside the seek gesture's subtree.
         .overlay(alignment: .bottom) {
             if showsQualityControl {
-                NowPlayingQualityControl(visibleFrame: $qualityBadgeFrame)
+                NowPlayingQualityControl(
+                    visibleFrame: $qualityBadgeFrame,
+                    onPopoverPresentationChanged: onQualityPopoverChanged
+                )
                     .frame(width: NowPlayingQualityControl.slotSize.width,
                            height: NowPlayingQualityControl.slotSize.height)
             }

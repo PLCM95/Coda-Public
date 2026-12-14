@@ -217,9 +217,6 @@ struct TrackRow: View {
                     songTitle
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    if !showsSubtitleLine {
-                        localAudioStatusIcon
-                    }
                 }
                 if showsSubtitleLine {
                     HStack(spacing: Theme.Spacing.tight + 2) {
