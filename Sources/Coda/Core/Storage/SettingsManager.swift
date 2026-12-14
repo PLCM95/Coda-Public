@@ -20,7 +20,7 @@ enum AudioQuality: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .standard: return String(localized: "标准")
         case .higher: return String(localized: "较高")
-        case .exhigh: return String(localized: "极高")
+        case .exhigh: return String(localized: "高品质")
         case .lossless: return String(localized: "无损")
         case .hires: return "Hi-Res"
         case .jyeffect: return String(localized: "高清臻音")
@@ -38,6 +38,17 @@ enum AudioQuality: String, CaseIterable, Identifiable, Codable {
         case (.kugou, .jymaster): return String(localized: "蝰蛇超清")
         case (.kugou, .sky): return String(localized: "蝰蛇全景声")
         default: return nil
+        }
+    }
+
+    static let playbackChoices: [AudioQuality] = [.standard, .exhigh, .lossless, .hires]
+
+    var normalizedPlaybackChoice: AudioQuality {
+        switch self {
+        case .standard: return .standard
+        case .higher, .exhigh: return .exhigh
+        case .lossless: return .lossless
+        case .hires, .jyeffect, .sky, .jymaster: return .hires
         }
     }
 }
@@ -134,9 +145,9 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
 
     var summary: String {
         switch self {
-        case .auto: return String(localized: "同时查询所有已启用平台的官方接口与自定义音源，最先返回且满足期望音质的音源用于播放。")
-        case .official: return String(localized: "同时查询所有已启用平台的官方接口（含登录与游客状态），最先返回且满足期望音质的平台用于播放。")
-        case .custom: return String(localized: "只使用已启用的自定义音源，所有歌曲都从自定义音源获取。")
+        case .auto: return String(localized: "优先使用歌曲所属平台的官方音源；无权限或未达到期望音质时，再自动尝试其他已启用平台与自定义音源。")
+        case .official: return String(localized: "仅使用官方音源，优先歌曲所属平台；无权限或未达到期望音质时，再尝试其他已启用平台。")
+        case .custom: return String(localized: "只使用已启用的自定义音源，所有歌曲都从自定义音源获取，不请求官方接口。")
         }
     }
 
@@ -155,7 +166,7 @@ enum PlaybackQualityLevel: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .standard: return String(localized: "标准")
         case .higher: return String(localized: "较高")
-        case .exhigh: return String(localized: "极高")
+        case .exhigh: return String(localized: "高品质")
         case .lossless: return String(localized: "无损")
         case .hires: return String(localized: "Hi-Res")
         case .master: return String(localized: "母带")
@@ -246,6 +257,8 @@ final class SettingsManager: ObservableObject {
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
         static let enableAudioCache = "settings.enableAudioCache"
+        static let wifiPrefetchCount = "settings.wifiPrefetchCount"
+        static let cellularPrefetchCount = "settings.cellularPrefetchCount"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
     }
@@ -352,7 +365,8 @@ final class SettingsManager: ObservableObject {
     }
 
     var preferredPlaybackQuality: AudioQuality {
-        alwaysHighestAudioQuality ? .jymaster : audioQuality
+        let level = usesCellularQuality ? cellularPlaybackQuality : wifiPlaybackQuality
+        return level.quality ?? .jymaster
     }
 
     /// Kept per device: what fits one device's storage may not fit another's.
@@ -360,11 +374,9 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("下载音质", oldValue, downloadQuality); UserDefaults.standard.set(downloadQuality.rawValue, forKey: Keys.downloadQuality) }
     }
 
-    /// The level new downloads request. Following playback maps "always
-    /// highest" to the best tier a custom source can serve.
+    /// The level new downloads request, following the current playback network tier when unset.
     var preferredDownloadQuality: AudioQuality {
-        if let fixed = downloadQuality.fixedQuality { return fixed }
-        return alwaysHighestAudioQuality ? .hires : audioQuality
+        downloadQuality.fixedQuality ?? preferredPlaybackQuality
     }
 
     static let audioCacheSizeRangeMB = 100...10_000
@@ -374,6 +386,28 @@ final class SettingsManager: ObservableObject {
     /// retain completed remote playback for future requests.
     @Published var enableAudioCache: Bool {
         didSet { RunLog.setting("歌曲缓存", oldValue, enableAudioCache); UserDefaults.standard.set(enableAudioCache, forKey: Keys.enableAudioCache) }
+    }
+
+    static let prefetchCountChoices = [0, 1, 2, 3, 5]
+
+    @Published var wifiPrefetchCount: Int {
+        didSet {
+            let normalized = Self.prefetchCountChoices.contains(wifiPrefetchCount) ? wifiPrefetchCount : 3
+            if normalized != wifiPrefetchCount { wifiPrefetchCount = normalized; return }
+            UserDefaults.standard.set(wifiPrefetchCount, forKey: Keys.wifiPrefetchCount)
+        }
+    }
+
+    @Published var cellularPrefetchCount: Int {
+        didSet {
+            let normalized = Self.prefetchCountChoices.contains(cellularPrefetchCount) ? cellularPrefetchCount : 0
+            if normalized != cellularPrefetchCount { cellularPrefetchCount = normalized; return }
+            UserDefaults.standard.set(cellularPrefetchCount, forKey: Keys.cellularPrefetchCount)
+        }
+    }
+
+    func preferredPrefetchCount(expensiveNetwork: Bool) -> Int {
+        expensiveNetwork ? cellularPrefetchCount : wifiPrefetchCount
     }
 
     /// Size the song cache from the device's free space instead of
@@ -523,6 +557,10 @@ final class SettingsManager: ObservableObject {
         defaults.removeObject(forKey: Keys.autoPreferSource)
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
+        let storedWifiPrefetch = defaults.object(forKey: Keys.wifiPrefetchCount) as? Int ?? 3
+        wifiPrefetchCount = Self.prefetchCountChoices.contains(storedWifiPrefetch) ? storedWifiPrefetch : 3
+        let storedCellularPrefetch = defaults.object(forKey: Keys.cellularPrefetchCount) as? Int ?? 0
+        cellularPrefetchCount = Self.prefetchCountChoices.contains(storedCellularPrefetch) ? storedCellularPrefetch : 0
         // A size somebody chose stays chosen; the untouched default becomes automatic.
         audioCacheAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
             ?? (defaults.object(forKey: Keys.audioCacheSizeMB) as? Int).map { $0 == AudioCache.defaultMaximumSizeMB } ?? true

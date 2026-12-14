@@ -171,7 +171,11 @@ struct MusicTrackPanel: View {
     var context: PlayContext?
     /// Whole collection to queue when `tracks` is a filtered subset.
     var playbackQueue: [Track]?
+    var style: TrackRowStyle = .likedMusic
     var showsLikeButton = false
+    var showsAlbumSubtitle = true
+    var showsMoreMenu = false
+    var omittedArtistName: String? = nil
     var showsRowSeparators: Bool? = nil
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
@@ -200,8 +204,9 @@ struct MusicTrackPanel: View {
     }
 
     private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil) -> some View {
-        TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: .likedMusic,
-                      showsLikeButton: showsLikeButton, showsAlbumSubtitle: true,
+        TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: style,
+                      showsLikeButton: showsLikeButton, showsAlbumSubtitle: showsAlbumSubtitle,
+                      showsMoreMenu: showsMoreMenu, omittedArtistName: omittedArtistName,
                       // Same column rule as the loading skeleton, so rows keep their width when loaded.
                       columns: MusicLibraryTrackLayout.columns(contentWidth: contentWidth, isPhone: isCompact),
                       showsRowSeparators: showsRowSeparators,
@@ -216,12 +221,27 @@ struct MusicTrackPanel: View {
                       horizontalLayout: horizontalLayout)
     }
 
+    private var usesSingleLineAlbumRow: Bool {
+        guard style == .albumTrack,
+              let albumArtist = omittedArtistName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !albumArtist.isEmpty,
+              !tracks.isEmpty else {
+            return false
+        }
+        return tracks.allSatisfy { track in
+            track.artists.count <= 1
+                && track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .caseInsensitiveCompare(albumArtist) == .orderedSame
+        }
+    }
+
     private var horizontalShelf: some View {
         let rows = min(max(1, horizontalRowLimit), tracks.count)
+        let usesSingleLineAlbumRow = self.usesSingleLineAlbumRow
         #if os(iOS)
-        let rowHeight = denseRows ? denseRowHeight : compactRowHeight
+        let rowHeight: CGFloat = usesSingleLineAlbumRow ? 50 : (denseRows ? denseRowHeight : compactRowHeight)
         #else
-        let rowHeight = denseRows ? Theme.Layout.denseTrackRowHeight : Theme.Layout.trackRowHeight
+        let rowHeight: CGFloat = usesSingleLineAlbumRow ? 50 : (denseRows ? Theme.Layout.denseTrackRowHeight : Theme.Layout.trackRowHeight)
         #endif
         let panelInset: CGFloat = showsHorizontalPanel ? Theme.Spacing.component : 0
         let totalHeight = CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) + 2 * panelInset
@@ -511,6 +531,7 @@ struct MusicLibraryHeaderSkeleton: View {
     var artistHero = false
     var collectionHeader = false
     var showsSaveButton = true
+    var fullBleedArtwork = true
 
     var body: some View {
         Group {
@@ -529,7 +550,8 @@ struct MusicLibraryHeaderSkeleton: View {
                 PlaylistDetailHero(artworkURL: nil, title: "正在加载歌手",
                                        subtitle: "歌手信息", avatarURL: nil,
                                        metadataText: "正在加载歌曲信息",
-                                       showsAvatar: false, isLoading: true) {
+                                       circularArtwork: true, showsAvatar: false, isLoading: true,
+                                       fullBleedArtwork: fullBleedArtwork) {
                     MusicLibraryActionSkeleton()
                 }
             } else {
@@ -537,7 +559,9 @@ struct MusicLibraryHeaderSkeleton: View {
                                     subtitle: "正在加载", avatarURL: nil,
                                     metadataText: "正在加载歌曲信息",
                                     filter: .constant(""), searchFocused: .constant(false),
-                                    isLoading: true) {
+                                    isLoading: true,
+                                    fullBleedArtwork: fullBleedArtwork,
+                                    showsInlineSearch: !fullBleedArtwork) {
                     MusicLibraryActionSkeleton(showsSaveButton: showsSaveButton)
                 }
             }
@@ -551,9 +575,10 @@ struct MusicLibraryHeaderSkeleton: View {
 
 /// Card-based collections retain card geometry while sharing the same shimmer.
 struct MusicLibraryCardLoadingView: View {
+    var circularCover = false
 
     var body: some View {
-        CardGrid {
+        CardGrid(compactColumns: circularCover ? 3 : 2) {
             ForEach(0..<6, id: \.self) { _ in
                 VStack(alignment: .leading, spacing: Theme.Spacing.small) {
                     SkeletonView(cornerRadius: Theme.Radius.cover)
@@ -591,7 +616,18 @@ struct MusicLibraryHeader: View {
     /// Overrides the switcher's meaning of nil (e.g. every platform's cloud).
     var historyAll: (title: String, icon: String, menuTitle: String, id: String)? = nil
     var clear: (() -> Void)? = nil
+    var showSearch: Binding<Bool>? = nil
+    var searchPrompt: String = String(localized: "搜索歌曲")
     let play: () -> Void
+
+    var phoneLayout = PhonePageLayout()
+    private var showsMenuSearch: Bool {
+        #if os(iOS)
+        return phoneLayout.isEnabled && showSearch != nil
+        #else
+        return false
+        #endif
+    }
 
     @State private var searchFocused = false
     @EnvironmentObject private var account: AccountStore
@@ -603,17 +639,19 @@ struct MusicLibraryHeader: View {
             avatarURL: account.profile?.avatarUrl,
             metadataText: subtitle.map { "\(tracks.count) 首歌曲 · \($0)" } ?? "\(tracks.count) 首歌曲",
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "搜索歌曲")
+            searchPlaceholder: searchPrompt,
+            fullBleedArtwork: true,
+            showsInlineSearch: false
         ) {
             playlistActions()
         }
-
     }
 
     private func playlistActions(horizontalPadding: CGFloat? = nil) -> some View {
         PlaylistPrimaryActions(
             isSaved: false, canSave: false, canPlay: !tracks.isEmpty,
             isSaving: false, onToggleSaved: {}, onPlayAll: play,
+            onShufflePlay: { PlayerService.shared.playShuffled(tracks: tracks, source: .none) },
             showsSaveButton: false, horizontalPadding: horizontalPadding,
             leadingMenu: historyProviders.isEmpty ? openDownloadTasks.map { open in
                 AnyView(DownloadTasksButton(count: downloadTaskCount, action: open))
@@ -626,7 +664,19 @@ struct MusicLibraryHeader: View {
                 return AnyView(HistorySourceMenu(selection: selection, providers: historyProviders))
             }
         ) {
-            Menu { moreActions } label: { PlaylistMoreLabel() }
+            Menu {
+                if showsMenuSearch, let showSearch {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            showSearch.wrappedValue = true
+                        }
+                    } label: {
+                        Label(searchPrompt, systemImage: "magnifyingglass")
+                    }
+                }
+                moreActions
+            } label: { PlaylistMoreLabel() }
+                .tint(.primary)
                 .accessibilityLabel("更多操作")
         }
     }
@@ -722,6 +772,16 @@ enum MusicLibrarySort: String, CaseIterable {
     case album = "专辑名"
     case artist = "歌手名"
 
+    static func filter(_ tracks: [Track], matching filter: String) -> [Track] {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return tracks }
+        return tracks.filter {
+            $0.name.localizedCaseInsensitiveContains(query)
+                || $0.artistNames.localizedCaseInsensitiveContains(query)
+                || $0.album.name.localizedCaseInsensitiveContains(query)
+        }
+    }
+
     func tracks(_ tracks: [Track], matching filter: String) -> [Track] {
         let order: PlaylistTrackSort
         switch self {
@@ -731,12 +791,7 @@ enum MusicLibrarySort: String, CaseIterable {
         case .album: order = .albumName
         case .artist: order = .artistName
         }
-        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        return order.sorted(tracks).filter {
-            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
-                || $0.artistNames.localizedCaseInsensitiveContains(query)
-                || $0.album.name.localizedCaseInsensitiveContains(query)
-        }
+        return order.sorted(Self.filter(tracks, matching: filter))
     }
 }
 

@@ -86,11 +86,11 @@ struct LibraryView: View {
     private var accountHeader: some View {
         LibraryAccountHeader(
             entries: LibraryAccountEntry.enabled,
-            hasCloud: aggregate.hasCloud,
+            hasCollections: !aggregate.providers.isEmpty,
             onLogin: { showLogin = true },
-            onCloud: { openPhoneShortcut(.cloud) },
             onRecents: { openPhoneShortcut(.recents, requiresLogin: false) },
             onDownloads: { openPhoneShortcut(.downloaded, requiresLogin: false) },
+            onCollections: { openPhoneShortcut(.collections, requiresLogin: false) },
             extras: profileExtras
         )
     }
@@ -104,21 +104,14 @@ struct LibraryView: View {
     }
 
     private var profileExtras: [LibraryShortcut] {
-        var extras: [LibraryShortcut] = []
-        if !aggregate.providers.isEmpty {
-            extras.append(LibraryShortcut(title: String(localized: "我的收藏"), icon: "star") {
-                openPhoneShortcut(.collections, requiresLogin: false)
-            })
-        }
-        if account.provider.supports(.playRanking), isPhone {
-            extras.append(LibraryShortcut(title: String(localized: "播放排行"), icon: "chart.bar") {
-                openPhoneShortcut(.playRanking)
-            })
-        }
-        extras.append(LibraryShortcut(title: String(localized: "听歌报告"), icon: "chart.pie") {
-            openPhoneShortcut(.listeningReport, requiresLogin: false)
-        })
-        return extras
+        [
+            LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
+                openPhoneShortcut(.cloud)
+            },
+            LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
+                openPhoneShortcut(.listeningReport, requiresLogin: false)
+            }
+        ]
     }
 }
 

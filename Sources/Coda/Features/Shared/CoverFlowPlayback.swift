@@ -51,6 +51,7 @@ final class CoverFlowPlayback: ObservableObject {
         let response = try await MusicLibrary.album(id: id)
         try Task.checkCancellation()
         guard !response.songs.isEmpty else { throw MusicProviderError.missingTrack }
+        RecentCollectionHistory.shared.rememberCover(kind: .album, id: id, coverURL: response.album.picUrl)
         PlayerService.shared.play(tracks: response.songs, source: .album(id), context: .album(id: id, name: name))
     }
 
@@ -68,6 +69,7 @@ final class CoverFlowPlayback: ObservableObject {
             ToastCenter.shared.show(content.errorMessage ?? String(localized: "歌单暂无歌曲"))
             return
         }
+        RecentCollectionHistory.shared.rememberCover(kind: .playlist, id: id, coverURL: content.detail?.coverURL)
         PlayerService.shared.play(tracks: content.orderedTracks, source: content.detail?.playSource ?? .playlist(id),
                                   context: .playlist(id: id, name: name))
     }

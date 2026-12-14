@@ -187,6 +187,10 @@ final class PlayerService: ObservableObject {
     /// Keep the last resolved badge while the next stream is being resolved.
     @Published private(set) var audioQualityBadgeState: AudioQualityBadgeState?
     @Published private(set) var servedQishuiQualityOption: AudioQualityOption?
+    /// Non-nil when the active track is playing from a local download or audio cache file.
+    @Published private(set) var localAudioPlaybackKind: LocalAudioPlaybackKind?
+    /// Live streaming cache progress (0...1) for the current track while downloading to cache.
+    @Published private(set) var currentTrackCacheProgress: Double?
     @Published private(set) var servedQuality: String? {
         didSet {
             // A third-party stream keeps its "external source" badge; the
@@ -337,6 +341,8 @@ final class PlayerService: ObservableObject {
     @Published private(set) var currentExternalSourceID: AudioSourceID?
     /// The custom source the user picked for the current song, if any.
     @Published private(set) var pinnedSource: PinnedPlaybackSource?
+    /// Highest playable official quality observed when a platform downgraded or refused higher tiers.
+    @Published private(set) var officialQualityCaps: [String: AudioQuality] = [:]
     /// Where the stream being loaded came from, for the song cache to record.
     private var streamOrigin = AudioCacheOrigin()
     /// The resolve generation that already spent its one reload after a
@@ -639,6 +645,15 @@ final class PlayerService: ObservableObject {
         qishuiContinuation.reset()
     }
 
+    func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
+        guard !tracks.isEmpty else { return }
+        if queueOrder != .shuffled {
+            queueOrder = .shuffled
+        }
+        let startTrack = tracks.randomElement() ?? tracks[0]
+        play(tracks: tracks, source: source, startAt: startTrack, context: context)
+    }
+
     func playQishuiScene(_ scene: QishuiListeningScene) {
         guard pendingQishuiScene != scene else { return }
         pause()
@@ -747,7 +762,11 @@ final class PlayerService: ObservableObject {
             queueCount: activeQueue.count, currentIndex: currentIndex,
             isFM: isFMMode, repeatMode: repeatMode) else { return }
         currentIndex = idx
-        startPlaying(activeQueue[idx])
+        if isPlaying {
+            startPlaying(activeQueue[idx])
+        } else {
+            selectPausedTrack(activeQueue[idx])
+        }
     }
 
     /// Recomputes the current lyric line, publishing only on a change.
@@ -826,17 +845,45 @@ final class PlayerService: ObservableObject {
 
     /// Resolve first while the old stream keeps playing. Only swap after a
     /// usable URL arrives; the queue, lyrics and current play/pause state stay put.
-    func switchAudioQuality(to quality: AudioQuality?, alwaysHighest: Bool) async {
-        await switchStream(to: quality, alwaysHighest: alwaysHighest, choice: nil)
+    /// Pass `persistPreference: false` when switching quality for the current track
+    /// only (e.g. from the Now Playing quality capsule) so global Wi-Fi/cellular
+    /// quality preferences in Settings are not overwritten.
+    func switchAudioQuality(to quality: AudioQuality?, alwaysHighest: Bool, persistPreference: Bool = true) async {
+        await switchStream(to: quality, alwaysHighest: alwaysHighest, choice: nil, persistPreference: persistPreference)
     }
 
     /// Plays the current song from one source the user picked, without
     /// touching the quality preference.
-    func switchSource(to choice: PlaybackSourceChoice) async {
+    func switchSource(
+        to choice: PlaybackSourceChoice,
+        prefetchedStream: AudioSourceStream? = nil,
+        prefetchedOfficial: SongURLData? = nil
+    ) async {
         switch choice {
         case .downloaded, .cached: await switchToLocalCopy(choice)
-        default: await switchStream(to: nil, alwaysHighest: true, choice: choice)
+        default:
+            await switchStream(
+                to: nil, alwaysHighest: true, choice: choice,
+                prefetchedStream: prefetchedStream, prefetchedOfficial: prefetchedOfficial
+            )
         }
+    }
+
+    func officialQualityCap(for trackID: Int, sourceID: AudioSourceID?) -> AudioQuality? {
+        officialQualityCaps[officialQualityCapKey(trackID: trackID, sourceID: sourceID)]
+    }
+
+    private func officialQualityCapKey(trackID: Int, sourceID: AudioSourceID?) -> String {
+        "\(offlineAccountScope ?? "anon"):\(trackID):\(sourceID?.rawValue ?? "own")"
+    }
+
+    func recordOfficialQualityCap(_ cap: AudioQuality, for trackID: Int, sourceID: AudioSourceID?) {
+        let key = officialQualityCapKey(trackID: trackID, sourceID: sourceID)
+        if let existing = officialQualityCaps[key],
+           DownloadSourceSearch.rank(existing) <= DownloadSourceSearch.rank(cap) {
+            return
+        }
+        officialQualityCaps[key] = cap
     }
 
     /// Moves the current song onto its downloaded or cached file at the same
@@ -905,29 +952,105 @@ final class PlayerService: ObservableObject {
             : String(localized: "已切换到已缓存的文件（\(quality)）"))
     }
 
+    /// Moves the current song onto a specific locally downloaded or cached quality
+    /// copy without touching global quality preferences. Returns true if switched.
+    private func switchToLocalQualityIfAvailable(_ quality: AudioQuality, for track: Track) async -> Bool {
+        var offlineLease: OfflinePlaybackLease?
+        var cached: (entry: AudioCacheEntry, lease: UUID)?
+        offlineLease = try? await OfflineStore.shared.acquire(
+            accountScope: DownloadManager.scope,
+            trackID: track.id,
+            preferredQuality: quality.rawValue,
+            accepts: { $0 == quality.rawValue }
+        )
+        if offlineLease == nil, SettingsManager.shared.enableAudioCache,
+           let entry = try? await AudioCache.shared.entry(for: track.id, quality: quality) {
+            cached = (entry, await AudioCache.shared.retain(entry))
+        }
+        guard let url = offlineLease?.url ?? cached?.entry.fileURL else { return false }
+        var generation = resolveGeneration
+        guard currentTrack?.id == track.id else {
+            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+            if let cached { releaseAudioCacheLease(cached.lease) }
+            return false
+        }
+        if !engine.hasCurrentItem || isBuffering {
+            resolveGeneration &+= 1
+            generation = resolveGeneration
+        }
+        let position = livePlaybackTime
+        progress = position
+        pinnedSource = nil
+        currentExternalSourceID = nil
+        servedQishuiQualityOption = nil
+        isTrial = false
+        let reported = offlineLease?.descriptor.identity.quality ?? cached?.entry.metadata.servedQuality
+        servedQuality = AudioQualityCheck.localLevel(url: url, reported: reported)
+        if let cached, case .external(let name) = cached.entry.metadata.source {
+            externalSource = name
+            externalQualityTitle = cachedQualityTitle(cached.entry, track: track)
+            externalBitrate = cached.entry.metadata.servedBitrate
+            reportingBitrate = externalBitrate.map { $0 / 1000 }
+        } else {
+            externalSource = nil
+            externalQualityTitle = nil
+            externalBitrate = nil
+            reportingBitrate = nil
+        }
+        AudioSpectrum.shared.beginPreparing()
+        let loaded = await installResolvedAsset(AVURLAsset(url: url), for: track, generation: generation,
+                                                durationMS: offlineLease.map { Int($0.descriptor.duration * 1000) },
+                                                cacheLease: cached?.lease, offlineLease: offlineLease,
+                                                resumeAt: position)
+        guard generation == resolveGeneration, currentTrack?.id == track.id, case .loaded = loaded else { return true }
+        scheduleLyricsResync()
+        persistState()
+        let qualityName = servedQuality.flatMap(AudioQuality.init(rawValue:))
+            .map { AudioQualityOption.unifiedTitle(quality: $0) } ?? quality.displayName
+        ToastCenter.shared.show(offlineLease != nil
+            ? String(localized: "已切换到已下载的文件（\(qualityName)）")
+            : String(localized: "已切换到已缓存的文件（\(qualityName)）"))
+        return true
+    }
+
     /// The source and tier a switch asks, when it is not the platform's own
     /// stream: a chosen platform, or the source serving a gray track.
-    private func replacementTarget(_ choice: PlaybackSourceChoice?) -> (AudioSourceID, AudioQuality)? {
+    private func replacementTarget(_ choice: PlaybackSourceChoice?, quality: AudioQuality? = nil) -> (AudioSourceID, AudioQuality)? {
         let settings = SettingsManager.shared
         switch choice {
         case .platform(let id, let quality)?: return (id, quality)
         case nil:
             guard let id = currentExternalSourceID ?? (settings.playbackSourceMode == .custom ? .custom : nil) else { return nil }
-            return (id, settings.preferredPlaybackQuality)
+            return (id, quality ?? settings.preferredPlaybackQuality)
         default: return nil
         }
     }
 
-    private func switchStream(to quality: AudioQuality?, alwaysHighest: Bool, choice: PlaybackSourceChoice?) async {
+    private func switchStream(to quality: AudioQuality?, alwaysHighest: Bool, choice: PlaybackSourceChoice?,
+                              persistPreference: Bool = true,
+                              prefetchedStream: AudioSourceStream? = nil,
+                              prefetchedOfficial: SongURLData? = nil) async {
         guard !isSwitchingAudioQuality else { return }
         let settings = SettingsManager.shared
-        if choice == nil {
+        if choice == nil, persistPreference {
             settings.alwaysHighestAudioQuality = alwaysHighest
             if let quality { settings.audioQuality = quality }
         }
         guard let track = currentTrack else { return }
+        if choice == nil, !persistPreference, let quality {
+            isSwitchingAudioQuality = true
+            let switchedLocally = await switchToLocalQualityIfAvailable(quality, for: track)
+            isSwitchingAudioQuality = false
+            if switchedLocally { return }
+        }
         guard networkState.connected else {
-            ToastCenter.shared.show(choice == nil ? String(localized: "音质偏好已保存，联网播放时生效") : String(localized: "联网后才能切换音源"))
+            if choice != nil {
+                ToastCenter.shared.show(String(localized: "联网后才能切换音源"))
+            } else if persistPreference {
+                ToastCenter.shared.show(String(localized: "音质偏好已保存，联网播放时生效"))
+            } else {
+                ToastCenter.shared.show(String(localized: "联网后才能切换音质"))
+            }
             return
         }
         // A chosen source may replace a song that is still loading or stuck
@@ -935,7 +1058,9 @@ final class PlayerService: ObservableObject {
         // waits for the next load.
         let replacesLoading = !engine.hasCurrentItem || isBuffering
         guard choice != nil || !replacesLoading else {
-            ToastCenter.shared.show(String(localized: "音质偏好已保存，下次载入时生效"))
+            ToastCenter.shared.show(persistPreference
+                ? String(localized: "音质偏好已保存，下次载入时生效")
+                : String(localized: "正在加载中，请稍后再切换音质"))
             return
         }
         var generation = resolveGeneration
@@ -966,42 +1091,66 @@ final class PlayerService: ObservableObject {
                 url = resolved.url
                 served = resolved.quality?.rawValue
                 external = resolved
-            } else if let (sourceID, wanted) = replacementTarget(choice) {
-                // A gray track switches tiers on the source that is serving
-                // it; a chosen platform is asked for the chosen tier.
-                let resolution = await AudioSourceResolver.resolve(track, source: sourceID, quality: wanted)
-                guard !Task.isCancelled, generation == resolveGeneration,
-                      currentTrack?.id == track.id, scope == offlineAccountScope else { return }
-                guard let resolved = resolution.source else {
-                    if choice != nil {
-                        let reason = resolution.failures.first?.reason ?? String(localized: "没有找到这首歌")
-                        ToastCenter.shared.show(String(localized: "该音源暂时无法播放：\(reason)"))
-                    } else {
-                        ToastCenter.shared.show("当前音源暂不支持此音质，继续原音质播放")
+            } else if let (sourceID, wanted) = replacementTarget(choice, quality: quality) {
+                // Reuse the stream already resolved by the source-switcher probe
+                // so switching to another official platform doesn't re-search from scratch.
+                if case .platform = choice, let prefetchedStream {
+                    let resolved = ResolvedAudioSource(id: sourceID, stream: prefetchedStream)
+                    url = resolved.url
+                    served = resolved.quality?.rawValue
+                    external = resolved
+                } else {
+                    // A gray track switches tiers on the source that is serving
+                    // it; a chosen platform is asked for the chosen tier.
+                    let resolution = await AudioSourceResolver.resolve(track, source: sourceID, quality: wanted)
+                    guard !Task.isCancelled, generation == resolveGeneration,
+                          currentTrack?.id == track.id, scope == offlineAccountScope else { return }
+                    guard let resolved = resolution.source else {
+                        if choice != nil {
+                            let reason = resolution.failures.first?.reason ?? String(localized: "没有找到这首歌")
+                            ToastCenter.shared.show(String(localized: "该音源暂时无法播放：\(reason)"))
+                        } else {
+                            ToastCenter.shared.show("当前音源暂不支持此音质，继续原音质播放")
+                        }
+                        return
                     }
-                    return
+                    url = resolved.url
+                    served = resolved.quality?.rawValue
+                    external = resolved
                 }
-                url = resolved.url
-                served = resolved.quality?.rawValue
-                external = resolved
             } else {
                 let result: SongURLData?
+                let requestedQuality = quality ?? settings.audioQuality
                 if case .official(let level)? = choice {
-                    result = try await MusicLibrary.songURL(ids: [track.id], level: level.rawValue).first
+                    if let prefetchedOfficial, prefetchedOfficial.url?.isEmpty == false {
+                        result = prefetchedOfficial
+                    } else {
+                        result = try await MusicLibrary.songURL(ids: [track.id], level: level.rawValue).first
+                    }
                 } else if alwaysHighest {
                     result = try await MusicLibrary.preferredSongURL(id: track.id,
                         quality: settings.preferredPlaybackQuality, alwaysHighest: true)
                 } else {
-                    result = try await MusicLibrary.songURL(ids: [track.id], level: settings.audioQuality.rawValue).first
+                    result = try await MusicLibrary.songURL(ids: [track.id], level: requestedQuality.rawValue).first
                 }
                 guard !Task.isCancelled, generation == resolveGeneration,
                       currentTrack?.id == track.id, scope == offlineAccountScope else { return }
                 guard let data = result, let address = data.url,
                       let platformURL = track.playbackURL(address) else {
+                    if !alwaysHighest,
+                       let currentActual = servedQuality.flatMap(AudioQuality.init(rawValue:)),
+                       DownloadSourceSearch.rank(requestedQuality) > DownloadSourceSearch.rank(currentActual) {
+                        recordOfficialQualityCap(currentActual, for: track.id, sourceID: nil)
+                    }
                     ToastCenter.shared.show("当前歌曲或账号暂不支持此音质，继续原音质播放")
                     return
                 }
                 guard data.freeTrialInfo == nil || isTrial else {
+                    if !alwaysHighest,
+                       let currentActual = servedQuality.flatMap(AudioQuality.init(rawValue:)),
+                       DownloadSourceSearch.rank(requestedQuality) > DownloadSourceSearch.rank(currentActual) {
+                        recordOfficialQualityCap(currentActual, for: track.id, sourceID: nil)
+                    }
                     ToastCenter.shared.show("此音质仅可试听，继续原音质完整播放")
                     return
                 }
@@ -1013,6 +1162,11 @@ final class PlayerService: ObservableObject {
                 trial = data.freeTrialInfo != nil
             }
             let actual = served.flatMap(AudioQuality.init(rawValue:))
+            if let actual, !alwaysHighest, let requested = quality,
+               DownloadSourceSearch.rank(actual) < DownloadSourceSearch.rank(requested),
+               external == nil || external?.id != .custom {
+                recordOfficialQualityCap(actual, for: track.id, sourceID: external?.id)
+            }
             if choice == nil || external == nil, let served, served == servedQuality,
                external?.id == currentExternalSourceID, trial == isTrial {
                 if choice != nil { pinnedSource = nil; return }
@@ -1150,6 +1304,8 @@ final class PlayerService: ObservableObject {
 
     private func clearEngine() {
         cancelAutoMix()
+        currentTrackCacheProgress = nil
+        localAudioPlaybackKind = nil
         engineInstallationID = UUID()
         engine.onStateChanged = nil
         engine.onSeekCompleted = nil
@@ -1486,11 +1642,19 @@ final class PlayerService: ObservableObject {
         case .playNext:
             let track = playNextList.removeFirst()
             pendingAutoAdvance = !userInitiated
-            startPlaying(track)
+            if userInitiated && !isPlaying {
+                selectPausedTrack(track)
+            } else {
+                startPlaying(track)
+            }
         case .queue(let idx):
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
-            startPlaying(activeQueue[idx])
+            if userInitiated && !isPlaying {
+                selectPausedTrack(activeQueue[idx])
+            } else {
+                startPlaying(activeQueue[idx])
+            }
         case .loadMoreQishui(let feed):
             loadMoreQishui(feed, userInitiated: userInitiated)
         case .endOfQueue:
@@ -1562,6 +1726,52 @@ final class PlayerService: ObservableObject {
     }
 
     // MARK: - Source resolution
+
+    /// Switches the active track while paused without starting audio playback.
+    private func selectPausedTrack(_ track: Track) {
+        fmLoadID = nil
+        cancelQishuiFeedLoad()
+        qishuiFeedDrained = false
+        PlatformCatalogStore.shared.restore(track)
+        offlineScan?.cancel()
+        offlineScan = nil
+        offlineScanID = UUID()
+        offlineIssue = nil
+        pendingAutoAdvance = false
+        scrobbleIfNeeded(completed: false)
+        trackResolution?.task.cancel()
+        trackResolution = nil
+        clearEngine()
+        releaseCurrentPlaybackResources()
+        currentTrack = track
+        playbackAccountID = AccountStore.shared.profile?.userId
+        progress = 0
+        duration = track.duration
+        reportingBitrate = nil
+        servedQishuiQualityOption = nil
+        servedQuality = nil
+        externalSource = nil
+        currentExternalSourceID = nil
+        attempts.reset()
+        playbackFailure = nil
+        isTrial = false
+        lyrics = nil
+        resolvedLyricsSource = nil
+        lyricsSourcesWithoutLyrics = []
+        lyricsLoadFailed = false
+        for reporter in platformReporters { reporter.restart() }
+        isPlaying = false
+        lyricsCursor.activeIndex = nil
+        AudioSpectrum.shared.reset()
+        resolveGeneration += 1
+        let generation = resolveGeneration
+        NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
+        NowPlayingManager.shared.updateElapsed(0, rate: 0)
+        persistState()
+        Task {
+            await loadLyrics(for: track, generation: generation)
+        }
+    }
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
@@ -1766,6 +1976,18 @@ final class PlayerService: ObservableObject {
                 let data = resolution.data
                 let best = resolution.external.map { $0.quality?.rawValue } ?? (data?.resolvedAudioQuality?.rawValue ?? data?.level)
                 await BestOfferMemory.shared.record(trackID: track.id, goal: goal, best: best)
+                if let officialData = resolution.official?.data,
+                   officialData.url?.isEmpty == false,
+                   officialData.freeTrialInfo == nil,
+                   let officialServed = (officialData.resolvedAudioQuality?.rawValue ?? officialData.level).flatMap(AudioQuality.init(rawValue:)),
+                   DownloadSourceSearch.rank(officialServed) < DownloadSourceSearch.rank(goal.wanted) {
+                    recordOfficialQualityCap(officialServed, for: track.id, sourceID: nil)
+                }
+                if let external = resolution.external, external.id != .custom,
+                   let externalServed = external.quality,
+                   DownloadSourceSearch.rank(externalServed) < DownloadSourceSearch.rank(goal.wanted) {
+                    recordOfficialQualityCap(externalServed, for: track.id, sourceID: external.id)
+                }
             }
             guard let external = resolution.external else { return resolution }
             if pass == 1, prefersLocalCopy,
@@ -1970,6 +2192,13 @@ final class PlayerService: ObservableObject {
         releaseCurrentPlaybackResources()
         audioCacheLease = cacheLease
         offlinePlaybackLease = offlineLease
+        if offlineLease != nil {
+            localAudioPlaybackKind = .downloaded
+        } else if cacheLease != nil {
+            localAudioPlaybackKind = .cached
+        } else {
+            localAudioPlaybackKind = nil
+        }
         let installationID = engineInstallationID
         let sourceID = currentExternalSourceID
         if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial, !ContentDecryption.isEncrypted(remoteURL) {
@@ -1981,7 +2210,18 @@ final class PlayerService: ObservableObject {
                 servedQuality: servedQuality,
                 source: externalSource.map(AudioCacheSource.external) ?? .netease,
                 servedBitrate: externalSource == nil ? nil : externalBitrate,
-                origin: streamOrigin)
+                origin: streamOrigin,
+                onProgress: { [weak self] progress in
+                    guard let self, self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = progress
+                },
+                onCompleted: { [weak self] in
+                    guard let self, self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = nil
+                    if self.localAudioPlaybackKind == nil {
+                        self.localAudioPlaybackKind = .cached
+                    }
+                })
             guard generation == resolveGeneration, installationID == engineInstallationID else {
                 writer?.cancel()
                 return .superseded
@@ -2268,10 +2508,13 @@ final class PlayerService: ObservableObject {
         do {
             guard !offline else { throw URLError(.notConnectedToInternet) }
             let selection = try await AlternativeLyricsAPI.resolve(track: track, source: source, onUpdate: { [weak self] interim in
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    LyricsParser.parse(interim.response, track: track)
+                }.value
                 await MainActor.run {
                     guard let self, self.lyricsRequestID == requestID,
                           self.resolveGeneration == generation, self.currentTrack?.id == track.id else { return }
-                    self.displayLyrics(interim.response)
+                    self.lyrics = parsed
                     self.lyricsSource = source
                     self.resolvedLyricsSource = interim.source
                     self.updateLyricsCursor(at: self.livePlaybackTime)
@@ -2642,7 +2885,11 @@ final class PlayerService: ObservableObject {
             DownloadManager.shared.$network.map { _ in }.eraseToAnyPublisher(),
             DownloadManager.shared.$jobs.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$enableAudioCache.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$wifiPrefetchCount.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$cellularPrefetchCount.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$audioQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$wifiPlaybackQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$cellularPlaybackQuality.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$alwaysHighestAudioQuality.map { _ in }.eraseToAnyPublisher(),
             NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in }.eraseToAnyPublisher(),
         ]
@@ -2666,9 +2913,13 @@ final class PlayerService: ObservableObject {
     /// sources' answers (several scripts and platforms each) only to ask
     /// for the same songs again a moment later.
     private func updatePrefetch() {
+        let prefetchCount = SettingsManager.shared.preferredPrefetchCount(expensiveNetwork: networkState.expensive)
+        let allowsExpensive = SettingsManager.shared.cellularPrefetchCount > 0
         guard isPlaying, SettingsManager.shared.enableAudioCache,
+              prefetchCount > 0,
               let current = currentTrack,
-              QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+              QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                                      allowsExpensive: allowsExpensive)
         else { cancelQishuiPrefetch(); queuePrefetcher.update(nil); return }
         if current.platformSong?.source == .qishui {
             queuePrefetcher.update(nil)
@@ -2677,12 +2928,14 @@ final class PlayerService: ObservableObject {
         }
         cancelQishuiPrefetch()
         guard !SettingsManager.shared.alwaysHighestAudioQuality else { queuePrefetcher.update(nil); return }
-        let upcoming = PrefetchLimits().window(nextCandidates().map(\.track))
+        let upcoming = PrefetchLimits(tracks: prefetchCount).window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let pending = Set(DownloadManager.shared.pendingJobs.map(\.track.id))
         queuePrefetcher.update(.init(currentTrackID: current.id, tracks: upcoming,
                                      quality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
-                                     pendingDownloadTrackIDs: pending),
+                                     pendingDownloadTrackIDs: pending,
+                                     maxTracks: prefetchCount,
+                                     allowsExpensiveNetwork: networkState.expensive && allowsExpensive),
                               held: isBuffering)
     }
 
@@ -2896,6 +3149,19 @@ final class PlayerService: ObservableObject {
         if recentContexts.count > Self.recentContextsLimit {
             recentContexts.removeLast(recentContexts.count - Self.recentContextsLimit)
         }
+        let sample = currentTrack ?? queue.first
+        let fallbackAlbumCover: String? = {
+            guard context.kind == .album else { return nil }
+            if let current = currentTrack, current.album.id == context.id, current.album.picUrl?.isEmpty == false {
+                return current.album.picUrl
+            }
+            return queue.first(where: { $0.album.id == context.id && $0.album.picUrl?.isEmpty == false })?.album.picUrl
+        }()
+        RecentCollectionHistory.shared.record(
+            context: context,
+            coverURL: fallbackAlbumCover,
+            provider: PlatformCatalogStore.shared.provider(ofID: context.id) ?? sample?.provider
+        )
     }
 
     /// Reloads a place from the recents list and starts playing it again.
@@ -3038,21 +3304,35 @@ final class PlayerService: ObservableObject {
         NowPlayingManager.shared.clear()
     }
 
+    private func persistPositionCheckpoint(at seconds: TimeInterval) {
+        guard let track = currentTrack else { return }
+        lastPlaybackCheckpoint = .now
+        let checkpoint = PlaybackPositionCheckpoint(trackID: track.id, currentIndex: currentIndex, progress: seconds)
+        PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
+    }
+
     private func persistState() {
         lastPlaybackCheckpoint = .now
         let state = PlaybackState(session: playbackSession, recentContexts: recentContexts, audioQualityBadge: audioQualityBadgeState)
         PlaybackStateStorage.save(state, to: Self.stateFileURL)
+        let checkpoint = currentTrack.map {
+            PlaybackPositionCheckpoint(trackID: $0.id, currentIndex: currentIndex, progress: progress)
+        }
+        PlaybackStateStorage.save(checkpoint, to: Self.positionFileURL)
     }
 
     private func restoreState() {
         guard let data = try? Data(contentsOf: Self.stateFileURL),
               let state = try? JSONDecoder().decode(PlaybackState.self, from: data)
         else { return }
+        let positionCheckpoint = (try? Data(contentsOf: Self.positionFileURL))
+            .flatMap { try? JSONDecoder().decode(PlaybackPositionCheckpoint?.self, from: $0) }
         // Recents outlive the queue: restore them before bailing out on an
         // empty queue, or the next played track persists an empty list over
         // them and the Dock menu loses its history for good.
         recentContexts = Array((state.recentContexts ?? []).prefix(Self.recentContextsLimit))
-        if let session = state.session {
+        if let rawSession = state.session {
+            let session = rawSession.applying(positionCheckpoint)
             do {
                 try session.validate()
                 applyPlaybackSession(session)
@@ -3087,6 +3367,51 @@ final class PlayerService: ObservableObject {
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         return support.appendingPathComponent("player-state.json")
     }
+
+    private static var positionFileURL: URL {
+        CodaDirectories.applicationSupport().appendingPathComponent("player-position.json")
+    }
+
+    #if DEBUG
+    func configurePreviewIfNeeded() {
+        guard currentTrack == nil else { return }
+        let json = """
+        {
+            "id": 186016,
+            "name": "晴天",
+            "ar": [{"id": 6452, "name": "周杰伦"}],
+            "al": {
+                "id": 18905,
+                "name": "叶惠美",
+                "picUrl": "https://p2.music.126.net/9e2f3081639511936386538000/109951165560300513.jpg"
+            },
+            "dt": 269000,
+            "no": 3
+        }
+        """
+        guard let data = json.data(using: .utf8),
+              let sample = try? JSONDecoder().decode(Track.self, from: data) else { return }
+        queue = [sample]
+        currentIndex = 0
+        currentTrack = sample
+        duration = sample.duration
+        progress = 84
+        servedQuality = "SQ"
+        lyrics = ParsedLyrics(lines: [
+            LyricLine(id: 0, time: 28, text: "故事的小黄花"),
+            LyricLine(id: 1, time: 32, text: "从出生那年就飘着"),
+            LyricLine(id: 2, time: 36, text: "童年的荡秋千"),
+            LyricLine(id: 3, time: 40, text: "随记忆一直晃到现在"),
+            LyricLine(id: 4, time: 78, text: "为你翘课的那一天"),
+            LyricLine(id: 5, time: 82, text: "花落的那一天"),
+            LyricLine(id: 6, time: 86, text: "教室的那一间"),
+            LyricLine(id: 7, time: 90, text: "我怎么看不见"),
+            LyricLine(id: 8, time: 94, text: "消失的下雨天"),
+            LyricLine(id: 9, time: 98, text: "我好想再淋一遍")
+        ])
+        updateLyricsCursor(at: progress)
+    }
+    #endif
 }
 
 import os

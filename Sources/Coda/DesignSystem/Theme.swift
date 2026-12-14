@@ -45,6 +45,8 @@ enum Theme {
         static let large: CGFloat = 12
         /// Playlist and album covers, matching the home radar cards.
         static let cover: CGFloat = 22
+        /// Tall featured / radar cards on the home top row.
+        static let featured: CGFloat = 22
         /// Small square artist portraits (shelves, grids, report tiles).
         static let artist: CGFloat = 12
         static let panel: CGFloat = 20
@@ -75,6 +77,7 @@ enum Theme {
         static let sectionTitle: Font = .title2.weight(.semibold)
         static let detailTitle: Font = .title2.bold()
         static let cardTitle: Font = .headline
+        static let coverCardTitle: Font = .subheadline.weight(.medium)
         static let body: Font = .body
         static let trackTitle: Font = .body.weight(.medium)
         static let secondary: Font = .subheadline
@@ -85,6 +88,7 @@ enum Theme {
         static let sectionTitle: Font = .system(size: 22, weight: .semibold)
         static let detailTitle: Font = .system(size: 22, weight: .bold)
         static let cardTitle: Font = .system(size: 15, weight: .semibold)
+        static let coverCardTitle: Font = .system(size: 13, weight: .medium)
         static let body: Font = .system(size: 13)
         static let trackTitle: Font = .system(size: 13, weight: .medium)
         static let secondary: Font = .system(size: 12)

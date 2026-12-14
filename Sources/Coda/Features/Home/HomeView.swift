@@ -304,6 +304,8 @@ struct CoverCardBody: View {
     var playCount: Int = 0
     var size: CGFloat = Theme.Layout.cardSize
     var cornerRadius: CGFloat = Theme.Radius.cover
+    var titleFont: Font = Theme.Typography.coverCardTitle
+    var titleLineLimit: Int = 1
     var reservesTitleSpace = false
     var badge: MusicProvider?
     /// Shown after the badge, in the same capsule.
@@ -347,19 +349,22 @@ struct CoverCardBody: View {
                 }
                 .animation(AppAnimation.spring, value: isHovering)
 
-            Text(title)
-                .font(Theme.Typography.body.weight(.medium))
-                .lineLimit(2, reservesSpace: reservesTitleSpace)
-                .fixedSize(horizontal: false, vertical: true)
-                .multilineTextAlignment(.leading)
-                .foregroundStyle(.primary)
-                .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
-            if let subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(Theme.Typography.caption)
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                Text(title)
+                    .font(titleFont)
+                    .lineLimit(titleLineLimit, reservesSpace: reservesTitleSpace)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                    .foregroundStyle(.primary)
                     .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(Theme.Typography.caption)
+                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
+                        .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
+                }
             }
         }
         .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))

@@ -101,6 +101,45 @@ final class DownloadSourceSearch: ObservableObject {
         var platforms: [Platform] = []
         var failure: String?
         var isLoading = false
+
+        var hasStarted: Bool {
+            isLoading || failure != nil || platforms.contains { $0.rows.contains { $0.result != nil || $0.isQuerying } }
+        }
+
+        var sortedEntries: [(platform: Platform, row: Row)] {
+            let all = platforms.flatMap { platform in
+                platform.rows.map { (platform: platform, row: $0) }
+            }
+            var found: [(platform: Platform, row: Row, value: DownloadCandidateResult.Found)] = []
+            var pending: [(platform: Platform, row: Row)] = []
+            var failed: [(platform: Platform, row: Row)] = []
+            for entry in all {
+                switch entry.row.result {
+                case .found(let value)?:
+                    found.append((entry.platform, entry.row, value))
+                case nil:
+                    pending.append(entry)
+                case .failed?:
+                    failed.append(entry)
+                }
+            }
+            found.sort { lhs, rhs in
+                let l = DownloadSourceSearch.rank(lhs.value.quality)
+                let r = DownloadSourceSearch.rank(rhs.value.quality)
+                if l != r { return l > r }
+                return (lhs.value.byteCount ?? 0) > (rhs.value.byteCount ?? 0)
+            }
+            return found.map { ($0.platform, $0.row) } + pending + failed
+        }
+
+        var foundCount: Int {
+            platforms.reduce(0) { total, platform in
+                total + platform.rows.filter {
+                    if case .found? = $0.result { return true }
+                    return false
+                }.count
+            }
+        }
     }
 
     /// How a row's request ended, for deciding what to ask next.
@@ -232,6 +271,24 @@ final class DownloadSourceSearch: ObservableObject {
     func query(_ pin: CustomSourcePin) {
         guard !querying.contains(Self.key(pin)) else { return }
         tasks.append(Task { [weak self] in _ = await self?.ask(pin) })
+    }
+
+    /// Rebuilds the list of enabled sources without issuing network requests.
+    func prepare() {
+        refresh()
+    }
+
+    /// Asks every row without an answer for a single custom source.
+    func startSource(id: String, force: Bool = false) {
+        if force {
+            loadFailures[id] = nil
+            transient = transient.filter { !$0.key.hasPrefix("\(id)|") }
+            refresh()
+        }
+        if !force, let existing = sources.first(where: { $0.id == id }), existing.isLoading {
+            return
+        }
+        tasks.append(Task { [weak self] in await self?.askRemaining(sourceID: id) })
     }
 
     /// Asks every row without an answer, each platform stopping at its first

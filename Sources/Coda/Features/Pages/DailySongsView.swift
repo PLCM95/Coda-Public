@@ -3,7 +3,7 @@ import SwiftUI
 struct DailySongsView: View {
     @ObservedObject private var resource = SidebarResources.daily
     @State private var filter = ""
-    @State private var sort: MusicLibrarySort = .original
+    @AppStorage("sort.dailySongs") private var sort: MusicLibrarySort = .original
     private var trackLayout = MusicLibraryTrackLayout()
     @State private var replacements: [Int: Track] = [:]
     private var tracks: [Track] { resource.value.map { replacements[$0.id] ?? $0 } }
@@ -12,6 +12,7 @@ struct DailySongsView: View {
     private var errorMessage: String? { resource.value.isEmpty ? resource.error : nil }
 
     @State private var searchFocused = false
+    @State private var showSearch = false
 
     var phoneLayout = PhonePageLayout()
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
@@ -47,6 +48,9 @@ struct DailySongsView: View {
                     tracks: displayed,
                     source: .daily,
                     context: .daily,
+                    showsLikeButton: true,
+                    showsAlbumSubtitle: !usesPhoneHeader,
+                    showsMoreMenu: true,
                     recommendationContext: account.provider.supports(.recommendationFeedback) ? .daily : nil,
                     onRecommendationReduced: { rejected, replacement in
                         replacements[rejected.id] = replacement
@@ -54,6 +58,10 @@ struct DailySongsView: View {
                 )
             }
         }
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
+        #endif
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: pageTitle, tracks: errorMessage == nil ? tracks : [], isLoading: isLoading && errorMessage == nil,
                         cover: nil, source: .daily, context: .daily)
@@ -65,6 +73,7 @@ struct DailySongsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
         #endif
         .panelRefresh(key: "daily") { await load(force: $0, afresh: $0) }
         .safeAreaInset(edge: .top) {
@@ -82,33 +91,53 @@ struct DailySongsView: View {
             metadataText: [String(localized: "\(tracks.count) 首歌曲"), account.provider.descriptor.dailySongsRefreshNote]
                 .compactMap { $0 }.joined(separator: " · "),
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "在推荐中搜索")
+            searchPlaceholder: String(localized: "在推荐中搜索"),
+            fullBleedArtwork: true,
+            showsInlineSearch: false
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty,
                 isSaving: false, onToggleSaved: {},
                 onPlayAll: { player.play(tracks: displayed, source: .daily, context: .daily) },
+                onShufflePlay: { player.playShuffled(tracks: displayed, source: .daily, context: .daily) },
                 showsSaveButton: false
             ) {
                 Menu {
-                    Menu {
-                        Picker("排序方式", selection: $sort) {
-                            ForEach(MusicLibrarySort.allCases, id: \.self) { order in
-                                Text(LocalizedStringKey(order.rawValue)).tag(order)
+                    #if os(iOS)
+                    if usesPhoneHeader {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
                             }
+                        } label: {
+                            Label("在推荐中搜索", systemImage: "magnifyingglass")
                         }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
-                    DownloadCollectionButton(tracks: tracks, owner: "daily:\(SidebarResources.dailyPeriod())",
-                                             name: pageTitle,
-                                             enabled: !tracks.isEmpty && !isLoading,
-                                             menuPresentation: true)
+                    }
+                    #endif
+                    dailyMoreMenuItems
                 } label: { PlaylistMoreLabel() }
+                .tint(.primary)
                 .accessibilityLabel("更多操作")
                 .accessibilityIdentifier("dailyMoreActions")
             }
         }
+    }
+
+    @ViewBuilder
+    private var dailyMoreMenuItems: some View {
+        Menu {
+            Picker("排序方式", selection: $sort) {
+                ForEach(MusicLibrarySort.allCases, id: \.self) { order in
+                    Text(LocalizedStringKey(order.rawValue)).tag(order)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+        DownloadCollectionButton(tracks: tracks, owner: "daily:\(SidebarResources.dailyPeriod())",
+                                 name: pageTitle,
+                                 enabled: !tracks.isEmpty && !isLoading,
+                                 menuPresentation: true)
     }
 
     private func load(force: Bool = true, afresh: Bool = false) async {

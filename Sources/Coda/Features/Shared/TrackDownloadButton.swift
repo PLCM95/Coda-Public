@@ -6,21 +6,23 @@ import SwiftUI
 struct TrackDownloadButton: View {
     let track: Track
     var isVisible = true
+    var showsCompleted = true
 
     @ObservedObject private var state: TrackDownloadState
     @State private var isSubmitting = false
     @State private var confirmRemoval = false
     @State private var isRemoving = false
 
-    init(track: Track, state: TrackDownloadState? = nil, isVisible: Bool = true) {
+    init(track: Track, state: TrackDownloadState? = nil, isVisible: Bool = true, showsCompleted: Bool = true) {
         self.track = track
         self.isVisible = isVisible
+        self.showsCompleted = showsCompleted
         _state = ObservedObject(wrappedValue: state ?? DownloadManager.shared.trackState(for: track.id))
     }
 
     private var showsControl: Bool {
         track.platformSong?.kugou?.cloud == nil
-            && (isVisible || state.status != nil || state.isDownloaded || isSubmitting || confirmRemoval || isRemoving)
+            && (isVisible || state.status != nil || (showsCompleted && state.isDownloaded) || isSubmitting || confirmRemoval || isRemoving)
     }
 
     var body: some View {

@@ -27,6 +27,7 @@ extension LibraryAccountEntry {
 struct LibraryShortcut: Identifiable {
     let title: String
     let icon: String
+    var isDisabled: Bool = false
     let action: () -> Void
     var id: String { icon }
 }
@@ -38,11 +39,11 @@ struct LibraryAccountHeader: View {
     typealias Entry = LibraryAccountEntry
 
     let entries: [Entry]
-    let hasCloud: Bool
+    let hasCollections: Bool
     let onLogin: () -> Void
-    let onCloud: () -> Void
     let onRecents: () -> Void
     let onDownloads: () -> Void
+    let onCollections: () -> Void
     /// Shortcuts that sit behind "more" where the row is narrow.
     let extras: [LibraryShortcut]
 
@@ -188,15 +189,17 @@ struct LibraryAccountHeader: View {
     // keeps animating its touch response under the push on iOS 26.
     private func labeledRow(includingExtras: Bool) -> some View {
         HStack(spacing: Self.labeledRowSpacing) {
-            cloudButton { LibraryShortcutCapsule(title: String(localized: "云盘"), icon: "icloud") }
-            Button(action: onRecents) { LibraryShortcutCapsule(title: String(localized: "最近"), icon: "clock") }
+            Button(action: onRecents) { LibraryShortcutCapsule(title: String(localized: "历史"), icon: "clock") }
                 .buttonStyle(.pressable)
             Button(action: onDownloads) { LibraryShortcutCapsule(title: String(localized: "下载"), icon: "arrow.down") }
                 .buttonStyle(.pressable)
+            collectionsButton { LibraryShortcutCapsule(title: String(localized: "收藏"), icon: "star") }
             if includingExtras {
                 ForEach(extras) { extra in
                     Button(action: extra.action) { LibraryShortcutCapsule(title: extra.title, icon: extra.icon) }
                         .buttonStyle(.pressable)
+                        .disabled(extra.isDisabled)
+                        .opacity(extra.isDisabled ? 0.4 : 1)
                 }
             } else if !extras.isEmpty {
                 moreMenu(side: LibraryShortcutCapsule.height)
@@ -208,15 +211,15 @@ struct LibraryAccountHeader: View {
     private var circleRow: some View {
         // Equal gaps between the circles, so the row fills the column's width.
         HStack(spacing: 0) {
-            cloudButton { LibraryShortcutCircle(icon: "icloud") }
-            Spacer(minLength: 8)
             Button(action: onRecents) { LibraryShortcutCircle(icon: "clock") }
                 .buttonStyle(.pressable)
-                .accessibilityLabel("最近")
+                .accessibilityLabel("历史")
             Spacer(minLength: 8)
             Button(action: onDownloads) { LibraryShortcutCircle(icon: "arrow.down") }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("下载")
+            Spacer(minLength: 8)
+            collectionsButton { LibraryShortcutCircle(icon: "star") }
             if !extras.isEmpty {
                 Spacer(minLength: 8)
                 moreMenu(side: 48)
@@ -224,19 +227,20 @@ struct LibraryAccountHeader: View {
         }
     }
 
-    private func cloudButton(@ViewBuilder label: () -> some View) -> some View {
-        Button(action: onCloud, label: label)
+    private func collectionsButton(@ViewBuilder label: () -> some View) -> some View {
+        Button(action: onCollections, label: label)
             .buttonStyle(.pressable)
-            .disabled(!hasCloud)
-            .opacity(hasCloud ? 1 : 0.4)
-            .accessibilityLabel("云盘")
-            .accessibilityIdentifier("profileCloud")
+            .disabled(!hasCollections)
+            .opacity(hasCollections ? 1 : 0.4)
+            .accessibilityLabel("收藏")
+            .accessibilityIdentifier("profileCollections")
     }
 
     private func moreMenu(side: CGFloat) -> some View {
         Menu {
             ForEach(extras) { extra in
                 Button(action: extra.action) { Label(extra.title, systemImage: extra.icon) }
+                    .disabled(extra.isDisabled)
             }
         } label: {
             LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)

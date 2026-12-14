@@ -1,5 +1,28 @@
 import SwiftUI
 
+/// Dedicated Explore tab root: every enabled platform's charts and curated playlist shelves.
+struct ExploreView: View {
+    private var phoneLayout = PhonePageLayout()
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScenePreservingScrollView {
+            VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
+                AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
+                ExploreShelves()
+                    .pageHeaderTopPadding(8)
+                PlayerClearanceSpacer()
+            }
+            .pageHeaderTopPadding(phoneLayout.contentInset - 8)
+            .appTabRootTitleLift(pageTopPadding: phoneLayout.contentInset - 8)
+            .padding(.bottom, phoneLayout.contentInset - 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Theme.LikedMusic.background(colorScheme))
+        .appTabRootNavigationTitle(String(localized: "探索"))
+    }
+}
+
 /// The explore page's browse content: every enabled platform's charts, then one
 /// two-row cover shelf per playlist category with all platforms' playlists.
 struct ExploreShelves: View {
@@ -9,21 +32,71 @@ struct ExploreShelves: View {
 
     var body: some View {
         PageSectionStack(spacing: HomeLayout.sectionSpacing) {
-            if aggregate.browsingProviders.contains(where: { $0.supports(.toplists) }) {
-                ExploreToplists(providers: aggregate.browsingProviders)
-                    .pageSection(kind: "explore-toplists", estimatedHeight: 620)
-            }
             ForEach(catalog.categories) { category in
                 ExploreCategoryShelf(category: category)
                     .pageSection(kind: "explore-category", estimatedHeight: 480)
             }
+            ExploreRadiosSection()
+                .pageSection(kind: "explore-radios", estimatedHeight: 420)
         }
         .task(id: ExploreCatalog.providers) { await catalog.load() }
     }
 }
 
+/// Radio shelves moved from Home to the bottom of Explore.
+private struct ExploreRadiosSection: View {
+    @ObservedObject private var homeModel = AggregateHomeModel.shared
+    @Environment(\.openDestination) private var openDestination
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
+            ForEach(homeModel.homes) { home in
+                ExploreProviderRadioShelf(home: home)
+            }
+        }
+        .task(id: homeModel.homes.map(\.id)) {
+            await homeModel.load(force: false)
+        }
+    }
+}
+
+private struct ExploreProviderRadioShelf: View {
+    @ObservedObject var home: AggregateProviderHome
+    @ObservedObject var discovery: HomeDiscoveryModel
+    @Environment(\.openDestination) private var openDestination
+
+    init(home: AggregateProviderHome) {
+        self.home = home
+        self.discovery = home.discovery
+    }
+
+    var body: some View {
+        let radios = home.playlists(in: .radios)
+        if !radios.isEmpty {
+            VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+                AggregateSectionHeader(provider: home.provider, title: home.provider.homeTitle(for: .radios)) {
+                    openDestination(.aggregate(.discovery(home.provider, .radios)))
+                }
+                HomeCoverShelf(items: radios, cardWidth: HomeLayout.coverSize) { playlist in
+                    NavigationLink(value: Destination.playlist(playlist.id)) {
+                        PlaylistCoverCard(playlist: playlist,
+                                          subtitle: playlist.copywriter ?? playlist.creator?.nickname,
+                                          size: HomeLayout.coverSize,
+                                          cornerRadius: HomeLayout.coverCornerRadius,
+                                          badge: home.provider) {
+                            Task { await ExplorePlayback.play(playlist) }
+                        }
+                    }
+                    .buttonStyle(.interactiveCard)
+                }
+            }
+            .accessibilityIdentifier("exploreRadios-\(home.provider.rawValue)")
+        }
+    }
+}
+
 /// The charts of every aggregated platform in one shelf.
-private struct ExploreToplists: View {
+struct ExploreToplists: View {
     let providers: [MusicProvider]
     private var phoneLayout = PhonePageLayout()
     @ObservedObject private var model = HomeViewModel.aggregateToplists
@@ -86,7 +159,9 @@ private struct ExploreCategoryShelf: View {
             } else {
                 HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth) { item in
                     NavigationLink(value: Destination.playlist(item.playlist.id)) {
-                        PlaylistCoverCard(playlist: item.playlist, size: cardWidth,
+                        PlaylistCoverCard(playlist: item.playlist,
+                                          subtitle: category.title == "电台" ? item.playlist.copywriter ?? item.playlist.creator?.nickname : nil,
+                                          size: cardWidth,
                                           cornerRadius: HomeLayout.coverCornerRadius, badge: item.provider) {
                             Task { await ExplorePlayback.play(item.playlist) }
                         }
@@ -126,7 +201,9 @@ struct ExploreCategoryView: View {
                 CardGrid {
                     ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
                         NavigationLink(value: Destination.playlist(item.playlist.id)) {
-                            PlaylistCoverCard(playlist: item.playlist, badge: item.provider) {
+                            PlaylistCoverCard(playlist: item.playlist,
+                                              subtitle: title == "电台" ? item.playlist.copywriter ?? item.playlist.creator?.nickname : nil,
+                                              badge: item.provider) {
                                 Task { await ExplorePlayback.play(item.playlist) }
                             }
                         }

@@ -462,7 +462,7 @@ final class PlatformCatalogStore {
 
     /// NetEase draws 「我喜欢」 as its first song's cover with a heart; the
     /// other platforms get the same artwork, composed by `ImageCache`.
-    private func likedCover(for id: Int) -> String? {
+    func likedCover(for id: Int) -> String? {
         guard let cover = catalog.likedCovers?[id], let url = URL(string: cover) else { return nil }
         return url.markedAsLikedPlaylistCover.absoluteString
     }

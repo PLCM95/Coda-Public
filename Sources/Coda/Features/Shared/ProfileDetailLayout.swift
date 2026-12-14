@@ -14,14 +14,17 @@ struct ProfileDetailLayout: DynamicProperty {
 struct ProfileDetailPage<Content: View>: View {
     var artworkBackdropURL: String?
     var usesArtworkBackdrop: Bool
+    var ignoresTopSafeArea: Bool
     @ViewBuilder var content: () -> Content
     private var layout = ProfileDetailLayout()
     @Environment(\.colorScheme) private var colorScheme
 
     init(artworkBackdropURL: String? = nil, usesArtworkBackdrop: Bool = false,
+         ignoresTopSafeArea: Bool = false,
          @ViewBuilder content: @escaping () -> Content) {
         self.artworkBackdropURL = artworkBackdropURL
         self.usesArtworkBackdrop = usesArtworkBackdrop
+        self.ignoresTopSafeArea = ignoresTopSafeArea
         self.content = content
     }
 
@@ -31,6 +34,10 @@ struct ProfileDetailPage<Content: View>: View {
                 content()
             }
         }
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, ignoresTopSafeArea)
+        .ignoresSafeArea(edges: ignoresTopSafeArea ? .top : [])
+        #endif
         .modifier(DetailArtworkBackground(artworkURL: artworkBackdropURL,
                                          enabled: usesArtworkBackdrop))
     }
@@ -70,26 +77,37 @@ struct ProfileDetailCoverShelf<Content: View>: View {
     }
 }
 
-/// The square artist card used by profile shelves.
+/// The circular artist card used by profile shelves and artist grids.
 struct ProfileDetailArtistCardBody: View {
     let artist: ArtistSummary
+    var titleFont: Font = .footnote.weight(.medium)
     private var layout = ProfileDetailLayout()
 
-    init(artist: ArtistSummary) {
+    init(artist: ArtistSummary, titleFont: Font = .footnote.weight(.medium)) {
         self.artist = artist
+        self.titleFont = titleFont
     }
 
     var body: some View {
+        let side: CGFloat = layout.isCompact ? 80 : 100
         VStack(spacing: Theme.Spacing.small) {
             CachedAsyncImage(url: artist.picUrl?.resizedImageURL(256), animated: false)
-                .frame(width: layout.isCompact ? 80 : 100, height: layout.isCompact ? 80 : 100)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.artist, style: .continuous))
-            Text(artist.name)
-                .font(Theme.Typography.cardTitle)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+                .frame(width: side, height: side)
+                .clipShape(Circle())
+            SyncedMarqueePair(
+                resetKey: "\(artist.id)-\(artist.name)",
+                alignment: .center,
+                showsSecondary: false
+            ) {
+                Text(artist.name)
+                    .font(titleFont)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            } secondary: {
+                EmptyView()
+            }
         }
-        .frame(width: layout.isCompact ? 80 : 100)
+        .frame(width: side)
         .contentShape(Rectangle())
     }
 }

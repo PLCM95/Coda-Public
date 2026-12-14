@@ -235,7 +235,7 @@ final class AggregateMode: ObservableObject {
                 let uid = Int(userID) ?? 0
                 let playlists = try await MusicLibrary.userPlaylists(uid: uid)
                 guard accepts(ticket, gate, provider, userID) else { return }
-                libraries[provider]?.playlists = playlists
+                libraries[provider]?.playlists = playlists.map(PlatformCatalogStore.shared.applyingLikedCover)
                 account.objectWillChange.send()
                 let liked: [Int]
                 if provider == .netease || provider == .qq {
@@ -276,7 +276,10 @@ final class AggregateMode: ObservableObject {
 
     func isCreated(_ playlist: PlaylistSummary, on provider: MusicProvider) -> Bool {
         if provider == account.provider {
-            return playlist.id == account.likedSongsPlaylist?.id || account.createdPlaylists.contains { $0.id == playlist.id }
+            if playlist.id == account.likedSongsPlaylist?.id || playlist.isLikedSongsList { return true }
+            if account.provider == .qishui { return !playlist.subscribed }
+            guard let uid = account.profile?.userId else { return false }
+            return playlist.creator?.userId == uid
         }
         if playlist.isLikedSongsList { return true }
         if playlist.subscribed { return false }

@@ -358,7 +358,7 @@ struct SearchView: View {
             session.setQuery(newValue)
         }
         .appTabRootNavigationTitle(searchText.isEmpty
-                                ? String(localized: "探索")
+                                ? String(localized: "搜索")
                                 : String(localized: "搜索：\(searchText)"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
         .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText)") {
@@ -485,8 +485,12 @@ struct SearchView: View {
                         .id(aggregating ? session.scope.title : "")
                         .contentCrossfade(on: session.scope)
                 } else {
-                    // 探索 has no separate 精选 page in any layout: browse here.
-                    ExploreShelves()
+                    let chartProviders = mode.browsingProviders.isEmpty
+                        ? [MusicProviderContext.shared.current]
+                        : mode.browsingProviders
+                    if chartProviders.contains(where: { $0.supports(.toplists) }) {
+                        ExploreToplists(providers: chartProviders)
+                    }
                 }
                 PlayerClearanceSpacer()
             }
@@ -759,7 +763,7 @@ private struct SearchResultsView: View {
             if !model.artists.isEmpty {
                 Shelf(title: "歌手", seeAll: { showAll(.artists) },
                       itemCount: model.artists.count, resetKey: model.artists.first?.id,
-                      loading: model.horizontalLoading(for: .artists), cornerRadius: Theme.Radius.artist, cardWidth: SearchLayout.artistSize) { visibleCount in
+                      loading: model.horizontalLoading(for: .artists), cornerRadius: SearchLayout.artistSize / 2, cardWidth: SearchLayout.artistSize) { visibleCount in
                     artistCards(model.artists.prefix(visibleCount))
                 }
             }
@@ -810,7 +814,7 @@ private struct SearchResultsView: View {
                 VStack(spacing: Theme.Spacing.small) {
                     CachedAsyncImage(url: artist.picUrl?.resizedImageURL(256))
                         .frame(width: SearchLayout.artistSize, height: SearchLayout.artistSize)
-                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.artist, style: .continuous))
+                        .clipShape(Circle())
                     Text(artist.name)
                         .font(Theme.Typography.body.weight(.medium))
                         .foregroundStyle(.primary)

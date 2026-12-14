@@ -218,7 +218,7 @@ struct CollectionsView: View {
                 let item = page.version(of: album)
                 Button { open(album.id) } label: {
                     AlbumWallCard(album: item, fallbackCover: album.shown.picUrl, providers: album.providers,
-                                  cornerRadius: phoneLayout.isEnabled ? 16 : Theme.Radius.cover)
+                                  cornerRadius: Theme.Radius.cover)
                 }
                 .buttonStyle(.interactiveCard)
                 .contextMenu {
@@ -235,7 +235,7 @@ struct CollectionsView: View {
     }
 
     private var artistWall: some View {
-        CardGrid(minWidth: 140, fixedColumnWidth: false) {
+        CardGrid(minWidth: 140, fixedColumnWidth: false, compactColumns: 3) {
             ForEach(artists) { artist in
                 let item = page.version(of: artist)
                 Button { openDestination(.artist(item.id)) } label: {
@@ -342,7 +342,7 @@ struct LibrarySectionView: View {
                     EmptyStateView(icon: "square.stack", title: "暂无内容")
                         .frame(maxWidth: .infinity, minHeight: 300)
                 } else {
-                    CardGrid {
+                    CardGrid(compactColumns: section == .artists ? 3 : 2) {
                         switch section {
                         case .createdPlaylists, .subscribedPlaylists:
                             ForEach(playlists) { playlist in
@@ -362,6 +362,7 @@ struct LibrarySectionView: View {
                             ForEach(account.likedArtists) { artist in
                                 NavigationLink(value: Destination.artist(artist.id)) {
                                     ProfileDetailArtistCardBody(artist: artist)
+                                        .frame(maxWidth: .infinity)
                                 }.buttonStyle(.interactiveCard)
                             }
                         }

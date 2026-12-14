@@ -34,6 +34,24 @@ enum CustomSourceDownload {
         }
     }
 
+    /// Resolves directly from the track's own official platform at the requested tier.
+    static func officialResource(track: Track, level: String, accountScope: String) async throws -> OfflineAudioResource {
+        guard track.id != 0, track.duration > 0 else { throw OfflineAudioError.unavailable }
+        let quality = AudioQuality(rawValue: level) ?? .exhigh
+        guard let data = try await MusicLibrary.preferredSongURL(id: track.id, quality: quality, alwaysHighest: false) else {
+            throw AudioSourceMiss.noStream(String(localized: "官方音源未返回可下载地址"))
+        }
+        try Task.checkCancellation()
+        if data.freeTrialInfo != nil {
+            throw AudioSourceMiss.noStream(String(localized: "官方音源仅提供试听片段"))
+        }
+        guard let rawURL = data.url, let url = track.playbackURL(rawURL) else {
+            throw AudioSourceMiss.noStream(String(localized: "官方音源未返回可下载地址"))
+        }
+        let reported = data.level.flatMap(AudioQuality.init(rawValue:))
+        return try await resource(track: track, url: url, reported: reported, wanted: quality, accountScope: accountScope)
+    }
+
     /// The address one script gives for one platform and tier: what the user
     /// picked in the source list. Retries ask the same script again.
     static func resource(track: Track, pin: CustomSourcePin, accountScope: String) async throws -> OfflineAudioResource {

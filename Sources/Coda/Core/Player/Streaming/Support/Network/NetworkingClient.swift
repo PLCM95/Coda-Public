@@ -62,6 +62,7 @@ final class NetworkingClient {
     weak var delegate: NetworkSessionDelegate?
     let networkQueue: DispatchQueue
     private let httpDataSink: ((HTTPAudioDataChunk) -> Void)?
+    let cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)?
 
     var tasksLock = UnfairLock()
     var tasks = BiMap<URLSessionTask, NetworkDataStream>()
@@ -69,9 +70,11 @@ final class NetworkingClient {
     init(configuration: URLSessionConfiguration = .networkingConfiguration,
          delegate: NetworkSessionDelegate = NetworkSessionDelegate(),
          networkQueue: DispatchQueue = DispatchQueue(label: "audio.streaming.session.network.queue"),
-         httpDataSink: ((HTTPAudioDataChunk) -> Void)? = nil)
+         httpDataSink: ((HTTPAudioDataChunk) -> Void)? = nil,
+         cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil)
     {
         self.httpDataSink = httpDataSink
+        self.cachedChunkReader = cachedChunkReader
         delegate.httpDataSink = httpDataSink
         let delegateQueue = operationQueue(underlyingQueue: networkQueue)
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)

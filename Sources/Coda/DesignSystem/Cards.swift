@@ -139,6 +139,7 @@ struct CardGrid<Content: View>: View {
     var minWidth: CGFloat = Theme.Layout.cardSize
     /// Cover grids keep every column at exactly the shared card size.
     var fixedColumnWidth = true
+    var compactColumns = 2
     @ViewBuilder var content: () -> Content
 
     #if os(iOS)
@@ -150,8 +151,8 @@ struct CardGrid<Content: View>: View {
 
     private var columns: [GridItem] {
         isCompact
-            ? [GridItem(.flexible(), spacing: Theme.Spacing.component, alignment: .top),
-               GridItem(.flexible(), spacing: Theme.Spacing.component, alignment: .top)]
+            ? Array(repeating: GridItem(.flexible(), spacing: Theme.Spacing.component, alignment: .top),
+                    count: max(1, compactColumns))
             : [GridItem(.adaptive(minimum: minWidth, maximum: fixedColumnWidth ? minWidth : minWidth + 40),
                         spacing: Theme.Spacing.component, alignment: .top)]
     }

@@ -12,24 +12,42 @@ final class DetailArtworkAssets: @unchecked Sendable {
     let red: Double
     let green: Double
     let blue: Double
+    let darkRed: Double
+    let darkGreen: Double
+    let darkBlue: Double
     let isDark: Bool
     let blurredImage: CGImage?
 
-    init(red: Double, green: Double, blue: Double, isDark: Bool, blurredImage: CGImage?) {
+    init(red: Double, green: Double, blue: Double,
+         darkRed: Double, darkGreen: Double, darkBlue: Double,
+         isDark: Bool, blurredImage: CGImage?) {
         self.red = red
         self.green = green
         self.blue = blue
+        self.darkRed = darkRed
+        self.darkGreen = darkGreen
+        self.darkBlue = darkBlue
         self.isDark = isDark
         self.blurredImage = blurredImage
     }
 
     static func fallback(dark: Bool) -> DetailArtworkAssets {
-        let value = dark ? 0.16 : 0.88
+        let value = dark ? 0.11 : 0.88
         return DetailArtworkAssets(red: value, green: value, blue: value,
-                                       isDark: dark, blurredImage: nil)
+                                   darkRed: 0.11, darkGreen: 0.11, darkBlue: 0.11,
+                                   isDark: dark, blurredImage: nil)
     }
 
-    var background: Color { Color(.sRGB, red: red, green: green, blue: blue, opacity: 1) }
+    func effectiveDark(for systemScheme: ColorScheme) -> Bool {
+        systemScheme == .dark || isDark
+    }
+
+    func background(for systemScheme: ColorScheme) -> Color {
+        if systemScheme == .dark && !isDark {
+            return Color(.sRGB, red: darkRed, green: darkGreen, blue: darkBlue, opacity: 1)
+        }
+        return Color(.sRGB, red: red, green: green, blue: blue, opacity: 1)
+    }
 }
 
 actor DetailArtworkProvider {
@@ -40,17 +58,76 @@ actor DetailArtworkProvider {
         let assets: DetailArtworkAssets
         init(_ assets: DetailArtworkAssets) { self.assets = assets }
     }
-    private let cache: NSCache<NSURL, Box> = {
+    private final class BlurBox: NSObject {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
+    }
+    private nonisolated(unsafe) let cache: NSCache<NSURL, Box> = {
         let cache = NSCache<NSURL, Box>()
         cache.countLimit = 80
         cache.totalCostLimit = 12 * 1_024 * 1_024
         return cache
     }()
+    private nonisolated(unsafe) let blurCache: NSCache<NSString, BlurBox> = {
+        let cache = NSCache<NSString, BlurBox>()
+        cache.countLimit = 60
+        cache.totalCostLimit = 16 * 1_024 * 1_024
+        return cache
+    }()
 
     private var inflight: [URL: Task<DetailArtworkAssets?, Never>] = [:]
 
-    func cachedAssets(for url: URL) -> DetailArtworkAssets? {
+    nonisolated func cachedAssets(for url: URL) -> DetailArtworkAssets? {
         cache.object(forKey: url as NSURL)?.assets
+    }
+
+    private nonisolated static func blurCacheKey(url: URL, pixelLimit: Int, radius: Float) -> NSString {
+        "\(url.absoluteString)#blur=\(pixelLimit):\(Int((radius * 10).rounded()))" as NSString
+    }
+
+    nonisolated func cachedBlurredArtwork(for url: URL, pixelLimit: Int = 256, radius: Float = 16) -> CGImage? {
+        blurCache.object(forKey: Self.blurCacheKey(url: url, pixelLimit: pixelLimit, radius: radius))?.image
+    }
+
+    private func loadCIImage(for url: URL, pixelLimit: Int) async throws -> CIImage? {
+        let resizedURL = url.absoluteString.resizedImageURL(pixelLimit) ?? url
+        if let cachedPlatformImage = await ImageCache.shared.image(for: resizedURL),
+           let cgImage = cachedPlatformImage.cgImageRef {
+            return CIImage(cgImage: cgImage)
+        }
+        let (data, _) = try await URLSession.shared.data(from: resizedURL.imageSourceURL)
+        try Task.checkCancellation()
+        return CIImage(data: data, options: [.applyOrientationProperty: true])
+    }
+
+    func blurredArtwork(for url: URL, pixelLimit: Int = 256, radius: Float = 16) async -> CGImage? {
+        let key = Self.blurCacheKey(url: url, pixelLimit: pixelLimit, radius: radius)
+        if let cached = blurCache.object(forKey: key) { return cached.image }
+        do {
+            guard var image = try await loadCIImage(for: url, pixelLimit: pixelLimit) else { return nil }
+            try Task.checkCancellation()
+            let limit = CGFloat(pixelLimit)
+            let dimension = max(image.extent.width, image.extent.height)
+            if dimension > limit {
+                let scale = CIFilter.lanczosScaleTransform()
+                scale.inputImage = image
+                scale.scale = Float(limit / dimension)
+                scale.aspectRatio = 1
+                image = scale.outputImage ?? image
+            }
+            let extent = image.extent.integral
+            guard extent.width > 0, extent.height > 0 else { return nil }
+            let blur = CIFilter.gaussianBlur()
+            blur.inputImage = image.clampedToExtent()
+            blur.radius = radius
+            guard let output = blur.outputImage?.cropped(to: extent),
+                  let cgImage = context.createCGImage(output, from: extent, format: .RGBA8, colorSpace: colorSpace)
+            else { return nil }
+            blurCache.setObject(BlurBox(cgImage), forKey: key, cost: cgImage.width * cgImage.height * 4)
+            return cgImage
+        } catch {
+            return nil
+        }
     }
 
     func assets(for url: URL) async -> DetailArtworkAssets? {
@@ -92,9 +169,15 @@ actor DetailArtworkProvider {
         let red = Double(pixel[0]) / 255
         let green = Double(pixel[1]) / 255
         let blue = Double(pixel[2]) / 255
-        let isDark = red * 0.2126 + green * 0.7152 + blue * 0.0722 < 0.52
+        let luminance = red * 0.2126 + green * 0.7152 + blue * 0.0722
+        let isDark = luminance < 0.52
         let sourceWeight = isDark ? 0.38 : 0.30
         let neutral = isDark ? 0.055 * 0.62 : 0.94 * 0.70
+        let darkScale = luminance > 0.32 ? (0.32 / luminance) : 1.0
+        let darkNeutral = 0.055 * 0.62
+        let darkRed = red * darkScale * 0.38 + darkNeutral
+        let darkGreen = green * darkScale * 0.38 + darkNeutral
+        let darkBlue = blue * darkScale * 0.38 + darkNeutral
         let blur = CIFilter.gaussianBlur()
         blur.inputImage = image.clampedToExtent()
         blur.radius = 18
@@ -105,6 +188,9 @@ actor DetailArtworkProvider {
         let assets = DetailArtworkAssets(red: red * sourceWeight + neutral,
                                          green: green * sourceWeight + neutral,
                                          blue: blue * sourceWeight + neutral,
+                                         darkRed: darkRed,
+                                         darkGreen: darkGreen,
+                                         darkBlue: darkBlue,
                                          isDark: isDark, blurredImage: blurred)
         cache.setObject(Box(assets), forKey: url as NSURL,
                         cost: blurred.map { $0.width * $0.height * 4 } ?? 0)
@@ -122,12 +208,22 @@ struct DetailArtworkBackground: ViewModifier {
     @State private var foregroundScheme: ColorScheme?
 
     private var palette: DetailArtworkAssets {
-        assets ?? .fallback(dark: systemScheme == .dark)
+        if let assets { return assets }
+        if let url = artworkURL.flatMap(URL.init(string:)),
+           let cached = DetailArtworkProvider.shared.cachedAssets(for: url) {
+            return cached
+        }
+        return .fallback(dark: systemScheme == .dark)
     }
 
     var phoneLayout = PhonePageLayout()
     private var usesArtworkBackground: Bool {
         enabled && phoneLayout.isEnabled
+    }
+
+    private var resolvedForegroundScheme: ColorScheme {
+        if systemScheme == .dark { return .dark }
+        return foregroundScheme ?? systemScheme
     }
 
     func body(content: Content) -> some View {
@@ -137,7 +233,7 @@ struct DetailArtworkBackground: ViewModifier {
                     GeometryReader { geometry in
                         ZStack {
                             // Keep the base opaque while complete background layers dissolve.
-                            DetailArtworkAssets.fallback(dark: systemScheme == .dark).background
+                            DetailArtworkAssets.fallback(dark: systemScheme == .dark).background(for: systemScheme)
                             artworkLayer(palette, size: geometry.size)
                                 .id(backgroundID)
                                 // Keep outgoing layers opaque until the incoming layer
@@ -153,19 +249,20 @@ struct DetailArtworkBackground: ViewModifier {
                     .ignoresSafeArea().accessibilityHidden(true)
                 } else {
                     Theme.LikedMusic.background(systemScheme)
+                        .ignoresSafeArea()
                 }
             }
             .preference(key: AppPageBackgroundKey.self,
-                        value: usesArtworkBackground ? palette.background : nil)
-            .environment(\.colorScheme, usesArtworkBackground ? (foregroundScheme ?? systemScheme) : systemScheme)
+                        value: usesArtworkBackground ? palette.background(for: systemScheme) : nil)
+            .environment(\.colorScheme, usesArtworkBackground ? resolvedForegroundScheme : systemScheme)
             #if os(iOS)
-            .modifier(LegacyBarColorScheme(scheme: usesArtworkBackground ? (foregroundScheme ?? systemScheme) : systemScheme))
+            .modifier(LegacyBarColorScheme(scheme: usesArtworkBackground ? resolvedForegroundScheme : systemScheme))
             #endif
             .task(id: "\(artworkURL ?? ""):\(usesArtworkBackground)") {
                 guard usesArtworkBackground,
                       let url = artworkURL.flatMap(URL.init(string:)) else { return }
                 let provider = DetailArtworkProvider.shared
-                let cached = await provider.cachedAssets(for: url)
+                let cached = provider.cachedAssets(for: url)
                 let loaded: DetailArtworkAssets?
                 if let cached { loaded = cached }
                 else { loaded = await provider.assets(for: url) }
@@ -189,21 +286,79 @@ struct DetailArtworkBackground: ViewModifier {
     }
 
     private func artworkLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
-        ZStack {
-            palette.background
+        let isDark = palette.effectiveDark(for: systemScheme)
+        let isDimmedLightCover = systemScheme == .dark && !palette.isDark
+        return ZStack {
+            palette.background(for: systemScheme)
             if let image = palette.blurredImage {
                 Image(decorative: image, scale: 1)
                     .resizable().scaledToFill()
                     .frame(width: size.width, height: size.height)
-                    .opacity(0.22)
+                    .opacity(isDimmedLightCover ? 0.08 : 0.22)
             }
-            LinearGradient(colors: palette.isDark
-                ? [.black.opacity(0.08), .black.opacity(0.24), .black.opacity(0.40)]
-                : [.white.opacity(0.06), .white.opacity(0.16), .white.opacity(0.30)],
+            LinearGradient(colors: isDimmedLightCover
+                ? [.black.opacity(0.22), .black.opacity(0.42), .black.opacity(0.58)]
+                : (isDark
+                    ? [.black.opacity(0.08), .black.opacity(0.24), .black.opacity(0.40)]
+                    : [.white.opacity(0.06), .white.opacity(0.16), .white.opacity(0.30)]),
                 startPoint: .top, endPoint: .bottom)
         }
         .frame(width: size.width, height: size.height)
         .clipped()
+    }
+}
+
+/// Renders a downscaled, once-baked CoreImage Gaussian blur so hero mirrors and
+/// full-screen backdrops never pay a live multi-pass GPU blur on every scroll frame.
+struct PreblurredArtworkView: View {
+    let artworkURL: String?
+    var pixelLimit: Int
+    var radius: Float
+    @State private var loaded: (key: String, image: CGImage)?
+
+    init(artworkURL: String?, pixelLimit: Int = 256, radius: Float = 16) {
+        self.artworkURL = artworkURL
+        self.pixelLimit = pixelLimit
+        self.radius = radius
+    }
+
+    private var url: URL? {
+        artworkURL.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+    }
+
+    private var requestKey: String {
+        "\(artworkURL ?? "")|\(pixelLimit)|\(radius)"
+    }
+
+    private var currentImage: CGImage? {
+        if let loaded, loaded.key == requestKey { return loaded.image }
+        guard let url else { return nil }
+        return DetailArtworkProvider.shared.cachedBlurredArtwork(for: url, pixelLimit: pixelLimit, radius: radius)
+    }
+
+    var body: some View {
+        Group {
+            if let cgImage = currentImage {
+                Image(decorative: cgImage, scale: 1)
+                    .resizable()
+            } else {
+                Color.clear
+            }
+        }
+        .task(id: requestKey) {
+            guard let url else {
+                loaded = nil
+                return
+            }
+            let key = requestKey
+            if let cached = DetailArtworkProvider.shared.cachedBlurredArtwork(for: url, pixelLimit: pixelLimit, radius: radius) {
+                loaded = (key, cached)
+                return
+            }
+            guard let image = await DetailArtworkProvider.shared.blurredArtwork(for: url, pixelLimit: pixelLimit, radius: radius),
+                  !Task.isCancelled else { return }
+            loaded = (key, image)
+        }
     }
 }
 

@@ -125,7 +125,8 @@ struct AppIconImage: View {
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         } else {
             Image(systemName: "music.note")
-                .font(.system(size: 40, weight: .semibold))
+                .resizable()
+                .scaledToFit()
                 .foregroundStyle(.tint)
         }
         #endif
@@ -133,6 +134,9 @@ struct AppIconImage: View {
 
     #if os(iOS)
     private static let primaryIcon: UIImage? = {
+        if let logo = UIImage(named: "CodaLogo") {
+            return logo
+        }
         for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
             guard let icons = Bundle.main.object(forInfoDictionaryKey: key) as? [String: Any],
                   let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],

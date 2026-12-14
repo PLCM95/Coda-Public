@@ -120,6 +120,7 @@ struct MainWindow: View {
     @State private var leavingTabCoveredByCoverFlow = false
     @State private var slideCount = 0
     @State private var homePath: [Destination] = []
+    @State private var explorePath: [Destination] = []
     @State private var searchPath: [Destination] = []
     @State private var libraryPath: [Destination] = []
     @State private var searchFocusRequested = false
@@ -139,6 +140,7 @@ struct MainWindow: View {
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
         switch tab {
         case .home: return $homePath
+        case .explore: return $explorePath
         case .search: return $searchPath
         case .library: return $libraryPath
         }
@@ -203,6 +205,7 @@ struct MainWindow: View {
         stageWithLifecycle
             .onChange(of: accountSession.sessionRevision) { _ in
                 homePath = []
+                explorePath = []
                 searchPath = []
                 libraryPath = []
                 selectedTab = .home
@@ -608,6 +611,7 @@ struct MainWindow: View {
         let path = binding(for: tab)
         let scrollSection: SidebarItem = switch tab {
         case .home: .home
+        case .explore: .explore
         case .search: .search
         case .library: .account
         }
@@ -777,6 +781,7 @@ struct MainWindow: View {
     private func popToRoot(_ tab: IOSTab) {
         switch tab {
         case .home: homePath = []
+        case .explore: explorePath = []
         case .search: searchPath = []
         case .library: libraryPath = []
         }
@@ -834,6 +839,8 @@ struct MainWindow: View {
             switch item {
             case .home:
                 openShortcut(.tab(.home))
+            case .explore:
+                openShortcut(.tab(.explore))
             case .search:
                 openShortcut(.tab(.search))
             case .account:
@@ -1194,12 +1201,12 @@ struct ToastView: View {
 
     var body: some View {
         Text(toast.message)
-            .font(.system(size: 12.5, weight: .medium))
-            .multilineTextAlignment(.leading)
+            .font(.system(size: 13, weight: .medium))
+            .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .compatGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .compatGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
     }
 }
@@ -1244,6 +1251,8 @@ struct SidebarDestinationView: View {
             DownloadedMusicView()
         case .home:
             HomeView()
+        case .explore:
+            ExploreView().id(account.sessionRevision)
         case .fm:
             FMView()
         case .account:
@@ -1252,7 +1261,6 @@ struct SidebarDestinationView: View {
             SettingsView()
                 .navigationTitle("设置")
         case .search:
-            // 探索 (search plus the 精选 shelves) lives in the detail column on both Mac and iPad.
             SearchView(query: "", focusRequested: searchFocusRequested).id(account.sessionRevision)
         case .likedSongs:
             if account.likedSongsPlaylist != nil || !AggregateMode.shared.providers.isEmpty {
@@ -1288,3 +1296,19 @@ struct SidebarDestinationView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+#if DEBUG
+#Preview("主窗口") {
+    #if os(macOS)
+    MainWindow()
+        .environmentObject(PlayerService.shared)
+        .environmentObject(AccountStore.shared)
+        .environmentObject(SettingsManager.shared)
+        .environmentObject(ToastCenter.shared)
+        .tint(Theme.accent)
+        .frame(width: 1000, height: 680)
+    #else
+    IOSMainWindow()
+    #endif
+}
+#endif

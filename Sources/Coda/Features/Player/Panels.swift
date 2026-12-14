@@ -244,11 +244,21 @@ private struct QueueRow: View {
 
     private var player: PlayerService { .shared }
     @State private var isHovering = false
+    @ObservedObject private var downloadState: TrackDownloadState
+
+    init(track: Track, isCurrent: Bool, upcomingIndex: Int? = nil) {
+        self.track = track
+        self.isCurrent = isCurrent
+        self.upcomingIndex = upcomingIndex
+        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+    }
+
+    private var needsNetwork: Bool { !isCurrent && downloadState.needsNetwork }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.small) {
             Button {
-                guard !isCurrent else { return }
+                guard !isCurrent, !needsNetwork else { return }
                 if let upcomingIndex { player.jumpToUpcoming(at: upcomingIndex, matching: track.id) }
                 else { player.jumpTo(track) }
             } label: {
@@ -271,6 +281,10 @@ private struct QueueRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .opacity(needsNetwork ? 0.38 : 1)
+            .saturation(needsNetwork ? 0.25 : 1)
+            .disabled(needsNetwork)
+            .allowsHitTesting(!needsNetwork)
 
             #if os(macOS)
             TrackDownloadButton(track: track, isVisible: isHovering)

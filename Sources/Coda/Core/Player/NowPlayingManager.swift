@@ -1,3 +1,7 @@
+#if os(iOS)
+import AVFoundation
+import UIKit
+#endif
 import Combine
 import Foundation
 import MediaPlayer
@@ -9,8 +13,12 @@ final class NowPlayingManager {
 
     private weak var player: PlayerService?
     private var artworkTask: Task<Void, Never>?
+    #if os(iOS)
+    private var animatedArtworkTask: Task<Void, Never>?
+    #endif
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
+    private var elapsedAnchor: (elapsed: TimeInterval, rate: Double, uptime: TimeInterval)?
 
     private init() {}
 
@@ -148,9 +156,17 @@ final class NowPlayingManager {
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = .playing
+        elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
         refreshLikeState()
 
         artworkTask?.cancel()
+        #if os(iOS)
+        animatedArtworkTask?.cancel()
+        animatedArtworkTask = nil
+        if #available(iOS 26.0, *), SettingsManager.shared.motionCoverEnabled {
+            startAnimatedArtworkTask(for: track)
+        }
+        #endif
         // 1024px: the lock screen's tap-to-fullscreen artwork presentation
         // needs high-resolution art to engage.
         guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
@@ -168,6 +184,14 @@ final class NowPlayingManager {
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let anchor = elapsedAnchor, anchor.rate == rate {
+            let projected = anchor.elapsed + max(0, now - anchor.uptime) * anchor.rate
+            if abs(projected - elapsed) < 0.85 {
+                return
+            }
+        }
+        elapsedAnchor = (elapsed, rate, now)
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -177,9 +201,70 @@ final class NowPlayingManager {
     func clear() {
         artworkTask?.cancel()
         artworkTask = nil
+        #if os(iOS)
+        animatedArtworkTask?.cancel()
+        animatedArtworkTask = nil
+        #endif
         info = [:]
+        elapsedAnchor = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         MPRemoteCommandCenter.shared().likeCommand.isActive = false
     }
+
+    #if os(iOS)
+    @available(iOS 26.0, *)
+    private func startAnimatedArtworkTask(for track: Track) {
+        let supportedKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+        guard supportedKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
+                || supportedKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) else {
+            return
+        }
+
+        let cached = MotionCoverStore.shared.cached(for: track)
+        animatedArtworkTask = Task { [weak self] in
+            if cached == nil {
+                // Skipping through songs should not trigger Apple Music lookups for each track.
+                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            }
+            guard let videoURL = await MotionCoverStore.shared.video(for: track),
+                  !Task.isCancelled else { return }
+
+            let asset = AVURLAsset(url: videoURL)
+            guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
+                  !Task.isCancelled else { return }
+            let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? .zero
+            let transform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
+            let transformed = naturalSize.applying(transform)
+            let width = abs(transformed.width)
+            let height = abs(transformed.height)
+            guard width > 0, height > 0 else { return }
+
+            let isTall = height > width * 1.15
+            let key = isTall ? MPNowPlayingInfoProperty3x4AnimatedArtwork : MPNowPlayingInfoProperty1x1AnimatedArtwork
+            guard supportedKeys.contains(key) else { return }
+
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            let previewCGImage = try? await generator.image(at: .zero).image
+            guard !Task.isCancelled else { return }
+            let previewImage = previewCGImage.map { UIImage(cgImage: $0) }
+
+            let artworkID = "\(track.album.id)-\(videoURL.lastPathComponent)"
+            let animatedArtwork = MPMediaItemAnimatedArtwork(
+                artworkID: artworkID,
+                previewImageRequestHandler: { _, completion in
+                    completion(previewImage)
+                },
+                videoAssetFileURLRequestHandler: { _, completion in
+                    completion(FileManager.default.fileExists(atPath: videoURL.path) ? videoURL : nil)
+                }
+            )
+
+            guard let self, !Task.isCancelled else { return }
+            self.info[key] = animatedArtwork
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+        }
+    }
+    #endif
 }

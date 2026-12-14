@@ -5,25 +5,34 @@ import SwiftUI
 struct IOSInlinePlaybackQueueView: View {
     @EnvironmentObject private var player: PlayerService
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
+    @Environment(\.nowPlayingHeaderSpacing) private var headerSpacing
     @State private var rows: [InlineQueueItem] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.component) {
-            HStack(alignment: .center, spacing: Theme.Spacing.small) {
-                VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                    Text("待播清单")
-                        .font(Theme.Typography.sectionTitle.weight(.bold))
-                    Text("\(player.upcomingTracks.count) 首歌曲")
-                        .font(Theme.Typography.secondary.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.55))
-                }
+            HStack(alignment: .lastTextBaseline, spacing: Theme.Spacing.small) {
+                Text("待播清单")
+                    .font(Theme.Typography.sectionTitle.weight(.bold))
                 Spacer(minLength: 8)
+                Text("\(player.upcomingTracks.count) 首歌曲")
+                    .font(Theme.Typography.secondary.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.55))
             }
+            .frame(minHeight: 32, alignment: .center)
             .padding(.horizontal, flushPanelEdges ? 0 : Theme.Spacing.small)
 
             List {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
-                    inlineRow(item.track, upcomingIndex: index)
+                    InlineQueueTrackRow(
+                        track: item.track,
+                        upcomingIndex: index,
+                        canMoveUp: index > 0,
+                        canMoveDown: index + 1 < rows.count,
+                        onJump: { player.jumpToUpcoming(at: index, matching: item.track.id) },
+                        onRemove: { player.removeUpcoming(at: index, matching: item.track.id) },
+                        onMoveUp: { moveRow(at: index, to: index - 1) },
+                        onMoveDown: { moveRow(at: index, to: index + 2) }
+                    )
                         .listRowInsets(EdgeInsets(top: 7, leading: flushPanelEdges ? 0 : 8, bottom: 7, trailing: flushPanelEdges ? 0 : 8))
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
@@ -63,10 +72,17 @@ struct IOSInlinePlaybackQueueView: View {
         }
         .foregroundStyle(.white)
         .padding(.horizontal, flushPanelEdges ? 0 : Theme.Layout.trackListInset)
-        .padding(.top, flushPanelEdges ? 0 : Theme.Spacing.component)
+        .padding(.top, titleTopPadding)
         .accessibilityIdentifier("inlinePlaybackQueue")
         .onAppear { reconcile(player.upcomingTracks) }
         .onChange(of: player.upcomingTracks) { reconcile($0) }
+    }
+
+    private var titleTopPadding: CGFloat {
+        if let headerSpacing {
+            return max(0, Theme.Spacing.component + Theme.Spacing.control - headerSpacing)
+        }
+        return flushPanelEdges ? 0 : Theme.Spacing.component
     }
 
     /// Keep a distinct identity per occurrence, including duplicate songs,
@@ -84,9 +100,48 @@ struct IOSInlinePlaybackQueueView: View {
         }
     }
 
-    private func inlineRow(_ track: Track, upcomingIndex: Int) -> some View {
+    private func moveRow(at index: Int, to destination: Int) {
+        let offsets = IndexSet(integer: index)
+        if player.moveUpcoming(from: offsets, to: destination, matching: rows.map { $0.track.id }) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                rows.move(fromOffsets: offsets, toOffset: destination)
+            }
+        }
+    }
+}
+
+private struct InlineQueueTrackRow: View {
+    let track: Track
+    let upcomingIndex: Int
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let onJump: () -> Void
+    let onRemove: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+
+    @ObservedObject private var downloadState: TrackDownloadState
+
+    init(track: Track, upcomingIndex: Int, canMoveUp: Bool, canMoveDown: Bool,
+         onJump: @escaping () -> Void, onRemove: @escaping () -> Void,
+         onMoveUp: @escaping () -> Void, onMoveDown: @escaping () -> Void) {
+        self.track = track
+        self.upcomingIndex = upcomingIndex
+        self.canMoveUp = canMoveUp
+        self.canMoveDown = canMoveDown
+        self.onJump = onJump
+        self.onRemove = onRemove
+        self.onMoveUp = onMoveUp
+        self.onMoveDown = onMoveDown
+        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
+    }
+
+    private var needsNetwork: Bool { downloadState.needsNetwork }
+
+    var body: some View {
         Button {
-            player.jumpToUpcoming(at: upcomingIndex, matching: track.id)
+            guard !needsNetwork else { return }
+            onJump()
         } label: {
             HStack(spacing: Theme.Spacing.control) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(144), animated: false)
@@ -106,31 +161,20 @@ struct IOSInlinePlaybackQueueView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .opacity(needsNetwork ? 0.38 : 1)
+        .saturation(needsNetwork ? 0.25 : 1)
+        .disabled(needsNetwork)
+        .allowsHitTesting(!needsNetwork)
         .contextMenu {
-            Button(role: .destructive) {
-                player.removeUpcoming(at: upcomingIndex, matching: track.id)
-            } label: {
+            Button(role: .destructive, action: onRemove) {
                 Label("从待播清单移除", systemImage: "minus.circle")
             }
         }
         .accessibilityAction(named: Text("上移")) {
-            if upcomingIndex > 0 {
-                moveRow(at: upcomingIndex, to: upcomingIndex - 1)
-            }
+            if canMoveUp { onMoveUp() }
         }
         .accessibilityAction(named: Text("下移")) {
-            if upcomingIndex + 1 < rows.count {
-                moveRow(at: upcomingIndex, to: upcomingIndex + 2)
-            }
-        }
-    }
-
-    private func moveRow(at index: Int, to destination: Int) {
-        let offsets = IndexSet(integer: index)
-        if player.moveUpcoming(from: offsets, to: destination, matching: rows.map { $0.track.id }) {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                rows.move(fromOffsets: offsets, toOffset: destination)
-            }
+            if canMoveDown { onMoveDown() }
         }
     }
 }

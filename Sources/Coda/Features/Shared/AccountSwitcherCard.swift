@@ -111,7 +111,7 @@ struct SwitcherCard: View {
             }
             .frame(width: Self.avatarSize, height: Self.avatarSize)
         } else {
-            CachedAsyncImage(url: identity.avatarURL.flatMap { $0.isEmpty ? nil : URL(string: $0) }) {
+            CachedAsyncImage(url: identity.avatarURL.flatMap { $0.isEmpty ? nil : ($0.resizedImageURL(160) ?? URL(string: $0)) }) {
                 ZStack {
                     Circle().fill(.white.opacity(0.25))
                     Text(String(identity.nickname.prefix(1))).font(.system(size: 16, weight: .semibold))

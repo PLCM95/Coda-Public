@@ -199,7 +199,8 @@ private final class MixCloudsView: PlatformView {
         // place, so resuming never jumps. The published values arrive before
         // they are stored, hence the main queue.
         MainWindowVisibility.shared.$isVisible.removeDuplicates().map { _ in }
-            .merge(with: PlayerService.shared.$showNowPlaying.removeDuplicates().map { _ in },
+            .merge(with: MainWindowVisibility.shared.$isActive.removeDuplicates().map { _ in },
+                   PlayerService.shared.$showNowPlaying.removeDuplicates().map { _ in },
                    NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in MainActor.assumeIsolated { self?.updateFlow() } }

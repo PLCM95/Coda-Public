@@ -74,10 +74,31 @@ struct ArtistDetailView: View {
             }
         }
         .modifier(DetailArtworkBackground(artworkURL: artist?.picUrl))
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        #endif
+        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         .loadingCrossfade(artist == nil && isLoading)
         .musicLibraryNavigationTitle(artist?.name ?? String(localized: "歌手"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if usesPhoneHeader, let artist {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        PlatformPageMenu(page: page(artist), replace: replaceDestination)
+                        DownloadCollectionButton(tracks: hotSongs, owner: "artist:\(artistID)",
+                                                 name: "\(artist.name) · 热门单曲", menuPresentation: true)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .preparesPlatforms(of: page(artist))
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("artistMoreActions")
+                }
+            }
+        }
         #endif
         .panelRefresh(key: "artist:\(artistID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") {
             await load(force: $0)
@@ -143,6 +164,7 @@ struct ArtistDetailView: View {
 
     private func load(force: Bool = true) async {
         guard !isUpdatingFollow else { return }
+        if force { refreshGate.invalidate() }
         let binding = MusicProviderContext.shared.authenticationKey
         if authentication != binding {
             authentication = binding; isFollowed = false; similar = []
@@ -192,7 +214,7 @@ struct ArtistDetailView: View {
                     similar = result
                 }
             } else { similar = [] }
-            success = refreshGate.accepts(ticket) && binding == MusicProviderContext.shared.authenticationKey
+            success = errorMessage == nil && refreshGate.accepts(ticket) && binding == MusicProviderContext.shared.authenticationKey
         } catch {
             guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
             isLoading = false
@@ -212,7 +234,7 @@ struct ArtistDetailView: View {
             subtitle: artist.alias.isEmpty ? String(localized: "歌手") : artist.alias.joined(separator: " / "),
             avatarURL: nil,
             metadataText: catalogText(artist),
-            showsAvatar: false
+            circularArtwork: true, showsAvatar: false, fullBleedArtwork: true
         ) {
             detailActions(artist)
         }
@@ -242,6 +264,11 @@ struct ArtistDetailView: View {
                 player.play(tracks: hotSongs, source: .artist(artistID),
                             context: .artist(id: artistID, name: artist.name))
             },
+            onShufflePlay: {
+                player.playShuffled(tracks: hotSongs, source: .artist(artistID),
+                                    context: .artist(id: artistID, name: artist.name))
+            },
+            showsSaveInTrailingSlot: true,
             saveAccessibilityLabel: isFollowed ? String(localized: "取消关注歌手") : String(localized: "关注歌手"),
             saveAccessibilityIdentifier: "artistFollow",
             horizontalPadding: horizontalPadding
@@ -273,23 +300,24 @@ struct ArtistDetailView: View {
         isUpdatingFollow = true
         let target = !isFollowed
         let binding = MusicProviderContext.shared.authenticationKey
+        isFollowed = target
         Task {
             defer { isUpdatingFollow = false }
             do {
                 try await MusicLibrary.subscribeArtist(id: artistID, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                isFollowed = target
                 ToastCenter.shared.show(isFollowed ? String(localized: "已关注歌手") : String(localized: "已取消关注"))
                 await account.refreshSublists()
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                isFollowed = !target
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }
     }
 
     private var loadingHeader: some View {
-        MusicLibraryHeaderSkeleton(artistHero: true)
+        MusicLibraryHeaderSkeleton(artistHero: true, fullBleedArtwork: true)
     }
 }
 
@@ -327,11 +355,11 @@ struct ArtistSectionView: View {
                     MusicTrackPanel(tracks: songs, source: .artist(artistID),
                                     context: artistName.map { .artist(id: artistID, name: $0) })
                 } else {
-                    CardGrid {
+                    CardGrid(compactColumns: section == .similar ? 3 : 2) {
                         if section == .similar {
                             ForEach(artists) { artist in
                                 NavigationLink(value: Destination.artist(artist.id)) {
-                                    ProfileDetailArtistCardBody(artist: artist)
+                                    ProfileDetailArtistCardBody(artist: artist, titleFont: .footnote.weight(.medium))
                                 }.buttonStyle(.interactiveCard)
                             }
                         } else {

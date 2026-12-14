@@ -30,9 +30,9 @@ struct SidebarView: View {
         Group {
             SidebarSection {
                 row(.home, title: "推荐", icon: "house.fill")
-                // One 探索 entry, as in the tab bar: search with the 精选 shelves under it.
-                row(.search, title: "探索", icon: "safari.fill")
+                row(.explore, title: "探索", icon: "safari.fill")
                 row(.account, title: "音乐库", icon: NavigationSymbol.library)
+                row(.search, title: "搜索", icon: "magnifyingglass")
             } header: {
                 sectionTitle("音乐")
             }
@@ -579,10 +579,10 @@ struct AccountDetailsView: View {
                 detailRefresh.invalidate(); recordsRefresh.invalidate()
             }
             async let profile: Void = loadDetail(force: force)
-            async let ranking: Void = loadRecords(force: force)
+            if rankingOnly { await loadRecords(force: force) }
             await account.refreshLibrary(force: force)
             await account.refreshSublists(force: force)
-            _ = await (profile, ranking)
+            await profile
         }
     }
 
@@ -592,41 +592,39 @@ struct AccountDetailsView: View {
     private var libraryHeader: some View {
         LibraryAccountHeader(
             entries: libraryEntries,
-            hasCloud: aggregate.hasCloud,
+            hasCollections: aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }),
             onLogin: openLogin.callAsFunction,
-            onCloud: { openDestination(.cloud) },
             onRecents: { openDestination(.recents) },
             onDownloads: { openDestination(.downloaded) },
+            onCollections: { openDestination(.collections) },
             extras: libraryExtras
         )
     }
 
     private var libraryExtras: [LibraryShortcut] {
-        var extras: [LibraryShortcut] = []
-        if aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }) {
-            extras.append(LibraryShortcut(title: String(localized: "我的收藏"), icon: "star") { openDestination(.collections) })
-        }
-        if aggregate.providers.contains(where: { $0.supports(.playRanking) }) {
-            extras.append(LibraryShortcut(title: String(localized: "播放排行"), icon: "chart.bar") { openDestination(.playRanking) })
-        }
-        extras.append(LibraryShortcut(title: String(localized: "听歌报告"), icon: "chart.pie") { openDestination(.listeningReport) })
-        return extras
+        [
+            LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
+                openDestination(.cloud)
+            },
+            LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
+                openDestination(.listeningReport)
+            }
+        ]
     }
 
     private var profileActions: some View {
         let hasProfile = account.profile != nil
         return PlaylistPrimaryActions(
             isSaved: false, canSave: hasProfile && aggregate.hasCloud,
-            canPlay: !hasProfile || (account.provider.supports(.playRanking) ? !records.isEmpty && !isLoadingRecords : account.likedSongsPlaylist != nil),
+            canPlay: !hasProfile || account.likedSongsPlaylist != nil,
             isSaving: false,
             onToggleSaved: { openDestination(.cloud) },
             onPlayAll: {
                 if !hasProfile { openLogin() }
-                else if account.provider.supports(.playRanking) { playRecords() }
                 else if let liked = account.likedSongsPlaylist { openDestination(.playlist(liked.id)) }
             },
             leadingIcon: "icloud.fill",
-            primaryTitle: hasProfile ? (account.provider.supports(.playRanking) ? "播放排行" : "我喜欢的音乐") : "登录",
+            primaryTitle: hasProfile ? "我喜欢的音乐" : "登录",
             primaryIcon: hasProfile ? "play.fill" : "person.crop.circle",
             showsSaveButton: hasProfile && aggregate.hasCloud,
             saveAccessibilityLabel: String(localized: "云盘"),
@@ -783,6 +781,8 @@ struct AccountDetailsView: View {
             guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, rankPeriod == period else { return }
             records = fetched
             success = true
+            isLoadingRecords = false
+        } catch is CancellationError {
             isLoadingRecords = false
         } catch {
             guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, rankPeriod == period else { return }

@@ -344,6 +344,8 @@ final class KaraokeLineView: UIView {
         // the Core Animation commit. Recorded here, it is drawn off it.
         layer.drawsAsynchronously = true
         NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
+            name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
             name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(resumeRendering),
             name: UIApplication.didBecomeActiveNotification, object: nil)

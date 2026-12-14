@@ -51,6 +51,8 @@ struct DownloadJob: Codable, Identifiable {
     var retries = 0
     /// The source the user picked for this song; nil lets every source race.
     var pin: CustomSourcePin?
+    /// When true, resolve directly from the track's own platform instead of custom sources.
+    var preferOfficial: Bool?
     let createdAt: Date
 
     init(track: Track, quality: String, owner: String, allowsMetered: Bool) {
@@ -92,7 +94,7 @@ struct OfflineLibraryTrack: Identifiable {
     let assets: [OfflineAudioRecord]
     var id: Int { track.id }
     var isDownloaded: Bool { assets.contains { !$0.retainedBy.isEmpty } }
-    var byteCount: Int64 { assets.reduce(0) { $0 + $1.descriptor.byteCount } }
+    var byteCount: Int64 { assets.reduce(0) { $0 + $1.expectedFileSize } }
 }
 
 struct DownloadCatalog: Codable {

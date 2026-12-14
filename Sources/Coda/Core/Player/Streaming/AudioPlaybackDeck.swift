@@ -25,10 +25,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var currentEntryID: AudioEntryId?
     private var initialSeek: TimeInterval?
     private var isSeeking = false
+    private var seekLoadingTask: Task<Void, Never>?
     private var wantsPlayback = false
     private var playbackRate: Float = 1
     private var outputVolume: Float = 1
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
+    var cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)?
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
     /// The three-band EQ AutoMix moves during a hand-over; flat otherwise.
     private let autoMixEqualizer = AutoMixEqualizerProcessor()
@@ -70,7 +72,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         get { outputVolume }
         set {
             outputVolume = newValue
-            if isReady { player?.volume = newValue }
+            player?.volume = newValue
         }
     }
 
@@ -106,10 +108,11 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             configuration: AudioPlayerConfiguration(
                 bufferSizeInSeconds: max(bufferDuration, 8),
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
-            outputFormat: format, httpDataSink: httpDataSink)
+            outputFormat: format, httpDataSink: httpDataSink, cachedChunkReader: cachedChunkReader)
         self.player = player
         channelCount = format?.channelCount ?? 2
-        player.volume = 0
+        player.volume = outputVolume
+        player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
         autoMixEqualizer.attach(to: player)
         if let sampleSink {
@@ -159,11 +162,13 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 
     func seek(to seconds: TimeInterval) {
         guard let player else { initialSeek = max(seconds, 0); return }
+        seekLoadingTask?.cancel()
+        seekLoadingTask = nil
         isSeeking = true
         finishedPosition = nil
-        player.volume = 0
-        transition(to: .loading)
+        player.setRenderGain(0, rampDuration: 0.010)
         if player.state == .stopped, let source {
+            transition(to: .loading)
             initialSeek = max(seconds, 0)
             currentEntryID = nil
             player.play(url: source)
@@ -174,13 +179,15 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     func clear() {
+        seekLoadingTask?.cancel()
+        seekLoadingTask = nil
         itemID = nil
         itemIdentifier = nil
         source = nil
         finishedPosition = nil
         currentEntryID = nil
         player?.delegate = nil
-        player?.stop()
+        player?.fadeOutAndStop()
         player = nil
         initialSeek = nil
         isSeeking = false
@@ -214,19 +221,38 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         switch newState {
         case .playing:
             guard initialSeek == nil, !player.isSeeking, player.state == .playing else { return }
+            seekLoadingTask?.cancel()
+            seekLoadingTask = nil
             let completedSeek = isSeeking
             isSeeking = false
-            if !wantsPlayback { player.pause() }
             player.volume = outputVolume
+            if wantsPlayback {
+                player.setRenderGain(1, rampDuration: 0.012)
+            } else {
+                player.pause()
+            }
             transition(to: wantsPlayback ? .playing : .paused)
             startingID = nil
             loadContinuation?.resume(returning: true)
             loadContinuation = nil
             if completedSeek { onSeekCompleted?() }
         case .bufferring, .running:
-            transition(to: .loading)
+            if isSeeking, initialSeek == nil {
+                seekLoadingTask?.cancel()
+                seekLoadingTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard let self, !Task.isCancelled, self.isSeeking, self.player === player else { return }
+                    self.transition(to: .loading)
+                }
+            } else {
+                transition(to: .loading)
+            }
         case .paused:
-            if !isSeeking { transition(to: .paused) }
+            if !isSeeking {
+                seekLoadingTask?.cancel()
+                seekLoadingTask = nil
+                transition(to: .paused)
+            }
         case .ready, .stopped, .error, .disposed:
             break
         }
@@ -238,6 +264,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         zzTrace("deck.didFinish reason=\(stopReason) progress=\(progress) duration=\(duration) same=\(player === self.player) entryMatch=\(currentEntryID == entryId)")
         #endif
         guard player === self.player, currentEntryID == entryId, stopReason == .eof else { return }
+        seekLoadingTask?.cancel()
+        seekLoadingTask = nil
         finishedPosition = progress
         isSeeking = false
         wantsPlayback = false
@@ -248,6 +276,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
     func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError) {
         guard player === self.player else { return }
+        seekLoadingTask?.cancel()
+        seekLoadingTask = nil
         failStart(error, stopsPlayer: false)
     }
 

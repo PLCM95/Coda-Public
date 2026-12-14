@@ -25,7 +25,7 @@ struct HomeBrowseView: View {
     var body: some View {
         ScenePreservingScrollView {
             VStack(spacing: Theme.Spacing.section) {
-                CardGrid {
+                CardGrid(compactColumns: kind == .artists ? 3 : 2) {
                     switch kind {
                     case .albums:
                         ForEach(albums) { album in
@@ -45,15 +45,7 @@ struct HomeBrowseView: View {
                     case .artists:
                         ForEach(artists) { artist in
                             NavigationLink(value: Destination.artist(artist.id)) {
-                                VStack(spacing: Theme.Spacing.small) {
-                                    CachedAsyncImage(url: artist.picUrl?.resizedImageURL(384))
-                                        .aspectRatio(1, contentMode: .fit)
-                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous))
-                                    Text(artist.name)
-                                        .font(Theme.Typography.cardTitle)
-                                        .lineLimit(1)
-                                        .foregroundStyle(.primary)
-                                }
+                                ProfileDetailArtistCardBody(artist: artist)
                             }
                             .buttonStyle(.cardPress)
                         }

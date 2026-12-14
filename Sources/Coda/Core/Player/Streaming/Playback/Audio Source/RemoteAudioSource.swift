@@ -69,6 +69,7 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private let mp4Restructure: RemoteMp4Restructure
+    private var mp4RequiredRestructure = false
 
     public let underlyingQueue: DispatchQueue
     let streamOperationQueue: OperationQueue
@@ -279,9 +280,39 @@ public class RemoteAudioSource: AudioStreamSource {
         } else {
             if mp4Restructure.dataOptimized {
                 let adjustedOffset = mp4Restructure.seekAdjusted(offset: seekOffset)
-                doPerfomOpen(seek: adjustedOffset, generation: generation)
+                openFromCacheOrNetwork(seek: adjustedOffset, generation: generation)
             } else {
-                doPerfomOpen(seek: seekOffset, generation: generation)
+                openFromCacheOrNetwork(seek: seekOffset, generation: generation)
+            }
+        }
+    }
+
+    private func openFromCacheOrNetwork(seek seekOffset: Int, generation: Int) {
+        if let reader = networkingClient.cachedChunkReader,
+           let slice = reader(Int64(seekOffset), 65_536) {
+            streamOperationQueue.isSuspended = false
+            metadataStreamProcessor.delegate = self
+            pumpCachedChunk(at: Int64(seekOffset), slice: slice, generation: generation)
+            return
+        }
+        doPerfomOpen(seek: seekOffset, generation: generation)
+    }
+
+    private func pumpCachedChunk(at offset: Int64, slice: CachedAudioSlice, generation: Int) {
+        addStreamOperation(generation: generation) { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            let audioCount = self.processAudio(data: slice.data)
+            self.relativePosition += audioCount
+            let nextOffset = offset + Int64(slice.data.count)
+            if nextOffset >= slice.totalLength {
+                self.delegate?.endOfFileOccurred(source: self)
+                return
+            }
+            if let reader = self.networkingClient.cachedChunkReader,
+               let nextSlice = reader(nextOffset, 65_536) {
+                self.pumpCachedChunk(at: nextOffset, slice: nextSlice, generation: generation)
+            } else {
+                self.doPerfomOpen(seek: Int(nextOffset), generation: generation)
             }
         }
     }

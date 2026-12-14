@@ -35,7 +35,7 @@ struct FeaturedCard: View {
                     .allowsHitTesting(false)
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.featured, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(provider.name)，\(headline)，\(detail)")
     }

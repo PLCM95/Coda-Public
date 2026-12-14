@@ -33,7 +33,8 @@ struct LikedSongsView: View {
     /// Nil lists every platform.
     @State private var selection: MusicProvider?
     @State private var filter = ""
-    @State private var sort: MusicLibrarySort = .original
+    @State private var showSearch = false
+    @AppStorage("sort.likedSongs") private var sort: MusicLibrarySort = .original
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 
@@ -56,7 +57,7 @@ struct LikedSongsView: View {
         let tracks = Self.merge(shown.map(\.content.orderedTracks))
         // Search narrows the rows; playback still queues the whole sorted list.
         let queue = sort.tracks(tracks, matching: "")
-        let displayed = sort.tracks(tracks, matching: filter)
+        let displayed = MusicLibrarySort.filter(queue, matching: filter)
         let isLoading = shown.contains { $0.content.isLoading } && tracks.isEmpty
         let error = shown.compactMap { source in
             source.content.errorMessage.map { shown.count > 1 ? "\(source.provider.name)：\($0)" : $0 }
@@ -72,7 +73,8 @@ struct LikedSongsView: View {
                                    filter: $filter, sort: $sort,
                                    historySource: $selection, historyProviders: lists.map(\.provider),
                                    historyAll: (String(localized: "全部平台"), "heart.fill",
-                                                String(localized: "红心来源"), "likedSourceMenu")) {
+                                                String(localized: "红心来源"), "likedSourceMenu"),
+                                   showSearch: $showSearch) {
                     if let single {
                         player.play(tracks: queue, source: .playlist(single.summary.id),
                                     context: .playlist(id: single.summary.id, name: single.summary.name))
@@ -102,10 +104,16 @@ struct LikedSongsView: View {
                     source: single.map { .playlist($0.summary.id) } ?? .none,
                     context: single.map { .playlist(id: $0.summary.id, name: $0.summary.name) },
                     playbackQueue: queue,
-                    showsLikeButton: false
+                    showsLikeButton: false,
+                    showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
+                    showsMoreMenu: true
                 )
             }
         }
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
+        .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
+        #endif
         .environment(\.trackVersions, provider == nil && shown.count > 1 ? Self.platforms(tracks) : [:])
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: String(localized: "我喜欢的音乐"), tracks: queue, isLoading: isLoading, cover: nil,
@@ -115,6 +123,8 @@ struct LikedSongsView: View {
         .musicLibraryNavigationTitle(String(localized: "我喜欢的音乐"), enabled: trackLayout.usesPanel)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
         #endif
         .panelRefresh(key: "liked:\(account.libraryRevision):" + shown.map { "\($0.provider.rawValue):\($0.summary.id)" }.joined(separator: ",")) { _ in
             await load(shown)

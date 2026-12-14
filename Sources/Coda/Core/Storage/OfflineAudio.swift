@@ -96,8 +96,49 @@ struct OfflineAudioRecord: Codable {
     var verifiedModificationDate: Date?
     /// The song's name in the user-visible downloads folder (Documents on
     /// iOS). Absent for files kept in the private store, as earlier builds did.
-    var fileName: String?
+    var fileName: String? = nil
+    /// Actual byte count on disk after embedding ID3/FLAC/M4A metadata and artwork.
+    var storedByteCount: Int64? = nil
+    /// True when local tags/artwork were embedded after transport validation.
+    var isTagged: Bool = false
+    var expectedFileSize: Int64 { storedByteCount ?? descriptor.byteCount }
     var id: String { descriptor.identity.id }
+
+    private enum CodingKeys: String, CodingKey {
+        case descriptor, state, retainedBy, lastPlayed, verifiedModificationDate, fileName, storedByteCount, isTagged
+    }
+
+    init(
+        descriptor: OfflineAudioDescriptor,
+        state: State = .verifying,
+        retainedBy: Set<String> = [],
+        lastPlayed: Date? = nil,
+        verifiedModificationDate: Date? = nil,
+        fileName: String? = nil,
+        storedByteCount: Int64? = nil,
+        isTagged: Bool = false
+    ) {
+        self.descriptor = descriptor
+        self.state = state
+        self.retainedBy = retainedBy
+        self.lastPlayed = lastPlayed
+        self.verifiedModificationDate = verifiedModificationDate
+        self.fileName = fileName
+        self.storedByteCount = storedByteCount
+        self.isTagged = isTagged
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        descriptor = try container.decode(OfflineAudioDescriptor.self, forKey: .descriptor)
+        state = try container.decodeIfPresent(State.self, forKey: .state) ?? .verifying
+        retainedBy = try container.decodeIfPresent(Set<String>.self, forKey: .retainedBy) ?? []
+        lastPlayed = try container.decodeIfPresent(Date.self, forKey: .lastPlayed)
+        verifiedModificationDate = try container.decodeIfPresent(Date.self, forKey: .verifiedModificationDate)
+        fileName = try container.decodeIfPresent(String.self, forKey: .fileName)
+        storedByteCount = try container.decodeIfPresent(Int64.self, forKey: .storedByteCount)
+        isTagged = try container.decodeIfPresent(Bool.self, forKey: .isTagged) ?? false
+    }
 }
 
 struct OfflinePlaybackLease {

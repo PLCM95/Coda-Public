@@ -16,6 +16,7 @@ struct AlbumDetailView: View {
     @State private var authentication: String?
     @State private var filter = ""
     @State private var searchFocused = false
+    @State private var showSearch = false
     @State private var isSubscribing = false
     @ObservedObject private var downloads = DownloadManager.shared
 
@@ -39,6 +40,30 @@ struct AlbumDetailView: View {
         }
     }
 
+    /// The album's primary artist name, passed down so solo tracks by the album
+    /// artist omit the redundant subtitle while collaborations or guest tracks show it.
+    private var albumArtistName: String? {
+        if let name = album?.artist?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        guard !tracks.isEmpty else { return nil }
+        var singleArtistKey: String?
+        for track in tracks {
+            guard track.artists.count == 1 else { return nil }
+            let name = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            if let existing = singleArtistKey {
+                if existing.caseInsensitiveCompare(name) != .orderedSame {
+                    return nil
+                }
+            } else {
+                singleArtistKey = name
+            }
+        }
+        return singleArtistKey
+    }
+
     /// Only a collection with songs to show may replace the online page,
     /// otherwise an empty list would hide the error and its retry button.
     private var savedCollectionID: String? {
@@ -53,10 +78,16 @@ struct AlbumDetailView: View {
             } else { onlineContent }
         }
         .panelRefresh(key: "album:\(albumID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") { force in
-            if downloads.network.connected || savedCollectionID == nil { await load(force: force) }
+            if downloads.network.connected || savedCollectionID == nil || force { await load(force: force) }
         }
         .phoneCoverFlow(title: album?.name ?? "", tracks: displayedTracks, isLoading: isLoading && errorMessage == nil, cover: album?.picUrl, source: .album(albumID),
                         context: album.map { .album(id: albumID, name: $0.name) })
+        .onAppear {
+            RecentCollectionHistory.shared.rememberCover(kind: .album, id: albumID, coverURL: album?.picUrl)
+        }
+        .onChange(of: album?.picUrl) { cover in
+            RecentCollectionHistory.shared.rememberCover(kind: .album, id: albumID, coverURL: cover)
+        }
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: album == nil || savedCollectionID != nil ? nil : errorMessage) {
                 Task { await load() }
@@ -96,7 +127,12 @@ struct AlbumDetailView: View {
                             MusicTrackPanel(tracks: displayedTracks,
                                             scrollsHorizontally: false,
                                             source: .album(albumID),
-                                            context: .album(id: albumID, name: album.name))
+                                            context: .album(id: albumID, name: album.name),
+                                            style: .albumTrack,
+                                            showsLikeButton: true,
+                                            showsAlbumSubtitle: false,
+                                            showsMoreMenu: true,
+                                            omittedArtistName: albumArtistName)
                         }
                     }
                     if !otherAlbums.isEmpty {
@@ -136,11 +172,39 @@ struct AlbumDetailView: View {
                 }
             }
         }
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPlaylistStyle)
+        .ignoresSafeArea(edges: usesPlaylistStyle ? .top : [])
+        #endif
         .loadingCrossfade(album == nil && isLoading)
         .musicLibraryArtworkBackground(album?.picUrl)
         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(DetailSearchOverlayModifier(enabled: usesPlaylistStyle, isPresented: $showSearch, text: $filter, prompt: String(localized: "在专辑中搜索")))
+        .toolbar {
+            if usesPlaylistStyle, let album {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在专辑中搜索", systemImage: "magnifyingglass")
+                        }
+                        albumMoreMenuItems(album)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .preparesPlatforms(of: page(album))
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("albumMoreActions")
+                }
+            }
+        }
         #endif
     }
 
@@ -158,6 +222,7 @@ struct AlbumDetailView: View {
 
     private func load(force: Bool = true) async {
         guard !isSubscribing else { return }
+        if force { refreshGate.invalidate() }
         let binding = MusicProviderContext.shared.authenticationKey
         if authentication != binding {
             authentication = binding; isSubscribed = false
@@ -216,10 +281,13 @@ struct AlbumDetailView: View {
         PlaylistHeader(
             artworkURL: album.picUrl, title: album.name,
             subtitle: album.artist?.name ?? String(localized: "专辑"),
+            subtitleDestination: album.artist.map { .artist($0.id) },
             avatarURL: album.artist?.picUrl,
             metadataText: album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)",
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "在专辑中搜索")
+            searchPlaceholder: String(localized: "在专辑中搜索"),
+            fullBleedArtwork: usesPlaylistStyle,
+            showsInlineSearch: !usesPlaylistStyle
         ) {
             PlaylistPrimaryActions(
                 isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,
@@ -228,25 +296,32 @@ struct AlbumDetailView: View {
                 onPlayAll: {
                     player.play(tracks: displayedTracks, source: .album(albumID),
                                 context: .album(id: albumID, name: album.name))
+                    RecentCollectionHistory.shared.updateCover(kind: .album, id: albumID, coverURL: album.picUrl)
                 },
+                onShufflePlay: {
+                    player.playShuffled(tracks: displayedTracks, source: .album(albumID),
+                                        context: .album(id: albumID, name: album.name))
+                    RecentCollectionHistory.shared.updateCover(kind: .album, id: albumID, coverURL: album.picUrl)
+                },
+                showsSaveInTrailingSlot: true,
                 saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
                 saveAccessibilityIdentifier: "albumSubscribe"
             ) {
                 Menu {
-                    if let artist = album.artist {
-                        NavigationLink(value: Destination.artist(artist.id)) {
-                            Label("查看歌手", systemImage: "person.fill")
+                    #if os(iOS)
+                    if usesPlaylistStyle {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在专辑中搜索", systemImage: "magnifyingglass")
                         }
                     }
-                    if let description = album.description, !description.isEmpty {
-                        Button { showFullDescription = true } label: {
-                            Label("专辑简介", systemImage: "text.alignleft")
-                        }
-                    }
-                    PlatformPageMenu(page: page(album), replace: replaceDestination)
-                    DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
-                                             name: album.name, menuPresentation: true)
+                    #endif
+                    albumMoreMenuItems(album)
                 } label: { PlaylistMoreLabel() }
+                .tint(.primary)
                 .preparesPlatforms(of: page(album))
                 .accessibilityLabel("更多操作")
                 .accessibilityIdentifier("albumMoreActions")
@@ -270,6 +345,23 @@ struct AlbumDetailView: View {
         }
     }
 
+    @ViewBuilder
+    private func albumMoreMenuItems(_ album: AlbumDetail) -> some View {
+        if let artist = album.artist {
+            NavigationLink(value: Destination.artist(artist.id)) {
+                Label("查看歌手", systemImage: "person.fill")
+            }
+        }
+        if let description = album.description, !description.isEmpty {
+            Button { showFullDescription = true } label: {
+                Label("专辑简介", systemImage: "text.alignleft")
+            }
+        }
+        PlatformPageMenu(page: page(album), replace: replaceDestination)
+        DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
+                                 name: album.name, menuPresentation: true)
+    }
+
     private var totalDuration: String {
         let totalMS = tracks.reduce(into: 0) { $0 += $1.durationMS }
         return Formatters.longDuration(TimeInterval(totalMS) / 1000)
@@ -281,16 +373,17 @@ struct AlbumDetailView: View {
         isSubscribing = true
         let binding = MusicProviderContext.shared.authenticationKey
         let target = !isSubscribed
+        isSubscribed = target
         Task {
             defer { isSubscribing = false }
             do {
                 try await MusicLibrary.subscribeAlbum(id: albumID, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                isSubscribed = target
                 ToastCenter.shared.show(isSubscribed ? String(localized: "已收藏专辑") : String(localized: "已取消收藏"))
                 await refreshCollection(force: true)
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                isSubscribed = !target
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }

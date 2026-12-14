@@ -12,12 +12,15 @@ struct PlaylistHeader<Actions: View>: View {
     let artworkURL: String?
     let title: String
     let subtitle: String
+    var subtitleDestination: Destination? = nil
     let avatarURL: String?
     let metadataText: String
     @Binding var filter: String
     @Binding var searchFocused: Bool
     var searchPlaceholder: String = String(localized: "在歌单中搜索")
     var isLoading = false
+    var fullBleedArtwork = false
+    var showsInlineSearch = true
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
@@ -39,23 +42,26 @@ struct PlaylistHeader<Actions: View>: View {
             Group {
                 if usesWideDetailHeader {
                     IPadDetailHeader(artworkURL: artworkURL, title: title,
-                                         subtitle: subtitle, avatarURL: avatarURL,
+                                         subtitle: subtitle, subtitleDestination: subtitleDestination, avatarURL: avatarURL,
                                          metadataText: metadataText, searchText: $filter,
                                          searchFocused: $searchFocused, searchPlaceholder: searchPlaceholder,
                                          isLoading: isLoading, actions: actions)
                 } else {
                     VStack(spacing: 0) {
+                        if showsInlineSearch {
                         // Search is static page chrome. Keep its actual geometry rather
                         // than presenting it as the first, cover-like skeleton block.
                         PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
                                               placeholder: searchPlaceholder)
                             .disabled(isLoading)
-                        .padding(.horizontal, phoneLayout.contentInset)
-                        .padding(.top, Theme.Spacing.small)
+                            .padding(.horizontal, phoneLayout.contentInset)
+                            .padding(.top, Theme.Spacing.small)
+                        }
 
                         PlaylistDetailHero(artworkURL: artworkURL, title: title,
-                                               subtitle: subtitle, avatarURL: avatarURL,
+                                               subtitle: subtitle, subtitleDestination: subtitleDestination, avatarURL: avatarURL,
                                                metadataText: metadataText, isLoading: isLoading,
+                                               fullBleedArtwork: fullBleedArtwork,
                                                bottomPadding: 0, actions: actions)
                     }
                 }
@@ -259,14 +265,17 @@ struct PlaylistDetailHero<Actions: View>: View {
     let artworkURL: String?
     let title: String
     let subtitle: String
+    var subtitleDestination: Destination? = nil
     let avatarURL: String?
     let metadataText: String
     var circularArtwork = false
     var showsAvatar = true
     var isLoading = false
+    var fullBleedArtwork = false
     var bottomPadding: CGFloat = Theme.Spacing.small
     @ViewBuilder var actions: () -> Actions
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var availableWidth: CGFloat = 320
     @ScaledMetric(relativeTo: .title2) private var titleLineHeight: CGFloat = 26
     @ScaledMetric(relativeTo: .title3) private var subtitleLineHeight: CGFloat = 24
@@ -281,12 +290,208 @@ struct PlaylistDetailHero<Actions: View>: View {
                                      isLoading: isLoading, actions: actions)
         } else if usesWideDetailHeader {
             IPadDetailHeader(artworkURL: artworkURL, title: title,
-                                 subtitle: subtitle, avatarURL: avatarURL,
+                                 subtitle: subtitle, subtitleDestination: subtitleDestination, avatarURL: avatarURL,
                                  metadataText: metadataText, circularArtwork: circularArtwork,
                                  showsAvatar: showsAvatar, isLoading: isLoading, actions: actions)
+        } else if fullBleedArtwork {
+            fullBleedPhoneHero
         } else {
             phoneHero
         }
+    }
+
+    private var fullBleedPhoneHero: some View {
+        let heroHeight = max(availableWidth * 1.26, 480)
+        return ZStack(alignment: .bottom) {
+            GeometryReader { geo in
+                let coverWidth = max(geo.size.width, 1)
+                let coverHeight = max(geo.size.height, 1)
+                Group {
+                    if isLoading {
+                        SkeletonView(cornerRadius: 0)
+                            .frame(width: coverWidth, height: coverHeight)
+                    } else {
+                        fullBleedCover(width: coverWidth, height: coverHeight)
+                    }
+                }
+                .frame(width: coverWidth, height: coverHeight, alignment: .top)
+                .clipped()
+                .overlay(alignment: .bottom) {
+                    if colorScheme == .dark {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black.opacity(0.24), location: 0.48),
+                                .init(color: .black.opacity(0.45), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: coverHeight * 0.42)
+                    }
+                }
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black, location: 0.68),
+                            .init(color: .black.opacity(0.62), location: 0.85),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .onAppear {
+                    if geo.size.width > 0 { availableWidth = geo.size.width }
+                }
+                .onChange(of: geo.size.width) { newWidth in
+                    if newWidth > 0 { availableWidth = newWidth }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: heroHeight)
+            .clipped()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            VStack(spacing: 0) {
+                heroTitleBlock
+                heroSubtitleBlock
+                heroMetadataBlock
+                actions()
+                    .padding(.top, Theme.Spacing.component)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, bottomPadding)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func fullBleedCover(width: CGFloat, height: CGFloat) -> some View {
+        let imageURL = artworkURL?.resizedImageURL(1536)
+        // All full-bleed covers (playlist, album, artist, library) bleed cleanly to the top
+        // edge with no top blur, fading into the mirrored soft extension only at the bottom.
+        let bottomMirrorTop = width * 0.74
+        let bottomMirrorHeight = max(width, height - bottomMirrorTop)
+        let bottomFadeEnd = min(1, (width * 0.16) / max(bottomMirrorHeight, 1))
+
+        return ZStack(alignment: .top) {
+            PreblurredArtworkView(artworkURL: artworkURL, pixelLimit: 256, radius: 16)
+                .aspectRatio(contentMode: .fill)
+                .frame(width: width, height: bottomMirrorHeight)
+                .clipped()
+                .scaleEffect(x: 1, y: -1)
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: bottomFadeEnd),
+                            .init(color: .black, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+                .offset(y: bottomMirrorTop)
+
+            CachedAsyncImage(url: imageURL, animated: false)
+                .frame(width: width, height: width)
+                .clipped()
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.80),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+        }
+        .frame(width: width, height: height, alignment: .top)
+        .compositingGroup()
+    }
+
+    private var heroTitleShadowColor: Color {
+        colorScheme == .dark ? Color.black.opacity(0.65) : Color.white.opacity(0.8)
+    }
+
+    private var heroTitleBlock: some View {
+        Group {
+            if isLoading {
+                SkeletonView(cornerRadius: 4)
+                    .frame(width: min(availableWidth - 48, 220), height: titleLineHeight)
+            } else {
+                Text(title)
+                    .font(Theme.Typography.detailTitle)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .shadow(color: fullBleedArtwork ? heroTitleShadowColor : .clear, radius: 8, x: 0, y: 2)
+                    .accessibilityAddTraits(.isHeader)
+            }
+        }
+        .padding(.top, Theme.Spacing.page)
+        .padding(.horizontal, phoneLayout.contentInset)
+    }
+
+    @ViewBuilder
+    private var heroSubtitleBlock: some View {
+        let row = HStack(spacing: Theme.Spacing.small) {
+            if showsAvatar {
+                Group {
+                    if isLoading {
+                        SkeletonView(cornerRadius: 12)
+                    } else {
+                        CachedAsyncImage(url: avatarURL?.resizedImageURL(80), animated: false) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .resizable()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(width: 24, height: 24)
+                .clipShape(Circle())
+                .accessibilityHidden(true)
+            }
+            if isLoading {
+                SkeletonView(cornerRadius: 4).frame(width: 112, height: subtitleLineHeight)
+            } else {
+                Text(subtitle)
+                    .font(Theme.Typography.secondary)
+                    .lineLimit(1)
+                    .shadow(color: fullBleedArtwork ? heroTitleShadowColor : .clear, radius: 6, x: 0, y: 1)
+            }
+        }
+        .contentShape(Rectangle())
+
+        Group {
+            if !isLoading, let subtitleDestination {
+                NavigationLink(value: subtitleDestination) { row }
+                    .buttonStyle(.plain)
+            } else {
+                row
+            }
+        }
+        .padding(.top, Theme.Spacing.small)
+        .padding(.horizontal, phoneLayout.contentInset)
+    }
+
+    private var heroMetadataBlock: some View {
+        Group {
+            if isLoading {
+                SkeletonView(cornerRadius: 4).frame(width: 180, height: metadataLineHeight)
+            } else {
+                Text(metadataText)
+                    .font(Theme.Typography.secondary.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .padding(.top, Theme.Spacing.small)
+        .padding(.horizontal, phoneLayout.contentInset)
     }
 
     private var phoneHero: some View {
@@ -295,62 +500,9 @@ struct PlaylistDetailHero<Actions: View>: View {
                 .shadow(color: .black.opacity(0.18), radius: 18, y: 10)
                 .accessibilityHidden(true)
 
-            Group {
-                if isLoading {
-                    SkeletonView(cornerRadius: 4)
-                        .frame(width: min(availableWidth - 48, 220), height: titleLineHeight)
-                } else {
-                    Text(title)
-                        .font(Theme.Typography.detailTitle)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .accessibilityAddTraits(.isHeader)
-                }
-            }
-            .padding(.top, Theme.Spacing.page)
-            .padding(.horizontal, phoneLayout.contentInset)
-
-            HStack(spacing: Theme.Spacing.small) {
-                if showsAvatar {
-                    Group {
-                        if isLoading {
-                            SkeletonView(cornerRadius: 12)
-                        } else {
-                            CachedAsyncImage(url: avatarURL?.resizedImageURL(80), animated: false) {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .resizable()
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .frame(width: 24, height: 24)
-                    .clipShape(Circle())
-                    .accessibilityHidden(true)
-                }
-                if isLoading {
-                    SkeletonView(cornerRadius: 4).frame(width: 112, height: subtitleLineHeight)
-                } else {
-                    Text(subtitle)
-                        .font(Theme.Typography.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.top, Theme.Spacing.small)
-            .padding(.horizontal, phoneLayout.contentInset)
-
-            Group {
-                if isLoading {
-                    SkeletonView(cornerRadius: 4).frame(width: 180, height: metadataLineHeight)
-                } else {
-                    Text(metadataText)
-                        .font(Theme.Typography.secondary.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-            }
-            .padding(.top, Theme.Spacing.small)
-            .padding(.horizontal, phoneLayout.contentInset)
+            heroTitleBlock
+            heroSubtitleBlock
+            heroMetadataBlock
 
             actions()
                 .padding(.top, Theme.Spacing.component)
@@ -389,6 +541,7 @@ private struct IPadDetailHeader<Actions: View>: View {
     let artworkURL: String?
     let title: String
     let subtitle: String
+    var subtitleDestination: Destination? = nil
     let avatarURL: String?
     let metadataText: String
     var circularArtwork = false
@@ -397,6 +550,8 @@ private struct IPadDetailHeader<Actions: View>: View {
     var searchFocused: Binding<Bool>? = nil
     var searchPlaceholder: String = String(localized: "在歌单中搜索")
     var isLoading = false
+    var fullBleedArtwork = false
+    var showsInlineSearch = true
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
@@ -407,7 +562,7 @@ private struct IPadDetailHeader<Actions: View>: View {
             EmptyView()
         } metadata: {
             VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                HStack(spacing: Theme.Spacing.small) {
+                let subtitleRow = HStack(spacing: Theme.Spacing.small) {
                     if showsAvatar, let avatarURL {
                         CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false)
                             .frame(width: 24, height: 24)
@@ -417,6 +572,14 @@ private struct IPadDetailHeader<Actions: View>: View {
                     Text(subtitle)
                         .font(Theme.Typography.secondary)
                         .lineLimit(2)
+                }
+                .contentShape(Rectangle())
+
+                if !isLoading, let subtitleDestination {
+                    NavigationLink(value: subtitleDestination) { subtitleRow }
+                        .buttonStyle(.plain)
+                } else {
+                    subtitleRow
                 }
                 Text(metadataText)
                     .font(Theme.Typography.secondary)
@@ -443,10 +606,12 @@ struct PlaylistPrimaryActions<More: View>: View {
     let isSaving: Bool
     let onToggleSaved: () -> Void
     let onPlayAll: () -> Void
+    var onShufflePlay: (() -> Void)? = nil
     var leadingIcon: String? = nil
     var primaryTitle: LocalizedStringKey = "播放"
     var primaryIcon: String? = "play.fill"
     var showsSaveButton = true
+    var showsSaveInTrailingSlot = false
     var saveAccessibilityLabel: String? = nil
     var saveAccessibilityIdentifier = "playlistSubscribe"
     var horizontalPadding: CGFloat? = nil
@@ -456,28 +621,53 @@ struct PlaylistPrimaryActions<More: View>: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
+    private var usesPhoneShuffleSlot: Bool {
+        #if os(iOS)
+        return !usesWideDetailHeader && leadingMenu == nil && onShufflePlay != nil
+        #else
+        return false
+        #endif
+    }
+
+    private var saveButton: some View {
+        Button(action: onToggleSaved) {
+            Group {
+                if let leadingIcon {
+                    Image(systemName: leadingIcon)
+                } else {
+                    CollectionStarIcon(isSelected: isSaved)
+                }
+            }
+                .font(.title2.weight(.semibold))
+                .frame(width: PlaylistActionMetrics.height, height: PlaylistActionMetrics.height)
+                .compatGlass(interactive: true, in: Circle())
+                // The legacy glass background does not participate in hit testing.
+                // Make the entire visible control tappable, including empty icon space.
+                .contentShape(Circle())
+        }
+        .disabled(!canSave)
+        .opacity(canSave ? 1 : 0.45)
+        .accessibilityLabel(saveAccessibilityLabel
+            ?? (isSaved ? String(localized: "取消收藏歌单") : String(localized: "收藏歌单")))
+        .accessibilityIdentifier(saveAccessibilityIdentifier)
+    }
+
     var body: some View {
         HStack(alignment: .bottom, spacing: Theme.Spacing.control) {
-            if showsSaveButton {
-                Button(action: onToggleSaved) {
-                    Group {
-                        if let leadingIcon {
-                            Image(systemName: leadingIcon)
-                        } else {
-                            CollectionStarIcon(isSelected: isSaved)
-                        }
-                    }
+            if usesPhoneShuffleSlot, let onShufflePlay {
+                Button(action: onShufflePlay) {
+                    Image(systemName: "shuffle")
                         .font(.title2.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .frame(width: PlaylistActionMetrics.height, height: PlaylistActionMetrics.height)
                         .compatGlass(interactive: true, in: Circle())
-                        // The legacy glass background does not participate in hit testing.
-                        // Make the entire visible control tappable, including empty icon space.
                         .contentShape(Circle())
                 }
-                .disabled(!canSave || isSaving)
-                .accessibilityLabel(saveAccessibilityLabel
-                    ?? (isSaved ? String(localized: "取消收藏歌单") : String(localized: "收藏歌单")))
-                .accessibilityIdentifier(saveAccessibilityIdentifier)
+                .disabled(!canPlay)
+                .accessibilityLabel("随机播放")
+                .accessibilityIdentifier("playlistShufflePlay")
+            } else if showsSaveButton {
+                saveButton
             }
 
             leadingMenu
@@ -503,12 +693,16 @@ struct PlaylistPrimaryActions<More: View>: View {
             }
             .disabled(!canPlay)
 
-            more()
-                #if os(macOS)
-                .menuStyle(.button)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                #endif
+            if usesPhoneShuffleSlot && showsSaveButton && showsSaveInTrailingSlot {
+                saveButton
+            } else {
+                more()
+                    #if os(macOS)
+                    .menuStyle(.button)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    #endif
+            }
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
@@ -523,6 +717,7 @@ struct PlaylistMoreLabel: View {
     var body: some View {
         Image(systemName: icon)
             .font(.title2.weight(.semibold))
+            .foregroundStyle(.primary)
             .frame(width: PlaylistActionMetrics.height, height: PlaylistActionMetrics.height)
             #if os(macOS)
             // Let Menu own mouse tracking across the whole visible control.
@@ -588,7 +783,7 @@ struct MusicLibraryActionSkeleton: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: Theme.Spacing.control) {
-            if showsSaveButton { SkeletonView(cornerRadius: 28).frame(width: 56, height: 56) }
+            if showsSaveButton || !usesWideDetailHeader { SkeletonView(cornerRadius: 28).frame(width: 56, height: 56) }
             SkeletonView(cornerRadius: 28).frame(minWidth: 116, maxWidth: .infinity).frame(height: 56)
             SkeletonView(cornerRadius: 28).frame(width: 56, height: 56)
         }
@@ -596,3 +791,54 @@ struct MusicLibraryActionSkeleton: View {
         .padding(.horizontal, usesWideDetailHeader ? 0 : phoneLayout.contentInset)
     }
 }
+
+#if os(iOS)
+/// Presents a floating glass search bar below the navigation bar when triggered
+/// from the top-right `...` menu, avoiding `.searchable`'s top scroll-view gap.
+struct DetailSearchOverlayModifier: ViewModifier {
+    let enabled: Bool
+    @Binding var isPresented: Bool
+    @Binding var text: String
+    let prompt: String
+
+    @State private var searchFocused = false
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if enabled && isPresented {
+                    HStack(spacing: Theme.Spacing.tight) {
+                        PlaylistSearchBar(text: $text, isFocused: $searchFocused, placeholder: prompt)
+                        Button("取消") {
+                            text = ""
+                            searchFocused = false
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                isPresented = false
+                            }
+                        }
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .frame(height: Theme.Layout.controlHeight)
+                        .compatGlass(interactive: true, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, Theme.Spacing.phonePage)
+                    .padding(.vertical, Theme.Spacing.small)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .onAppear {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            searchFocused = true
+                        }
+                    }
+                }
+            }
+            .onChange(of: enabled) { active in
+                if !active && isPresented {
+                    isPresented = false
+                    searchFocused = false
+                }
+            }
+    }
+}
+#endif

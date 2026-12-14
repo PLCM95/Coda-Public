@@ -611,12 +611,20 @@ struct SyncTests {
         await service.synchronizeNow()
         #expect(clock.sleepCount == 1)
 
+        #if os(iOS)
+        // iOS suspends 20s periodic polling while backgrounded to prevent pocket radio/thermal drain.
+        service.updatePeriodicRefreshTask(isPlaying: true)
+        #expect(clock.sleepCount == 1)
+        let expectedPostReconnectSleeps = 3
+        #else
         service.updatePeriodicRefreshTask(isPlaying: true)
         let playbackWait = try #require(await waits.next())
         service.updatePeriodicRefreshTask(isPlaying: true)
         #expect(clock.sleepCount == 2)
         service.updatePeriodicRefreshTask(isPlaying: false)
         playbackWait.resume()
+        let expectedPostReconnectSleeps = 4
+        #endif
 
         await service.setForeground(true)
         let oldConnectionWait = try #require(await waits.next())
@@ -625,13 +633,13 @@ struct SyncTests {
         let currentWait = try #require(await waits.next())
         oldConnectionWait.resume()
         await service.synchronizeNow()
-        #expect(clock.sleepCount == 4)
+        #expect(clock.sleepCount == expectedPostReconnectSleeps)
 
         playbackReads = 0
         currentWait.resume()
         let nextWait = try #require(await waits.next())
         #expect(playbackReads == 1)
-        #expect(clock.sleepCount == 5)
+        #expect(clock.sleepCount == expectedPostReconnectSleeps + 1)
         #expect(service.connected && service.errorMessage == nil)
         await service.disable()
         nextWait.resume()

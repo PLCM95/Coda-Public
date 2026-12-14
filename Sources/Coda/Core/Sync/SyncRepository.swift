@@ -394,7 +394,7 @@ actor SyncRepository {
     }
 
     func coordinate<T>(_ url: URL, writing: Bool, access: @escaping (URL) throws -> T) throws -> T {
-        let coordinator = NSFileCoordinator()
+        let coordinator = NSFileCoordinator(filePresenter: presenter)
         var coordinationError: NSError?
         var result: Result<T, Error>?
         let accessor: (URL) -> Void = { coordinatedURL in
@@ -411,7 +411,7 @@ actor SyncRepository {
     }
 
     func coordinate<T>(reading file: URL, writing directory: URL, access: @escaping (URL, URL) throws -> T) throws -> T {
-        let coordinator = NSFileCoordinator()
+        let coordinator = NSFileCoordinator(filePresenter: presenter)
         var coordinationError: NSError?
         var result: Result<T, Error>?
         coordinator.coordinate(readingItemAt: file, options: [], writingItemAt: directory, options: [],

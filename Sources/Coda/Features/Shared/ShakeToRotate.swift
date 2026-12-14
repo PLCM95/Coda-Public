@@ -36,7 +36,7 @@ public final class ShakeOrientationController {
         let queue = OperationQueue()
         queue.name = "Coda.ShakeToRotate"
         queue.maxConcurrentOperationCount = 1
-        queue.qualityOfService = .userInteractive
+        queue.qualityOfService = .utility
         return queue
     }()
     private let detector = ShakeDetector()
@@ -131,14 +131,15 @@ public final class ShakeOrientationController {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
             generatesOrientationNotifications = true
         }
-        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
-        haptics.prepare()
+        guard motion.isAccelerometerAvailable, !motion.isAccelerometerActive else { return }
         let detector = detector
         motionQueue.addOperation { detector.reset() }
-        motion.deviceMotionUpdateInterval = 1.0 / 50.0
-        motion.startDeviceMotionUpdates(to: motionQueue) { data, _ in
+        // Pure 3-axis accelerometer at 25 Hz avoids powering the high-drain
+        // 3-axis MEMS gyroscope and 6-axis sensor fusion while active.
+        motion.accelerometerUpdateInterval = 1.0 / 25.0
+        motion.startAccelerometerUpdates(to: motionQueue) { data, _ in
             guard let data, detector.isShake(data) else { return }
-            let gravityX = data.gravity.x, time = data.timestamp
+            let gravityX = detector.gravityX, time = data.timestamp
             DispatchQueue.main.async {
                 ShakeOrientationController.shared.toggleOrientation(gravityX: gravityX, at: time)
             }
@@ -146,7 +147,7 @@ public final class ShakeOrientationController {
     }
 
     private func stop() {
-        if motion.isDeviceMotionActive { motion.stopDeviceMotionUpdates() }
+        if motion.isAccelerometerActive { motion.stopAccelerometerUpdates() }
         if generatesOrientationNotifications {
             UIDevice.current.endGeneratingDeviceOrientationNotifications()
             generatesOrientationNotifications = false
@@ -245,6 +246,8 @@ private final class ShakeDetector: @unchecked Sendable {
     private var lastShake: TimeInterval = 0
     private let lock = NSLock()
     private var latestGravityX: Double = 0
+    private var gravity = CMAcceleration(x: 0, y: 0, z: 0)
+    private var hasGravitySeed = false
 
     /// Latest sideways gravity, read on the main thread for the system shake path.
     var gravityX: Double {
@@ -252,12 +255,29 @@ private final class ShakeDetector: @unchecked Sendable {
         return latestGravityX
     }
 
-    func reset() { jolts.removeAll() }
+    func reset() {
+        jolts.removeAll()
+        hasGravitySeed = false
+    }
 
-    func isShake(_ data: CMDeviceMotion) -> Bool {
-        lock.lock(); latestGravityX = data.gravity.x; lock.unlock()
-        let a = data.userAcceleration
-        let magnitude = (a.x * a.x + a.y * a.y + a.z * a.z).squareRoot()
+    func isShake(_ data: CMAccelerometerData) -> Bool {
+        let raw = data.acceleration
+        if hasGravitySeed {
+            let alpha = 0.82
+            gravity = CMAcceleration(
+                x: alpha * gravity.x + (1 - alpha) * raw.x,
+                y: alpha * gravity.y + (1 - alpha) * raw.y,
+                z: alpha * gravity.z + (1 - alpha) * raw.z
+            )
+        } else {
+            gravity = raw
+            hasGravitySeed = true
+        }
+        lock.lock(); latestGravityX = gravity.x; lock.unlock()
+        let ax = raw.x - gravity.x
+        let ay = raw.y - gravity.y
+        let az = raw.z - gravity.z
+        let magnitude = (ax * ax + ay * ay + az * az).squareRoot()
         let now = data.timestamp
         guard now - lastShake > ShakeOrientationController.cooldown,
               magnitude > Self.joltThreshold else { return false }

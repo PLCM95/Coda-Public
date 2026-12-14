@@ -1,8 +1,21 @@
 import Combine
 import Foundation
+import SwiftUI
 #if os(iOS)
 import UIKit
 #endif
+
+private struct MainTabVisibleKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// False when an enclosing tab/page is parked offscreen or covered by a full-window overlay.
+    var isMainTabVisible: Bool {
+        get { self[MainTabVisibleKey.self] }
+        set { self[MainTabVisibleKey.self] = newValue }
+    }
+}
 
 /// Whether the main window is actually on screen.
 ///

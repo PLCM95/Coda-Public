@@ -18,6 +18,12 @@ final class AudioPlayerRenderProcessor: NSObject {
     private let rendererContext: AudioRendererContext
     private let outputAudioFormat: AudioStreamBasicDescription
 
+    private let gainLock = UnfairLock()
+    private var currentGain: Float = 1.0
+    private var targetGain: Float = 1.0
+    private var gainStepPerFrame: Float = 0.0
+    private var fadeCompletion: (() -> Void)?
+
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
          outputAudioFormat: AudioStreamBasicDescription)
@@ -254,6 +260,80 @@ final class AudioPlayerRenderProcessor: NSObject {
         return UnsafePointer(rendererContext.inputAudioBufferList)
     }
 
+    func setGain(_ gain: Float, rampDuration: TimeInterval = 0, completion: (() -> Void)? = nil) {
+        let clamped = min(1.0, max(0.0, gain))
+        var immediateCompletion: (() -> Void)?
+        gainLock.lock()
+        targetGain = clamped
+        if rampDuration <= 0 || abs(clamped - currentGain) < 1e-5 {
+            currentGain = clamped
+            gainStepPerFrame = 0
+            fadeCompletion = nil
+            immediateCompletion = completion
+        } else {
+            let sampleRate = max(outputAudioFormat.mSampleRate, 8000)
+            let totalFrames = max(1.0, Float(rampDuration * sampleRate))
+            gainStepPerFrame = (clamped - currentGain) / totalFrames
+            fadeCompletion = completion
+        }
+        gainLock.unlock()
+        immediateCompletion?()
+    }
+
+    private func applyGainRamp(to buffer: AudioBuffer, frameCount: Int) {
+        gainLock.lock()
+        var gain = currentGain
+        let target = targetGain
+        var step = gainStepPerFrame
+        gainLock.unlock()
+
+        if step == 0 && gain >= 0.9999 {
+            return
+        }
+
+        guard outputAudioFormat.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              outputAudioFormat.mBitsPerChannel == 32,
+              let rawData = buffer.mData else {
+            return
+        }
+
+        if step == 0 && gain <= 0.0001 {
+            memset(rawData, 0, Int(buffer.mDataByteSize))
+            return
+        }
+
+        let bytesPerFrame = max(Int(outputAudioFormat.mBytesPerFrame), 1)
+        let frames = min(frameCount, Int(buffer.mDataByteSize) / bytesPerFrame)
+        let channels = max(Int(outputAudioFormat.mChannelsPerFrame), 1)
+        let samples = rawData.assumingMemoryBound(to: Float.self)
+
+        for frame in 0..<frames {
+            if step != 0 {
+                gain += step
+                if (step > 0 && gain >= target) || (step < 0 && gain <= target) {
+                    gain = target
+                    step = 0
+                }
+            }
+            for ch in 0..<channels {
+                samples[frame * channels + ch] *= gain
+            }
+        }
+
+        var completion: (() -> Void)?
+        gainLock.lock()
+        if targetGain == target {
+            currentGain = gain
+            gainStepPerFrame = step
+            if step == 0 {
+                completion = fadeCompletion
+                fadeCompletion = nil
+            }
+        }
+        gainLock.unlock()
+        completion?()
+    }
+
     func render(
         inNumberFrames: UInt32,
         ioData: UnsafeMutablePointer<AudioBufferList>,
@@ -294,6 +374,7 @@ final class AudioPlayerRenderProcessor: NSObject {
                 return 0
             }
         }
+        applyGainRamp(to: rendererContext.inOutAudioBufferList[0].mBuffers, frameCount: Int(inNumberFrames))
         return status
     }
 

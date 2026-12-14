@@ -8,8 +8,11 @@ final class PlaylistContent: ObservableObject {
     @Published var tracks: [Track] = [] {
         didSet { orderedTracks = sortOrder.sorted(tracks) }
     }
-    @Published var sortOrder: PlaylistTrackSort = .addedNewestFirst {
-        didSet { orderedTracks = sortOrder.sorted(tracks) }
+    @Published var sortOrder: PlaylistTrackSort {
+        didSet {
+            UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.sortStorageKey(for: playlistID))
+            orderedTracks = sortOrder.sorted(tracks)
+        }
     }
     private(set) var orderedTracks: [Track] = []
     @Published var privileges: [Int: TrackPrivilege] = [:]
@@ -33,10 +36,16 @@ final class PlaylistContent: ObservableObject {
          detailLoader: @escaping (Int) async throws -> PlaylistDetailPage = { try await MusicLibrary.playlistDetail(id: $0) },
          tracksLoader: @escaping ([Int]) async throws -> SongDetailPage = { try await MusicLibrary.songDetails(ids: $0) }) {
         self.playlistID = playlistID
+        self.sortOrder = UserDefaults.standard.string(forKey: Self.sortStorageKey(for: playlistID))
+            .flatMap(PlaylistTrackSort.init(rawValue:)) ?? .addedNewestFirst
         self.detailLoader = detailLoader
         self.tracksLoader = tracksLoader
         self.snapshots = snapshots
         self.accountScope = accountScope
+    }
+
+    private static func sortStorageKey(for playlistID: Int) -> String {
+        "playlist.sortOrder.\(playlistID)"
     }
 
     var canDownloadAll: Bool {
@@ -117,6 +126,12 @@ final class PlaylistContent: ObservableObject {
             }
             let known = Dictionary((tracks + loaded.tracks).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
             loaded.tracks = loaded.trackIds.compactMap { known[$0.id] }
+            if loaded.specialType == 5, let firstTrack = loaded.tracks.first {
+                PlatformCatalogStore.shared.rememberLikedCover(id: loaded.id, firstTrack: firstTrack)
+                if let cover = PlatformCatalogStore.shared.likedCover(for: loaded.id) {
+                    loaded.coverImgUrl = cover
+                }
+            }
             detail = loaded
             tracks = loaded.tracks.filter { !reducedRecommendationIDs.contains($0.id) }
             let ids = Set(loaded.trackIds.map(\.id))
@@ -136,16 +151,35 @@ final class PlaylistContent: ObservableObject {
         isLoadingMore = true
         let loadedIDs = Set(tracks.map(\.id))
         let remaining = detail.trackIds.map(\.id).filter { !loadedIDs.contains($0) && !reducedRecommendationIDs.contains($0) }
-        for chunk in stride(from: 0, to: remaining.count, by: 500)
-            .map({ Array(remaining.dropFirst($0).prefix(500)) }) {
-            guard await current(generation, scope: scope, token: token, background: background) else { return }
-            let response = try await tracksLoader(chunk)
-            guard await current(generation, scope: scope, token: token, background: background) else { return }
-            let known = Dictionary((tracks + response.songs).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-            tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
-                .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
-            merge(privileges: response.privileges)
-            await save(scope: scope, token: token)
+        var unsavedPages = false
+        do {
+            for chunk in stride(from: 0, to: remaining.count, by: 500)
+                .map({ Array(remaining.dropFirst($0).prefix(500)) }) {
+                guard await current(generation, scope: scope, token: token, background: background) else {
+                    if unsavedPages { await save(scope: scope, token: token) }
+                    return
+                }
+                let response = try await tracksLoader(chunk)
+                guard await current(generation, scope: scope, token: token, background: background) else {
+                    if unsavedPages { await save(scope: scope, token: token) }
+                    return
+                }
+                var known = Dictionary<Int, Track>(minimumCapacity: tracks.count + response.songs.count)
+                for song in tracks { known[song.id] = song }
+                for song in response.songs { known[song.id] = song }
+                tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
+                    .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
+                merge(privileges: response.privileges)
+                unsavedPages = true
+            }
+            if unsavedPages {
+                await save(scope: scope, token: token)
+            }
+        } catch {
+            if unsavedPages {
+                await save(scope: scope, token: token)
+            }
+            throw error
         }
     }
 

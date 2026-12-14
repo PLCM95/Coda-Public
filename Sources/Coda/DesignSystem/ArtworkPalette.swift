@@ -30,13 +30,26 @@ enum ArtworkPalette {
         if let cached = cache.object(forKey: cacheKey as NSString) {
             return cached.colors
         }
-        let colors = compute(from: image)
+        let colors = compute(from: image.cgImageRef)
         cache.setObject(Box(colors), forKey: cacheKey as NSString)
         return colors
     }
 
-    private static func compute(from image: PlatformImage) -> ArtworkColors {
+    @MainActor
+    static func extractAsync(from image: PlatformImage, cacheKey: String) async -> ArtworkColors {
+        if let cached = cache.object(forKey: cacheKey as NSString) {
+            return cached.colors
+        }
         guard let cgImage = image.cgImageRef else { return .fallback }
+        let colors = await Task.detached(priority: .utility) {
+            Self.compute(from: cgImage)
+        }.value
+        cache.setObject(Box(colors), forKey: cacheKey as NSString)
+        return colors
+    }
+
+    private nonisolated static func compute(from cgImage: CGImage?) -> ArtworkColors {
+        guard let cgImage else { return .fallback }
         let size = 10
         let bytesPerPixel = 4
         let bytesPerRow = bytesPerPixel * size
@@ -55,6 +68,8 @@ enum ArtworkPalette {
             bitmapInfo: bitmapInfo
         ) else { return .fallback }
 
+        // Direct point sampling into 10x10 avoids filtering all 2.3M pixels of a 1536px cover.
+        context.interpolationQuality = .low
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
 
         var samples: [(h: CGFloat, s: CGFloat, b: CGFloat, weight: CGFloat)] = []

@@ -8,6 +8,7 @@ enum SettingsPage: Hashable {
     #if os(macOS)
     case shortcuts
     #endif
+    case audioAndCache
     case autoMix
     case customSources
     case plugins
@@ -21,6 +22,7 @@ enum SettingsPage: Hashable {
 /// The settings root: account management in place, everything else one level down.
 struct SettingsView: View {
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
+    @ObservedObject private var settings = SettingsManager.shared
     #if os(iOS)
     /// Edit mode for the Form, read by the account cards.
     @State private var editMode: EditMode = .inactive
@@ -48,6 +50,9 @@ struct SettingsView: View {
                 #else
                 SettingsPageLink(page: .general, title: "通用", systemImage: "gearshape")
                 #endif
+                SettingsPageLink(page: .audioAndCache, title: "音质与缓存", systemImage: "hifispeaker") {
+                    Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
+                }
                 AutoMixSettingsLink()
             }
 
@@ -84,6 +89,7 @@ struct SettingsPageView: View {
         #if os(macOS)
         case .shortcuts: ShortcutSettingsView()
         #endif
+        case .audioAndCache: AudioAndCacheSettingsPage()
         case .autoMix: AutoMixSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
         case .plugins: PluginsView()
@@ -254,6 +260,61 @@ private struct GeneralSettingsPage: View {
         .accessibilityHint(detail)
     }
     #endif
+}
+
+private struct AudioAndCacheSettingsPage: View {
+    @ObservedObject private var settings = SettingsManager.shared
+
+    var body: some View {
+        SettingsPageForm {
+            SettingsPageHeader("音质与缓存")
+
+            PlaybackSourceModeSection()
+
+            Section {
+                Picker("Wi-Fi 播放音质", selection: $settings.wifiPlaybackQuality) {
+                    ForEach(PlaybackQualityLevel.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                Picker("移动网络播放音质", selection: $settings.cellularPlaybackQuality) {
+                    ForEach(PlaybackQualityLevel.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                Toggle(isOn: $settings.preferSpatialAudio) {
+                    Label("优先全景声", systemImage: "headphones")
+                }
+                .accessibilityIdentifier("preferSpatialAudio")
+            } header: {
+                Text("播放音质")
+            } footer: {
+                Text("按当前网络环境自动选择期望音质；音源达不到期望音质时，自动选用可播放的最高音质。")
+            }
+
+            #if os(iOS)
+            Section {
+                Picker("Wi-Fi 预缓存", selection: $settings.wifiPrefetchCount) {
+                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                    }
+                }
+                .disabled(!settings.enableAudioCache)
+                Picker("移动网络预缓存", selection: $settings.cellularPrefetchCount) {
+                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
+                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                    }
+                }
+                .disabled(!settings.enableAudioCache)
+            } header: {
+                Text("自动预缓存")
+            } footer: {
+                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
+            }
+            #endif
+        }
+        .navigationTitle("音质与缓存")
+    }
 }
 
 private struct AutoMixSettingsPage: View {

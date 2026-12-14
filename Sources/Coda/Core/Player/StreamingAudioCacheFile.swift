@@ -1,5 +1,10 @@
 import Foundation
 
+public struct CachedAudioSlice: Sendable {
+    public let data: Data
+    public let totalLength: Int64
+}
+
 /// Receives only bytes already fetched for playback. Disk work stays off both
 /// the decoder and the audio render thread. Offsets refer to the original file,
 /// including the MP4 atoms before the streaming parser rearranges them.
@@ -10,19 +15,26 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "coda.streaming-cache.write", qos: .utility)
-    private let handle: FileHandle
+    private var handle: FileHandle?
+    private var committedReadHandle: FileHandle?
+    private var committedTotalLength: Int64?
     private let maximumBytes: Int64
+    private let onProgress: (@Sendable (Double) -> Void)?
     private let completion: @Sendable (Result<Completed, Error>) -> Void
     private var ranges = ByteRangePlanner()
     private var totalLength: Int64?
     private var validator: String?
     private var contentType: String?
+    private var lastReportedFraction: Double = -1
     private var finished = false
+    private var closed = false
 
     init(fileURL: URL, maximumBytes: Int64,
+         onProgress: (@Sendable (Double) -> Void)? = nil,
          completion: @escaping @Sendable (Result<Completed, Error>) -> Void) throws {
         handle = try FileHandle(forUpdating: fileURL)
         self.maximumBytes = maximumBytes
+        self.onProgress = onProgress
         self.completion = completion
     }
 
@@ -30,8 +42,54 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         queue.async { self.write(chunk) }
     }
 
+    /// Reads already-cached bytes starting at `offset` without touching the network.
+    func readCached(from offset: Int64, maxLength: Int) -> CachedAudioSlice? {
+        guard offset >= 0, maxLength > 0 else { return nil }
+        return queue.sync {
+            guard !closed else { return nil }
+            if let readHandle = committedReadHandle, let total = committedTotalLength {
+                guard offset < total else { return nil }
+                let count = Int(min(Int64(maxLength), total - offset))
+                guard count > 0 else { return nil }
+                do {
+                    try readHandle.seek(toOffset: UInt64(offset))
+                    guard let data = try readHandle.read(upToCount: count), !data.isEmpty else { return nil }
+                    return CachedAudioSlice(data: data, totalLength: total)
+                } catch {
+                    return nil
+                }
+            }
+            guard !finished, let handle, let totalLength,
+                  let range = ranges.cachedRange(containing: offset),
+                  offset < range.upperBound else { return nil }
+            let count = Int(min(Int64(maxLength), range.upperBound - offset))
+            guard count > 0 else { return nil }
+            do {
+                try handle.seek(toOffset: UInt64(offset))
+                guard let data = try handle.read(upToCount: count), !data.isEmpty else { return nil }
+                return CachedAudioSlice(data: data, totalLength: totalLength)
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    /// Keeps serving local reads from the promoted cache file after streaming completes.
+    func attachCommittedFile(url: URL, totalLength: Int64) {
+        queue.async {
+            guard !self.closed else { return }
+            self.committedReadHandle = try? FileHandle(forReadingFrom: url)
+            self.committedTotalLength = totalLength
+        }
+    }
+
     func cancel() {
-        queue.async { self.finish(.failure(CancellationError())) }
+        queue.async {
+            self.closed = true
+            try? self.committedReadHandle?.close()
+            self.committedReadHandle = nil
+            self.finish(.failure(CancellationError()))
+        }
     }
 
     private func write(_ chunk: HTTPAudioDataChunk) {
@@ -55,9 +113,17 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
             contentType = chunk.contentType
         }
         do {
+            guard let handle else { return }
             try handle.seek(toOffset: UInt64(chunk.offset))
             try handle.write(contentsOf: chunk.data)
             ranges.recordCached(chunk.offset..<(chunk.offset + Int64(chunk.data.count)))
+            if let onProgress, chunk.totalLength > 0 {
+                let fraction = min(1.0, max(0.0, Double(ranges.cachedByteCount) / Double(chunk.totalLength)))
+                if fraction - lastReportedFraction >= 0.02 || fraction >= 1.0 {
+                    lastReportedFraction = fraction
+                    onProgress(fraction)
+                }
+            }
             if ranges.isComplete(contentLength: chunk.totalLength) {
                 try handle.synchronize()
                 finish(.success(Completed(byteCount: chunk.totalLength, contentType: contentType)))
@@ -70,7 +136,8 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
     private func finish(_ result: Result<Completed, Error>) {
         guard !finished else { return }
         finished = true
-        try? handle.close()
+        try? handle?.close()
+        handle = nil
         completion(result)
     }
 }

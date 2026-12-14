@@ -72,7 +72,6 @@ struct ImageThumbnailTests {
         #expect(url.query == "param=96y96")
     }
 
-    #if os(macOS)
     @Test func qishuiThumbnailsReuseOriginalDiskCacheWithoutChangingTheCDNRequest() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -95,7 +94,6 @@ struct ImageThumbnailTests {
         #expect(cache.cachedImage(for: detail) === detailImage)
         #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).count == 1)
     }
-    #endif
 
     @Test func offlineThumbnailDoesNotPreventNetworkResolutionUpgrade() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

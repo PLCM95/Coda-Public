@@ -23,6 +23,10 @@ struct ByteRangePlanner {
         cachedRanges = mergedRanges(cachedRanges + [range])
     }
 
+    var cachedByteCount: Int64 {
+        cachedRanges.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
+    }
+
     mutating func finish(_ scheduledRangeID: UUID) {
         inFlightRanges.removeValue(forKey: scheduledRangeID)
     }
