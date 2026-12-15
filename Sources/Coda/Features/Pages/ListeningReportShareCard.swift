@@ -88,10 +88,8 @@ struct ListeningReportShareSheet: View {
         var urls = report.songs.prefix(5).compactMap { $0.track.album.picUrl?.resizedImageURL(240) }
         urls += report.artists.prefix(3).compactMap { $0.coverURL?.resizedImageURL(240) }
         var images: [URL: PlatformImage] = [:]
-        await withTaskGroup(of: (URL, PlatformImage?).self) { group in
-            for url in Set(urls) { group.addTask { (url, await ImageCache.shared.image(for: url)) } }
-            for await (url, image) in group { images[url] = image }
-        }
+        let fetched = await fanOutCollect(Array(Set(urls))) { url in (url, await ImageCache.shared.image(for: url)) }
+        for (url, image) in fetched { images[url] = image }
         let card = ListeningReportShareCard(report: report, label: label, palette: palette, images: images)
             .environment(\.colorScheme, .dark)
         let renderer = ImageRenderer(content: card)

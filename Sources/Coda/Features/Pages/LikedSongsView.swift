@@ -135,10 +135,13 @@ struct LikedSongsView: View {
     }
 
     private func load(_ shown: [Source]) async {
-        await withTaskGroup(of: Void.self) { group in
-            for source in shown {
-                group.addTask { @MainActor in await source.content.load(summary: source.summary) }
-            }
+        let tasks = shown.map { source in
+            Task { @MainActor in await source.content.load(summary: source.summary) }
+        }
+        await withTaskCancellationHandler {
+            for task in tasks { await task.value }
+        } onCancel: {
+            tasks.forEach { $0.cancel() }
         }
     }
 

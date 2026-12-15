@@ -502,32 +502,40 @@ enum QishuiAudio {
         let ranges = (0..<parts).map { index in (index * step)..<min(size, (index + 1) * step) }.filter { !$0.isEmpty }
         let pieces: [Int: URL]
         do {
-            pieces = try await withThrowingTaskGroup(of: (Int, URL).self) { group in
-                for (index, range) in ranges.enumerated() {
-                    group.addTask {
-                        var request = URLRequest(url: url)
-                        request.setValue(agent, forHTTPHeaderField: "User-Agent")
-                        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
-                        request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
-                        let (file, response) = try await session.download(for: request, delegate: followsRedirects ? nil : QishuiAudioNoRedirect())
-                        let http = response as? HTTPURLResponse
-                        let count = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
-                        let total = http?.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { Int($0) }
-                        guard http?.statusCode == 206, count == range.count, total == nil || total == size else {
-                            try? FileManager.default.removeItem(at: file)
-                            throw QishuiAudioError.unavailable
-                        }
-                        return (index, file)
+            let tasks = ranges.enumerated().map { (index, range) in
+                Task {
+                    var request = URLRequest(url: url)
+                    request.setValue(agent, forHTTPHeaderField: "User-Agent")
+                    for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
+                    request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+                    let (file, response) = try await session.download(for: request, delegate: followsRedirects ? nil : QishuiAudioNoRedirect())
+                    let http = response as? HTTPURLResponse
+                    let count = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+                    let total = http?.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { Int($0) }
+                    guard http?.statusCode == 206, count == range.count, total == nil || total == size else {
+                        try? FileManager.default.removeItem(at: file)
+                        throw QishuiAudioError.unavailable
                     }
+                    return (index, file)
                 }
-                var collected: [Int: URL] = [:]
-                do {
-                    for try await (index, file) in group { collected[index] = file }
-                } catch {
-                    collected.values.forEach { try? FileManager.default.removeItem(at: $0) }
-                    throw error
+            }
+            do {
+                pieces = try await withTaskCancellationHandler {
+                    var collected: [Int: URL] = [:]
+                    for task in tasks {
+                        let (index, file) = try await task.value
+                        collected[index] = file
+                    }
+                    return collected
+                } onCancel: {
+                    tasks.forEach { $0.cancel() }
                 }
-                return collected
+            } catch {
+                tasks.forEach { $0.cancel() }
+                for task in tasks {
+                    if let (_, file) = try? await task.value { try? FileManager.default.removeItem(at: file) }
+                }
+                throw error
             }
         } catch {
             try Task.checkCancellation()

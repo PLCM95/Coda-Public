@@ -323,11 +323,7 @@ final class DownloadSourceSearch: ObservableObject {
             guard loadFailures[sourceID] == nil else { return }
         }
         guard let platforms = sources.first(where: { $0.id == sourceID })?.platforms else { return }
-        await withTaskGroup(of: Void.self) { group in
-            for platform in platforms {
-                group.addTask { [weak self] in await self?.askRemaining(sourceID: sourceID, platform: platform.code) }
-            }
-        }
+        await fanOut(platforms) { [weak self] platform in await self?.askRemaining(sourceID: sourceID, platform: platform.code) }
     }
 
     private func askRemaining(sourceID: String, platform: String) async {

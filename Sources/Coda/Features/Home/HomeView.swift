@@ -96,10 +96,8 @@ final class HomeViewModel: ObservableObject {
             defer { if refreshGate.isCurrent(ticket) { loadingModules.remove(.toplists) } }
             guard let charts = try? await MusicLibrary.toplists(), acceptContent() else { return false }
             let ordered = Self.leadingFirst(charts)
-            await withTaskGroup(of: Void.self) { group in
-                for chart in ordered.prefix(3) {
-                    group.addTask { await self.loadToplistTracks(id: chart.id, force: force) }
-                }
+            await fanOut(Array(ordered.prefix(3))) { chart in
+                await self.loadToplistTracks(id: chart.id, force: force)
             }
             guard acceptContent() else { return false }
             toplists = ordered
@@ -164,31 +162,26 @@ final class HomeViewModel: ObservableObject {
             let providers = providers.filter { $0.supports(.toplists) }
             let key = providers.map(\.rawValue).joined(separator: "|") + ":\(MusicProviderContext.shared.ticket)"
             guard let ticket = refreshGate.begin(key: key, lifetime: 1800, force: force) else { return }
-            var failed: Set<MusicProvider> = []
             toplistsByProvider = toplistsByProvider.filter { providers.contains($0.key) }
             failedToplistProviders = []
             mixToplists(of: providers)
             if toplists.isEmpty { loadingModules.insert(.toplists) } else { loadingModules.remove(.toplists) }
-            await withTaskGroup(of: (MusicProvider, [ToplistItem]?).self) { group in
-                for provider in providers {
-                    group.addTask { @MainActor in
-                        (provider, try? await MusicProviderContext.scope(provider) { try await fetch() })
-                    }
-                }
-                for await (provider, charts) in group {
-                    guard refreshGate.accepts(ticket) else { continue }
+            let tasks = providers.map { provider in
+                Task { @MainActor in
+                    let charts = try? await MusicProviderContext.scope(provider) { try await fetch() }
+                    guard self.refreshGate.accepts(ticket) else { return }
                     if let charts {
-                        toplistsByProvider[provider] = Self.leadingFirst(charts)
-                        mixToplists(of: providers)
-                        if !toplists.isEmpty { loadingModules.remove(.toplists) }
+                        self.toplistsByProvider[provider] = Self.leadingFirst(charts)
+                        self.mixToplists(of: providers)
+                        if !self.toplists.isEmpty { self.loadingModules.remove(.toplists) }
                     } else {
-                        failed.insert(provider)
-                        failedToplistProviders = failed
+                        self.failedToplistProviders.insert(provider)
                     }
                 }
             }
+            for task in tasks { await task.value }
             if refreshGate.isCurrent(ticket) { loadingModules.remove(.toplists) }
-            refreshGate.finish(ticket, success: failed.isEmpty)
+            refreshGate.finish(ticket, success: failedToplistProviders.isEmpty)
         }.value
     }
 

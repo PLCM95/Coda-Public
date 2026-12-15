@@ -108,9 +108,7 @@ final class AggregateCollections: ObservableObject {
             for provider in stale.keys { libraries[provider] = nil; gates[provider]?.invalidate() }
             await rebuild()
         }
-        await withTaskGroup(of: Void.self) { group in
-            for provider in active { group.addTask { await self.load(provider, force: force) } }
-        }
+        await fanOut(active) { provider in await self.load(provider, force: force) }
     }
 
     func load(_ provider: MusicProvider, force: Bool = false) async {

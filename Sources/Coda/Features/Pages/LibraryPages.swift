@@ -441,10 +441,13 @@ private struct CloudList: View {
     }
 
     private func load(force: Bool = true) async {
-        await withTaskGroup(of: Void.self) { group in
-            for drive in drives {
-                group.addTask { @MainActor in await load(drive, force: force) }
-            }
+        let tasks = drives.map { drive in
+            Task { @MainActor in await load(drive, force: force) }
+        }
+        await withTaskCancellationHandler {
+            for task in tasks { await task.value }
+        } onCancel: {
+            tasks.forEach { $0.cancel() }
         }
     }
 

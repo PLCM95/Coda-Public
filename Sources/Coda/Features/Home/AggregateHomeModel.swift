@@ -304,9 +304,7 @@ final class AggregateHomeModel: ObservableObject {
 
     func load(force: Bool) async {
         sync()
-        await withTaskGroup(of: Void.self) { group in
-            for home in homes { group.addTask { await home.load(force: force) } }
-        }
+        await fanOut(homes) { home in await home.load(force: force) }
     }
 
     /// Cards take turns by platform, so every platform appears near the start of the row.

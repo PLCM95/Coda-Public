@@ -1183,31 +1183,41 @@ private final class InlineSourceProbeModel: ObservableObject {
                     }
                     return
                 }
-                await withTaskGroup(of: (AudioSourceID, OfficialAvailability, AudioSourceStream?).self) { group in
-                    for source in candidates {
-                        if !force, let current = currentExternalPlatform, current.0 == source.id, current.1 != nil {
-                            continue
-                        }
-                        group.addTask {
-                            let outcome = await AudioSourceResolver.attempt(
-                                source, query: query, quality: wantedQuality,
-                                timeout: AudioSourceResolver.timeout(for: source.id)
-                            )
-                            switch outcome {
-                            case .found(let stream):
-                                return (source.id, .available(stream.quality ?? wantedQuality), stream)
-                            case .failed(let reason):
-                                return (source.id, .unavailable(Self.shortUnavailableLabel(from: reason)), nil)
-                            }
-                        }
+                final class ProbeTasks: @unchecked Sendable { var all: [Task<Void, Never>] = [] }
+                let probeTasks = ProbeTasks()
+                for source in candidates {
+                    if !force, let current = currentExternalPlatform, current.0 == source.id, current.1 != nil {
+                        continue
                     }
-                    for await (sourceID, state, stream) in group {
-                        guard !Task.isCancelled, self.trackID == track.id else { return }
-                        if let index = self.platformProbes.firstIndex(where: { $0.sourceID == sourceID }) {
+                    probeTasks.all.append(Task { @MainActor in
+                        let outcome = await AudioSourceResolver.attempt(
+                            source, query: query, quality: wantedQuality,
+                            timeout: AudioSourceResolver.timeout(for: source.id)
+                        )
+                        let state: OfficialAvailability
+                        let stream: AudioSourceStream?
+                        switch outcome {
+                        case .found(let found):
+                            state = .available(found.quality ?? wantedQuality)
+                            stream = found
+                        case .failed(let reason):
+                            state = .unavailable(Self.shortUnavailableLabel(from: reason))
+                            stream = nil
+                        }
+                        guard !Task.isCancelled, self.trackID == track.id else {
+                            probeTasks.all.forEach { $0.cancel() }
+                            return
+                        }
+                        if let index = self.platformProbes.firstIndex(where: { $0.sourceID == source.id }) {
                             self.platformProbes[index].state = state
                             self.platformProbes[index].stream = stream
                         }
-                    }
+                    })
+                }
+                await withTaskCancellationHandler {
+                    for task in probeTasks.all { await task.value }
+                } onCancel: {
+                    probeTasks.all.forEach { $0.cancel() }
                 }
             }
         }

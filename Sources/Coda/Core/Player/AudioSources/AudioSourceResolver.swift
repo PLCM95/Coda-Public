@@ -442,42 +442,68 @@ enum QualityRace {
     ) async -> (winner: Int?, answers: [Answer<T>?]) {
         guard !entries.isEmpty else { return (nil, []) }
         let deadline = shared ?? Deadline(after: window)
-        return await withTaskGroup(of: Event<T>.self) { group in
-            var started = 0
-            var hedgeRound = 0
-            for index in 0..<min(max(1, initial), entries.count) {
-                let entry = entries[index]
-                group.addTask { .answered(index, await entry()) }
-                started += 1
-            }
-            if let hedge, started < entries.count {
-                let round = hedgeRound
-                group.addTask {
-                    try? await Task.sleep(nanoseconds: UInt64(max(0, hedge) * 1_000_000_000))
-                    return .hedge(round)
-                }
-            }
-            group.addTask {
-                // The deadline may be pulled in while the race waits.
-                let clock = ContinuousClock()
-                while !Task.isCancelled {
-                    let left = deadline.instant - clock.now
-                    if left <= .zero { break }
-                    try? await Task.sleep(for: min(left, QualityRace.deadlinePoll))
-                }
-                return .windowEnded
-            }
-            defer { group.cancelAll() }
+        // Unstructured tasks feeding a stream, not a task group: group
+        // child-result delivery can abort in newer-compiler builds.
+        final class EventSink: @unchecked Sendable {
+            var continuation: AsyncStream<Event<T>>.Continuation?
+            private(set) var tasks: [Task<Void, Never>] = []
 
-            var answers: [Answer<T>?] = Array(repeating: nil, count: entries.count)
-            var remaining = entries.count
-            var best: (index: Int, rank: Int)?
-            var windowEnded = false
-            var graceStarted = false
-            var graceEnded = false
-            var leadAnswered = 0
-            var caughtUp = false
-            for await event in group {
+            func spawn(_ work: @escaping @Sendable () async -> Event<T>) {
+                tasks.append(Task { [weak self] in
+                    let event = await work()
+                    self?.continuation?.yield(event)
+                })
+            }
+
+            func finish() {
+                tasks.forEach { $0.cancel() }
+                continuation?.finish()
+            }
+        }
+        let sink = EventSink()
+        let stream = AsyncStream<Event<T>> { sink.continuation = $0 }
+        var pending = 0
+        func spawn(_ work: @escaping @Sendable () async -> Event<T>) {
+            pending += 1
+            sink.spawn(work)
+        }
+        var started = 0
+        var hedgeRound = 0
+        for index in 0..<min(max(1, initial), entries.count) {
+            let entry = entries[index]
+            spawn { .answered(index, await entry()) }
+            started += 1
+        }
+        if let hedge, started < entries.count {
+            let round = hedgeRound
+            spawn {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, hedge) * 1_000_000_000))
+                return .hedge(round)
+            }
+        }
+        spawn {
+            // The deadline may be pulled in while the race waits.
+            let clock = ContinuousClock()
+            while !Task.isCancelled {
+                let left = deadline.instant - clock.now
+                if left <= .zero { break }
+                try? await Task.sleep(for: min(left, QualityRace.deadlinePoll))
+            }
+            return .windowEnded
+        }
+
+        var answers: [Answer<T>?] = Array(repeating: nil, count: entries.count)
+        var remaining = entries.count
+        var best: (index: Int, rank: Int)?
+        var windowEnded = false
+        var graceStarted = false
+        var graceEnded = false
+        var leadAnswered = 0
+        var caughtUp = false
+        var outcome: (winner: Int?, answers: [Answer<T>?])?
+        await withTaskCancellationHandler {
+            race: for await event in stream {
+                pending -= 1
                 var startNext = 0
                 switch event {
                 case .answered(let index, let answer):
@@ -486,7 +512,7 @@ enum QualityRace {
                     if let catchUp, index < catchUp.lead { leadAnswered += 1 }
                     if case .found(let value, let served) = answer {
                         let slow = isSlow?(value) == true
-                        if goal.meets(served), !slow { return (index, answers) }
+                        if goal.meets(served), !slow { outcome = (index, answers); break race }
                         // Only reached with the spatial mix wanted, or for a
                         // slow answer: one meeting the goal, then the tier,
                         // outranks every other one; a quick one beats a slow
@@ -497,7 +523,7 @@ enum QualityRace {
                         if best == nil || rank > best!.rank { best = (index, rank) }
                         if slow, goal.meets(served), !graceStarted {
                             graceStarted = true
-                            group.addTask {
+                            spawn {
                                 try? await Task.sleep(nanoseconds: UInt64(max(0, slowGrace) * 1_000_000_000))
                                 return .graceEnded
                             }
@@ -514,7 +540,7 @@ enum QualityRace {
                 case .hedge(let round):
                     startNext = round == hedgeRound ? 1 : 0
                 }
-                if graceEnded, let best, best.rank >= 200 { return (best.index, answers) }
+                if graceEnded, let best, best.rank >= 200 { outcome = (best.index, answers); break race }
                 if let catchUp, !caughtUp, best != nil, leadAnswered >= min(catchUp.lead, entries.count) {
                     caughtUp = true
                     deadline.pull(to: ContinuousClock.now + .seconds(max(0, catchUp.seconds)))
@@ -522,21 +548,24 @@ enum QualityRace {
                 for _ in 0..<startNext where started < entries.count && !(windowEnded && best != nil) {
                     let index = started
                     let entry = entries[index]
-                    group.addTask { .answered(index, await entry()) }
+                    spawn { .answered(index, await entry()) }
                     started += 1
                     hedgeRound += 1
                     if let hedge, started < entries.count {
                         let round = hedgeRound
-                        group.addTask {
+                        spawn {
                             try? await Task.sleep(nanoseconds: UInt64(max(0, hedge) * 1_000_000_000))
                             return .hedge(round)
                         }
                     }
                 }
-                if let best, windowEnded || remaining == 0 { return (best.index, answers) }
-                if remaining == 0 { break }
+                if let best, windowEnded || remaining == 0 { outcome = (best.index, answers); break race }
+                if remaining == 0 || pending == 0 { break race }
             }
-            return (best?.index, answers)
+        } onCancel: {
+            sink.finish()
         }
+        sink.finish()
+        return outcome ?? (best?.index, answers)
     }
 }

@@ -1,10 +1,11 @@
 # CircleCI pipeline that builds an unsigned iOS IPA for sideload re-signing.
 #
-# The GitHub Actions workflows pin Xcode 26.3, but CircleCI removed the
-# 26.3.0 image on 2026-10-30, so this uses 26.4.1, the closest image
-# CircleCI still offers. The app is built with code signing disabled and
-# packaged as Payload/CodaIOS.app inside a zip, which is the IPA layout
-# AltStore, SideStore and similar tools expect to re-sign.
+# Xcode 26.6 (iOS SDK 26.5). Builds made with Xcode 26.4+ used to abort in
+# AsyncTask::completeFuture on task-group result delivery; the code no
+# longer uses task groups, so current toolchains are safe again. The app
+# is built with code signing disabled and packaged as Payload/CodaIOS.app
+# inside a zip, which is the IPA layout AltStore, SideStore and similar
+# tools expect to re-sign.
 
 version: 2.1
 
@@ -92,6 +93,10 @@ jobs:
       - store_artifacts:
           path: build/Coda-unsigned.ipa
           destination: ipa
+
+      - store_artifacts:
+          path: build/DerivedData/Build/Products/Release-iphoneos/CodaIOS.app.dSYM
+          destination: dsym
 
       - store_artifacts:
           path: build/xcodebuild.log

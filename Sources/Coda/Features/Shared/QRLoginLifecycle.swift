@@ -51,22 +51,66 @@ enum QRLoginForeground {
     /// error thrown, so the loop asks again at once with the same code.
     static func request<T>(_ operation: @escaping @MainActor () async throws -> T) async throws -> T {
         #if os(iOS)
-        return try await withThrowingTaskGroup(of: T?.self) { group in
-            group.addTask { @MainActor in try await operation() }
-            group.addTask { @MainActor in
-                var wasAway = UIApplication.shared.applicationState != .active
-                while true {
-                    try await Task.sleep(for: .milliseconds(250))
-                    let active = UIApplication.shared.applicationState == .active
-                    if !active { wasAway = true } else if wasAway { break }
+        // First finisher wins: the request, or the away-and-back watcher
+        // reporting that suspension cut the request off.
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<T, Error>?
+            private var result: Result<T, Error>?
+            private var tasks: [Task<Void, Never>] = []
+
+            func start(_ continuation: CheckedContinuation<T, Error>) {
+                lock.lock()
+                if let result { lock.unlock(); continuation.resume(with: result); return }
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func own(_ tasks: [Task<Void, Never>]) {
+                lock.lock()
+                self.tasks = tasks
+                let done = result != nil
+                lock.unlock()
+                if done { tasks.forEach { $0.cancel() } }
+            }
+
+            func finish(_ value: Result<T, Error>) {
+                lock.lock()
+                guard result == nil else { lock.unlock(); return }
+                result = value
+                let waiting = continuation
+                continuation = nil
+                let tasks = tasks
+                lock.unlock()
+                tasks.forEach { $0.cancel() }
+                waiting?.resume(with: value)
+            }
+        }
+        let gate = Gate()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                gate.start(continuation)
+                let operationTask = Task { @MainActor in
+                    do { gate.finish(.success(try await operation())) }
+                    catch { gate.finish(.failure(error)) }
                 }
-                throw URLError(.networkConnectionLost)
+                let watchTask = Task { @MainActor in
+                    var wasAway = UIApplication.shared.applicationState != .active
+                    do {
+                        while true {
+                            try await Task.sleep(for: .milliseconds(250))
+                            let active = UIApplication.shared.applicationState == .active
+                            if !active { wasAway = true } else if wasAway { break }
+                        }
+                        gate.finish(.failure(URLError(.networkConnectionLost)))
+                    } catch {
+                        // Cancelled because the request finished first.
+                    }
+                }
+                gate.own([operationTask, watchTask])
             }
-            defer { group.cancelAll() }
-            while let result = try await group.next() {
-                if let result { return result }
-            }
-            throw CancellationError()
+        } onCancel: {
+            gate.finish(.failure(CancellationError()))
         }
         #else
         return try await operation()

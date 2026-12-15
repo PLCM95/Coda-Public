@@ -208,9 +208,7 @@ final class AggregateMode: ObservableObject {
         manager.restoreInactiveSessions()
         let active = providers.filter { $0 != account.provider }
         for provider in libraries.keys where !active.contains(provider) { libraries[provider] = nil }
-        await withTaskGroup(of: Void.self) { group in
-            for provider in active { group.addTask { await self.load(provider, force: force) } }
-        }
+        await fanOut(active) { provider in await self.load(provider, force: force) }
     }
 
     private func load(_ provider: MusicProvider, force: Bool) async {

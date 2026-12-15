@@ -111,16 +111,9 @@ final class HomeSongSuggestionsModel: ObservableObject {
 
     private static func likedSuggestions(ids: [Int]) async -> (groups: [[Track]], failed: Bool) {
         guard !ids.isEmpty else { return ([], false) }
-        return await withTaskGroup(of: (Int, [Track]?).self) { group in
-            for (index, id) in ids.enumerated() {
-                group.addTask { (index, try? await MusicLibrary.similarSongs(id: id, limit: 12)) }
-            }
-            var results: [Int: [Track]] = [:]
-            for await (index, tracks) in group {
-                if let tracks { results[index] = tracks }
-            }
-            return (ids.indices.compactMap { results[$0] }, results.isEmpty)
-        }
+        let results = await fanOutCollect(ids) { id in try? await MusicLibrary.similarSongs(id: id, limit: 12) }
+        let groups = results.compactMap { $0 }
+        return (groups, groups.isEmpty)
     }
 
     private static func songSuggestions(context: Context, currentTrack: Track?) async -> (seed: Track?, tracks: [Track], failed: Bool) {

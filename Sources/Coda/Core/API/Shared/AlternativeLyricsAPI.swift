@@ -178,39 +178,30 @@ enum AlternativeLyricsAPI {
                           onUpdate: (@Sendable (LyricsSelection) async -> Void)? = nil,
                           onChecked: SourceCheck? = nil,
                           loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
-        let scoredResults = await withTaskGroup(of: (LyricsSource, [LyricsCandidate]?).self) { group in
-            for source in providers {
-                group.addTask {
-                    // nil: the provider failed or ran out of time.
-                    await withTaskGroup(of: [LyricsCandidate]?.self) { race in
-                        race.addTask {
-                            do { return try await loader(source) } catch Failure.noMatch { return [] } catch { return nil }
-                        }
-                        race.addTask {
-                            try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
-                            return nil
-                        }
-                        let first = await race.next() ?? nil
-                        race.cancelAll()
-                        return (source, first)
-                    }
-                }
+        var scoredResults: [LyricsMatching.ScoredCandidate] = []
+        var previousSource: LyricsSource?
+        for await (source, candidates) in fanOutStream(providers, { source in
+            // nil: the provider failed or ran out of time.
+            let first: [LyricsCandidate]?
+            do {
+                first = try await AudioSourceResolver.withTimeout(timeout) { try await loader(source) }
+            } catch Failure.noMatch {
+                first = []
+            } catch {
+                first = nil
             }
-            var scored: [LyricsMatching.ScoredCandidate] = []
-            var previousSource: LyricsSource?
-            for await (source, candidates) in group {
-                guard let candidates else { continue }
-                let batch = candidates.compactMap { LyricsMatching.evaluate($0, for: track) }
-                guard !Task.isCancelled else { continue }
-                await onChecked?(source, LyricsMatching.bestScored(batch) != nil)
-                guard !batch.isEmpty else { continue }
-                scored.append(contentsOf: batch)
-                if let best = LyricsMatching.bestScored(scored), best.source != previousSource {
-                    previousSource = best.source
-                    await onUpdate?(best)
-                }
+            return (source, first)
+        }) {
+            guard let candidates else { continue }
+            let batch = candidates.compactMap { LyricsMatching.evaluate($0, for: track) }
+            guard !Task.isCancelled else { continue }
+            await onChecked?(source, LyricsMatching.bestScored(batch) != nil)
+            guard !batch.isEmpty else { continue }
+            scoredResults.append(contentsOf: batch)
+            if let best = LyricsMatching.bestScored(scoredResults), best.source != previousSource {
+                previousSource = best.source
+                await onUpdate?(best)
             }
-            return scored
         }
         try Task.checkCancellation()
         guard let selection = LyricsMatching.bestScored(scoredResults) else { throw Failure.noMatch }
