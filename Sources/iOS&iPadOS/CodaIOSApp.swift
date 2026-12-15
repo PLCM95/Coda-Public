@@ -24,6 +24,10 @@ final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    func applicationWillTerminate(_ application: UIApplication) {
+        LiveActivityBootstrap.endAllActivitiesBeforeTermination()
+    }
+
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         OfflineDownloadEvents.handleBackgroundSession(identifier: identifier, completion: completionHandler)

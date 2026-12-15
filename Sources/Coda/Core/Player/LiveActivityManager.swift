@@ -20,6 +20,26 @@ public enum LiveActivityBootstrap {
 
     /// The banner's 词 button deep-links here (`coda://lyrics`); every
     /// other tap on the activity keeps the system-default open.
+    /// Swipe-killing a background-audio app gives one short
+    /// `applicationWillTerminate` window. End every playback activity
+    /// synchronously inside it so the island and lock screen card
+    /// vanish with the app instead of lingering until the stale date.
+    public static func endAllActivitiesBeforeTermination() {
+        #if os(iOS)
+        guard #available(iOS 16.2, *) else { return }
+        let activities = Activity<PlaybackActivityAttributes>.activities
+        guard !activities.isEmpty else { return }
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached(priority: .high) {
+            for activity in activities {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 2)
+        #endif
+    }
+
     @MainActor
     public static func handleOpenURL(_ url: URL) {
         guard url.scheme == "coda", url.host == "lyrics" else { return }
@@ -47,13 +67,17 @@ final class LiveActivityManager: ObservableObject {
 
     private weak var player: PlayerService?
     private var cancellables: Set<AnyCancellable> = []
-    private var keepAliveTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    /// Ends the activity 3 s after a pause unless playback resumes —
+    /// absorbs buffering/track-transition flicker of `isPlaying`.
+    private var pauseEndTask: Task<Void, Never>?
     // Latest payloads, so every refresh works from settled values.
     private var isPlaying = false
     private var track: Track?
     private var enabled = true
-    /// The user swiped the activity away: respect it and do not
-    /// re-request until the next play transition or foreground return.
+    /// The user swiped the activity away: respect it absolutely.
+    /// Play/track changes never rebuild it; only returning to the
+    /// foreground (reopening the app) clears this.
     private var userDismissed = false
 
     #if os(iOS)
@@ -83,9 +107,6 @@ final class LiveActivityManager: ObservableObject {
             .sink { [weak self] playing in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if playing, !self.isPlaying {
-                        self.userDismissed = false
-                    }
                     self.isPlaying = playing
                     self.refresh()
                 }
@@ -200,14 +221,15 @@ final class LiveActivityManager: ObservableObject {
                 }
             }
         }
-        // Slow keep-alive: while playing, re-apply every ten minutes so
-        // a long track or a system-side drop never leaves the island
-        // empty for long. It must never renew a paused ticket — pause
-        // ends the activity immediately, like other music apps.
-        keepAliveTask?.cancel()
-        keepAliveTask = Task { [weak self] in
+        // Heartbeat: while playing, renew the rolling 60 s stale date
+        // every 30 s. If the app is killed without a termination
+        // callback, the leftover activity expires within a minute
+        // instead of lingering until the track would have ended.
+        // Never renews while paused — pause ends the activity.
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 600_000_000_000)
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard let self, self.isPlaying else { return }
@@ -226,22 +248,48 @@ final class LiveActivityManager: ObservableObject {
             return
         }
         let controller = activityController()
+        // Single decision point: the activity exists iff playing.
+        // Stop / queue end / disabled end it immediately.
         guard enabled, let player, let track else {
+            pauseEndTask?.cancel()
+            pauseEndTask = nil
             controller.end()
             statusText = "未启动"
             return
         }
-        // Pause ends the ticket immediately — no paused island or lock
-        // screen card lingering and preempting other activities.
-        guard isPlaying else {
-            controller.end()
-            statusText = "已暂停"
-            return
-        }
         guard !userDismissed else {
+            pauseEndTask?.cancel()
+            pauseEndTask = nil
             statusText = "已手动关闭"
             return
         }
+        // Pause ends the ticket after a 3 s debounce, so buffering or
+        // track-transition flicker does not blink the island; resuming
+        // inside the window cancels the end. No paused ticket lingers
+        // and preempts other activities.
+        guard isPlaying else {
+            statusText = "已暂停"
+            if pauseEndTask == nil {
+                pauseEndTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.pauseEndTask = nil
+                        guard !self.isPlaying, self.enabled,
+                              self.track != nil, !self.userDismissed else {
+                            self.refresh()
+                            return
+                        }
+                        self.activityController().end()
+                        self.statusText = "已暂停"
+                    }
+                }
+            }
+            return
+        }
+        pauseEndTask?.cancel()
+        pauseEndTask = nil
         let duration = player.duration
         let position = player.livePlaybackTime
         let fraction = duration > 0 ? min(max(position / duration, 0), 1) : 0
@@ -261,7 +309,7 @@ final class LiveActivityManager: ObservableObject {
         do {
             try controller.apply(state, trackID: track.id,
                                  artworkURL: track.album.picUrl?.resizedImageURL(240),
-                                 staleDate: staleDate(from: now, duration: duration, position: position))
+                                 staleDate: now.addingTimeInterval(60))
             statusText = "运行中"
         } catch PlaybackActivityController.ApplyError.activitiesDisabled {
             statusText = "系统已关闭实时活动"
@@ -321,14 +369,6 @@ final class LiveActivityManager: ObservableObject {
             return nil
         }
         return AudioQualityOption(quality: quality, title: "").badgeText
-    }
-
-    /// The track's end plus a minute of grace, capped at the system's
-    /// eight-hour activity limit. Only called while playing; pause ends
-    /// the activity instead of parking it with a stale date.
-    private func staleDate(from now: Date, duration: TimeInterval, position: TimeInterval) -> Date {
-        let remaining = duration > 0 ? max(duration - position, 0) : 0
-        return now.addingTimeInterval(min(remaining + 60, 8 * 3600))
     }
 
     @available(iOS 16.1, *)
@@ -414,6 +454,7 @@ private final class PlaybackActivityController {
     func adoptExisting() {
         guard activity == nil else { return }
         let existing = Activity<PlaybackActivityAttributes>.activities
+            .filter { !endingActivityIDs.contains($0.id) }
         guard let first = existing.first else { return }
         activity = first
         observe(first)
@@ -465,6 +506,15 @@ private final class PlaybackActivityController {
         let content = ActivityContent(state: state, staleDate: staleDate, relevanceScore: 100)
         if let activity {
             Task { await activity.update(content) }
+        } else if UIApplication.shared.applicationState != .active {
+            // A new activity can only be requested from the foreground
+            // (e.g. resumed from lock-screen controls after a pause
+            // ended the ticket). Report it instead of firing a request
+            // that is guaranteed to fail; foreground return retries.
+            appliedState = nil
+            appliedStaleDate = nil
+            appliedTrackID = nil
+            throw ApplyError.backgroundStart
         } else {
             do {
                 let requested = try Activity.request(
@@ -501,12 +551,14 @@ private final class PlaybackActivityController {
         appliedTrackID = nil
         guard let activity else { return }
         self.activity = nil
-        Task {
+        endingActivityIDs.insert(activity.id)
+        Task { [weak self] in
             if #available(iOS 16.2, *) {
                 await activity.end(nil, dismissalPolicy: .immediate)
             } else {
                 await activity.end(using: nil, dismissalPolicy: .immediate)
             }
+            await MainActor.run { self?.endingActivityIDs.remove(activity.id) }
         }
     }
 
