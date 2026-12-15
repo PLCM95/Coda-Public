@@ -25,7 +25,7 @@ final class NowPlayingManager {
     /// How far ahead of a line boundary the lock-screen line flips, to
     /// absorb background timer coalescing and the system's now-playing
     /// refresh latency (together ~0.5-2s, a full line at typical pace).
-    private static let lyricEarlyBias: TimeInterval = 0.35
+    private static let lyricEarlyBias: TimeInterval = 0.05
     #endif
 
     private init() {}
@@ -245,11 +245,11 @@ final class NowPlayingManager {
     /// artwork and duration survive, and re-anchors the elapsed time so
     /// the lock-screen progress bar does not jump between the throttled
     /// elapsed updates.
-    private func applyLyricPresentation(lookahead: TimeInterval = 0) {
+    private func applyLyricPresentation() {
         guard let player, let track = player.currentTrack, !info.isEmpty else { return }
         let title: String
         let artist: String
-        if SettingsManager.shared.lockScreenLyrics, let line = player.lyricLineText(lookahead: lookahead) {
+        if SettingsManager.shared.lockScreenLyrics, let line = player.currentLyricLineText {
             title = line
             artist = "\(track.name) - \(track.artistNames)"
         } else {
@@ -268,21 +268,30 @@ final class NowPlayingManager {
         scheduleLyricBoundary()
     }
 
-    /// Arms a one-shot timer for the next lyric boundary (minus the
-    /// early bias). The cursor's own transition task and the 500ms
-    /// background sampler are both subject to iOS timer coalescing, so
-    /// relying on `activeIndex` publishes alone leaves the lock screen
-    /// a line behind; a leeway-0 dispatch timer on a utility queue
-    /// lands the flip on the boundary instead.
+    /// Arms a one-shot timer for the next lyric boundary. The cursor's
+    /// own transition task and the 500ms background sampler are both
+    /// subject to iOS timer coalescing, so relying on sample-driven
+    /// `activeIndex` publishes alone leaves the lock screen a line
+    /// behind. At the boundary this timer refreshes the cursor's
+    /// position from its clock — the same `activeIndex` the lyrics
+    /// page renders — and reapplies the presentation, so the lock
+    /// screen always shows the lyrics page's line, flipped on time.
+    /// (Projecting a lookahead line instead made the two writers
+    /// disagree for a moment at each boundary: the timer showed the
+    /// next line, then the cursor's next publish flipped it back.)
     private func scheduleLyricBoundary() {
         cancelLyricBoundaryTimer()
         guard SettingsManager.shared.lockScreenLyrics, lastRate > 0,
               let player, player.currentTrack != nil,
               let delay = player.lyricsCursor.nextFocusDelay() else { return }
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + max(0.05, delay - Self.lyricEarlyBias), leeway: .nanoseconds(0))
+        timer.schedule(deadline: .now() + max(0.02, delay - Self.lyricEarlyBias), leeway: .nanoseconds(0))
         timer.setEventHandler { [weak self] in
-            Task { @MainActor in self?.applyLyricPresentation(lookahead: Self.lyricEarlyBias) }
+            Task { @MainActor in
+                guard let self, let player = self.player else { return }
+                player.lyricsCursor.refreshPosition()
+                self.applyLyricPresentation()
+            }
         }
         lyricBoundaryTimer = timer
         timer.resume()

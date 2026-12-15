@@ -46,14 +46,17 @@ final class LyricsCursor: ObservableObject {
         nextTransitionDelay()
     }
 
-    /// The highlighted line index as it will be `lookahead` seconds from
-    /// now, for presentations that must absorb delivery latency (the
-    /// lock screen, where background timer delivery and the system's
-    /// now-playing refresh both lag the boundary).
-    func highlightedIndex(lookahead: TimeInterval) -> Int? {
-        let position = LyricPlaybackTimeline.position(
-            at: playbackTime + lookahead + advanceTime, in: lines)
-        return position.highlightedLyricID.flatMap { indicesByID[$0] }
+    /// Republishes the highlighted line from the clock's current
+    /// projection, without waiting for the next engine sample. The
+    /// lock-screen boundary timer calls this at each line boundary so
+    /// `activeIndex` — the same value the lyrics page renders — flips
+    /// on time even while background sampling is throttled.
+    func refreshPosition() {
+        let previousNextTransitionTime = lastNextTransitionTime
+        let current = publishPosition()
+        if previousNextTransitionTime != current.nextTransitionTime {
+            restartTransitions()
+        }
     }
 
     func synchronize(lyrics: ParsedLyrics?, revision: UInt? = nil, at time: TimeInterval, playing: Bool,
