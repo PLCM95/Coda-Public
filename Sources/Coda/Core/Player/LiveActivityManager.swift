@@ -11,12 +11,14 @@ import UIKit
 public enum LiveActivityBootstrap {
     /// Starts mirroring playback into the Live Activity. Safe to call once
     /// at launch; repeated calls re-attach harmlessly.
+    @MainActor
     public static func start() {
         LiveActivityManager.shared.attach(to: PlayerService.shared)
     }
 
     /// Handles `coda://nowplaying` (the Live Activity tap target): brings
     /// the player page up when a track is loaded.
+    @MainActor
     public static func openNowPlaying() {
         guard PlayerService.shared.currentTrack != nil else { return }
         PlayerService.shared.showNowPlaying = true
@@ -232,6 +234,9 @@ private final class LyricActivityController {
 
     func apply(_ state: LyricActivityAttributes.ContentState, trackID: Int,
                artworkURL: URL?, staleDate: Date) {
+        // ActivityContent and the content-based request/update are iOS 16.2
+        // APIs; on 16.1 the feature simply stays off.
+        guard #available(iOS 16.2, *) else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             end()
             return
@@ -275,13 +280,10 @@ private final class LyricActivityController {
         }
     }
 
+    @available(iOS 16.2, *)
     private static func update(_ activity: Activity<LyricActivityAttributes>,
                                content: ActivityContent<LyricActivityAttributes.ContentState>) async {
-        if #available(iOS 16.2, *) {
-            await activity.update(content, relevanceScore: 50)
-        } else {
-            await activity.update(content)
-        }
+        await activity.update(content, relevanceScore: 50)
     }
 
     /// States count as the same when only the progress window drifted by
@@ -316,7 +318,9 @@ private final class LyricActivityController {
                   state.artworkJPEG == nil, let activity = self.activity else { return }
             state.artworkJPEG = jpeg
             self.appliedState = state
-            await Self.update(activity, content: ActivityContent(state: state, staleDate: self.appliedStaleDate))
+            if #available(iOS 16.2, *) {
+                await Self.update(activity, content: ActivityContent(state: state, staleDate: self.appliedStaleDate))
+            }
         }
     }
 

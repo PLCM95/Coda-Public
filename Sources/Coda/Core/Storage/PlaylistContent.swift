@@ -178,16 +178,16 @@ final class PlaylistContent: ObservableObject {
             let chunk = chunks[index]
             tasks[index] = Task {
                 do {
-                    sink.yield(Outcome(index: index, result: .success(try await tracksLoader(chunk))))
+                    sink?.yield(Outcome(index: index, result: .success(try await tracksLoader(chunk))))
                 } catch {
-                    sink.yield(Outcome(index: index, result: .failure(error)))
+                    sink?.yield(Outcome(index: index, result: .failure(error)))
                 }
             }
         }
         func cancelRemaining() {
             tasks.values.forEach { $0.cancel() }
             tasks.removeAll()
-            sink.finish()
+            sink?.finish()
         }
 
         guard await current(generation, scope: scope, token: token, background: background) else { return }
@@ -223,7 +223,7 @@ final class PlaylistContent: ObservableObject {
                 if firstError != nil || superseded || finished == chunks.count { break }
             }
         } onCancel: {
-            sink.finish()
+            sink?.finish()
         }
         cancelRemaining()
         if let firstError {

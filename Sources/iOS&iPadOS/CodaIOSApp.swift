@@ -10,7 +10,7 @@ struct CodaIOSApp: App {
                 .onOpenURL { url in
                     // Live Activity tap target (coda://nowplaying).
                     guard url.scheme == "coda" else { return }
-                    LiveActivityBootstrap.openNowPlaying()
+                    MainActor.assumeIsolated { LiveActivityBootstrap.openNowPlaying() }
                 }
         }
     }
@@ -20,7 +20,7 @@ final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         RunLog.recordLaunch()
-        LiveActivityBootstrap.start()
+        MainActor.assumeIsolated { LiveActivityBootstrap.start() }
         PerformanceMonitor.shared.start()
         ShakeOrientationController.shared.activate()
         return true
