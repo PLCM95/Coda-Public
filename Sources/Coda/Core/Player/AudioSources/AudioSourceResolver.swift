@@ -570,6 +570,13 @@ enum QualityRace {
             sink.continuation?.finish()
         }
         sink.finish()
+        // Join every spawned task before returning, as the task group this
+        // replaced guaranteed: entry closures may mutate state the caller
+        // reads next (CustomAudioSource's per-round EntryState), so no
+        // loser may still be running here. Cancelled entries finish
+        // promptly: they check cancellation per step and their waits
+        // resume on cancel.
+        for task in sink.tasks { await task.value }
         return outcome ?? (best?.index, answers)
     }
 }

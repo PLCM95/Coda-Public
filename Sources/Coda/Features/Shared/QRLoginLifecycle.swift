@@ -49,6 +49,16 @@ enum QRLoginForeground {
             tasks.forEach { $0.cancel() }
             waiting?.resume(with: value)
         }
+
+        /// Waits for the racing tasks to actually finish, as the task
+        /// group this replaced guaranteed: the caller must not re-issue
+        /// the request while the dropped one is still in flight.
+        func join() async {
+            lock.lock()
+            let tasks = tasks
+            lock.unlock()
+            for task in tasks { await task.value }
+        }
     }
 
     /// Returns once the app is in the foreground again. Inactive counts as
@@ -90,7 +100,9 @@ enum QRLoginForeground {
         // First finisher wins: the request, or the away-and-back watcher
         // reporting that suspension cut the request off.
         let gate = Gate<T>()
-        return try await withTaskCancellationHandler {
+        let value: T
+        do {
+            value = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 gate.start(continuation)
                 let operationTask = Task { @MainActor in
@@ -112,9 +124,15 @@ enum QRLoginForeground {
                 }
                 gate.own([operationTask, watchTask])
             }
-        } onCancel: {
-            gate.finish(.failure(CancellationError()))
+            } onCancel: {
+                gate.finish(.failure(CancellationError()))
+            }
+        } catch {
+            await gate.join()
+            throw error
         }
+        await gate.join()
+        return value
         #else
         return try await operation()
         #endif

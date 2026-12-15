@@ -121,16 +121,45 @@ struct CustomAudioSource: AudioSource {
     /// after another, never at once.
     private final class EntryState: @unchecked Sendable {
         let entry: Entry
-        var runtime: LXScriptRuntime?
+        // Every mutable field goes through the lock: rounds are joined
+        // before the next starts, but a resolve detached by an outer
+        // timeout can still overlap a reader, and an unsynchronized
+        // existential or dictionary write racing a read corrupts memory.
+        private let lock = NSLock()
+        private var _runtime: LXScriptRuntime?
+        var runtime: LXScriptRuntime? {
+            get { lock.lock(); defer { lock.unlock() }; return _runtime }
+            set { lock.lock(); defer { lock.unlock() }; _runtime = newValue }
+        }
         /// The tokens to ask, from the wanted tier down.
-        var tokens: [String] = []
-        var info: [String: Any]?
-        var firstError: Error?
+        private var _tokens: [String] = []
+        var tokens: [String] {
+            get { lock.lock(); defer { lock.unlock() }; return _tokens }
+            set { lock.lock(); defer { lock.unlock() }; _tokens = newValue }
+        }
+        private var _info: [String: Any]?
+        var info: [String: Any]? {
+            get { lock.lock(); defer { lock.unlock() }; return _info }
+            set { lock.lock(); defer { lock.unlock() }; _info = newValue }
+        }
+        private var _firstError: Error?
+        var firstError: Error? {
+            get { lock.lock(); defer { lock.unlock() }; return _firstError }
+            set { lock.lock(); defer { lock.unlock() }; _firstError = newValue }
+        }
         /// An address the server did not answer the check for, used only
         /// when no tier could be checked.
-        var unchecked: (AudioSourceStream, String)?
+        private var _unchecked: (AudioSourceStream, String)?
+        var unchecked: (AudioSourceStream, String)? {
+            get { lock.lock(); defer { lock.unlock() }; return _unchecked }
+            set { lock.lock(); defer { lock.unlock() }; _unchecked = newValue }
+        }
         /// The entry will not answer at any lower tier.
-        var done = false
+        private var _done = false
+        var done: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return _done }
+            set { lock.lock(); defer { lock.unlock() }; _done = newValue }
+        }
 
         init(_ entry: Entry) { self.entry = entry }
 
