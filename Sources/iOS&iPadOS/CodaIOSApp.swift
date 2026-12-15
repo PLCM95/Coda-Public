@@ -7,11 +7,6 @@ struct CodaIOSApp: App {
     var body: some Scene {
         WindowGroup {
             IOSMainWindow()
-                .onOpenURL { url in
-                    // Live Activity tap target (coda://nowplaying).
-                    guard url.scheme == "coda" else { return }
-                    MainActor.assumeIsolated { LiveActivityBootstrap.openNowPlaying() }
-                }
         }
     }
 }

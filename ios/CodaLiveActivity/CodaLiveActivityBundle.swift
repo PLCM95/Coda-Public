@@ -5,35 +5,34 @@ import WidgetKit
 @main
 struct CodaLiveActivityBundle: WidgetBundle {
     var body: some Widget {
-        LyricLiveActivity()
+        PlaybackLiveActivity()
     }
 }
 
-struct LyricLiveActivity: Widget {
+/// Playback "entry ticket": no widget URL anywhere, so a tap on any
+/// surface opens the app by system default and lands wherever the user
+/// left off.
+struct PlaybackLiveActivity: Widget {
     var body: some WidgetConfiguration {
-        ActivityConfiguration(for: LyricActivityAttributes.self) { context in
-            LyricLockScreenView(state: context.state)
+        ActivityConfiguration(for: PlaybackActivityAttributes.self) { context in
+            PlaybackLockScreenView(state: context.state)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    LyricArtworkView(jpeg: context.state.artworkJPEG, size: 44)
-                        .widgetURL(LyricActivityLink.url)
+                    IslandIconView(size: 44, cornerRadius: 12)
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    LyricExpandedCenterView(state: context.state)
+                    PlaybackExpandedCenterView(state: context.state)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    LyricProgressView(state: context.state)
-                        .widgetURL(LyricActivityLink.url)
+                    PlaybackProgressView(state: context.state)
                 }
             } compactLeading: {
-                LyricArtworkView(jpeg: context.state.artworkJPEG, size: 24)
-                    .widgetURL(LyricActivityLink.url)
+                IslandIconView(size: 24, cornerRadius: 7)
             } compactTrailing: {
-                LyricCompactTrailingView(state: context.state)
+                PlaybackArtworkView(jpeg: context.state.artworkJPEG, size: 24, cornerRadius: 5.5)
             } minimal: {
-                LyricArtworkView(jpeg: context.state.artworkJPEG, size: 24)
-                    .widgetURL(LyricActivityLink.url)
+                IslandIconView(size: 24, cornerRadius: 7)
             }
         }
     }

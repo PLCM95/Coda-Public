@@ -4,24 +4,12 @@
 <dict>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
-    <!-- Lyric Live Activity (Dynamic Island + lock-screen banner). -->
+    <!-- Playback Live Activity (Dynamic Island + lock-screen banner).
+         Tapping it opens the app by system default; no URL scheme needed. -->
     <key>NSSupportsLiveActivities</key>
     <true/>
     <key>NSSupportsLiveActivitiesFrequentUpdates</key>
     <true/>
-    <!-- Live Activity tap target: coda://nowplaying opens the player page.
-         URL schemes live in the plist, so re-signing keeps them. -->
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLName</key>
-            <string>wow.caicai.coda</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>coda</string>
-            </array>
-        </dict>
-    </array>
     <!-- The share sheet's 存储图像 for the listening report card. -->
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>用于将听歌报告图片存储到照片。</string>

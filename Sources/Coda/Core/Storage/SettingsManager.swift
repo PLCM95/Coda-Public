@@ -518,7 +518,7 @@ final class SettingsManager: ObservableObject {
     /// Show the current lyric line in the Dynamic Island Live Activity
     /// and its lock-screen banner.
     @Published var liveActivityLyrics: Bool {
-        didSet { RunLog.setting("灵动岛歌词", oldValue, liveActivityLyrics); UserDefaults.standard.set(liveActivityLyrics, forKey: Keys.liveActivityLyrics) }
+        didSet { RunLog.setting("灵动岛活动", oldValue, liveActivityLyrics); UserDefaults.standard.set(liveActivityLyrics, forKey: Keys.liveActivityLyrics) }
     }
 
     /// Let the lyrics page hide its controls after 3s without interaction.

@@ -21,6 +21,7 @@
 		B332FA2F3C754505A4550912 /* LyricActivityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF4A78E313A6487D8406765F /* LyricActivityViews.swift */; };
 		CF0F150C7BE54E8A9116A5DD /* LyricActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0DF814F427A45658820454D /* LyricActivityAttributes.swift */; };
 		B87DE1313EA040E187AD53C0 /* CodaLiveActivity.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = E81C38F3D9324EC4ABB01288 /* CodaLiveActivity.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		79125DFA46473A8094B04BF1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 839EB8390A033E2B5861908C /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -58,6 +59,7 @@
 		F5E2B88CF2AA16179D9F69E8 /* COPYING */ = {isa = PBXFileReference; path = COPYING; sourceTree = "<group>"; };
 		E81C38F3D9324EC4ABB01288 /* CodaLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; includeInIndex = 0; path = CodaLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AD77BFE6602648AE8A621C01 /* CodaLiveActivityBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodaLiveActivityBundle.swift; sourceTree = "<group>"; };
+		839EB8390A033E2B5861908C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BF4A78E313A6487D8406765F /* LyricActivityViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricActivityViews.swift; sourceTree = "<group>"; };
 		E0DF814F427A45658820454D /* LyricActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../Sources/Coda/Core/Player/LyricActivityAttributes.swift; sourceTree = SOURCE_ROOT; };
 		88C96F8CB5214C6EBC31944D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -233,6 +235,7 @@
 				E0DF814F427A45658820454D /* LyricActivityAttributes.swift */,
 				88C96F8CB5214C6EBC31944D /* Info.plist */,
 				70B5BB43FB0A4481997761F0 /* Config.xcconfig */,
+				839EB8390A033E2B5861908C /* Assets.xcassets */,
 			);
 			path = CodaLiveActivity;
 			sourceTree = "<group>";
@@ -386,6 +389,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				79125DFA46473A8094B04BF1 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

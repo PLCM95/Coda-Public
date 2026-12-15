@@ -2,16 +2,31 @@ import SwiftUI
 import UIKit
 import WidgetKit
 
-/// Shared pieces for the lyric Live Activity surfaces. Every view carries
-/// the `coda://nowplaying` widget URL so a tap anywhere on the island or
-/// the lock-screen banner opens the player page.
-enum LyricActivityLink {
-    static let url = URL(string: "coda://nowplaying")!
+/// Shared pieces for the playback Live Activity surfaces. The activity is
+/// an entry ticket back into the app: song identity, artwork and progress
+/// only — no lyrics, and no widget URL, so a tap anywhere opens the app
+/// by system default.
+
+/// The app icon, from the extension's asset catalog. The catalog carries
+/// light and dark appearances, so the system picks the variant matching
+/// the current appearance automatically.
+struct IslandIconView: View {
+    var size: CGFloat
+    var cornerRadius: CGFloat
+
+    var body: some View {
+        Image("IslandIcon")
+            .resizable()
+            .aspectRatio(contentMode: .fill)
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
 }
 
-struct LyricArtworkView: View {
+struct PlaybackArtworkView: View {
     let jpeg: Data?
     var size: CGFloat
+    var cornerRadius: CGFloat
 
     var body: some View {
         Group {
@@ -20,22 +35,16 @@ struct LyricArtworkView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
-                ZStack {
-                    LinearGradient(colors: [.blue, .purple],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Image(systemName: "music.note")
-                        .font(.system(size: size * 0.45, weight: .medium))
-                        .foregroundStyle(.white)
-                }
+                IslandIconView(size: size, cornerRadius: cornerRadius)
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 
-struct LyricProgressView: View {
-    let state: LyricActivityAttributes.ContentState
+struct PlaybackProgressView: View {
+    let state: PlaybackActivityAttributes.ContentState
 
     var body: some View {
         if state.isPlaying, let start = state.progressStart, let end = state.progressEnd, end > start {
@@ -53,67 +62,41 @@ struct LyricProgressView: View {
 }
 
 /// Lock-screen banner.
-struct LyricLockScreenView: View {
-    let state: LyricActivityAttributes.ContentState
+struct PlaybackLockScreenView: View {
+    let state: PlaybackActivityAttributes.ContentState
 
     var body: some View {
         HStack(spacing: 12) {
-            LyricArtworkView(jpeg: state.artworkJPEG, size: 44)
+            PlaybackArtworkView(jpeg: state.artworkJPEG, size: 48, cornerRadius: 8)
             VStack(alignment: .leading, spacing: 3) {
-                Text(state.lyricLine)
+                Text(state.songTitle)
                     .font(.headline)
-                    .lineLimit(2)
-                if let translation = state.translationLine {
-                    Text(translation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                Text("\(state.songTitle) - \(state.artist)")
+                    .lineLimit(1)
+                Text(state.artist)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                LyricProgressView(state: state)
+                PlaybackProgressView(state: state)
             }
         }
         .padding(12)
-        .widgetURL(LyricActivityLink.url)
     }
 }
 
-/// Dynamic Island expanded center: the lyric line over the song credit.
-struct LyricExpandedCenterView: View {
-    let state: LyricActivityAttributes.ContentState
+/// Dynamic Island expanded center: the song title over the artist.
+struct PlaybackExpandedCenterView: View {
+    let state: PlaybackActivityAttributes.ContentState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(state.lyricLine)
+            Text(state.songTitle)
                 .font(.headline)
-                .lineLimit(2)
-            if let translation = state.translationLine {
-                Text(translation)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Text("\(state.songTitle) - \(state.artist)")
+                .lineLimit(1)
+            Text(state.artist)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .widgetURL(LyricActivityLink.url)
-    }
-}
-
-struct LyricCompactTrailingView: View {
-    let state: LyricActivityAttributes.ContentState
-
-    var body: some View {
-        Text(state.lyricLine)
-            .font(.caption)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .widgetURL(LyricActivityLink.url)
     }
 }

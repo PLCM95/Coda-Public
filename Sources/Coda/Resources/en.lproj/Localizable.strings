@@ -519,8 +519,9 @@
 "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示" = "Finds motion artwork on Apple Music's website by song, artist and album, and fills the player's artwork page with it";
 "播放页常亮" = "Keep Screen On in Player";
 "锁屏歌词" = "Lock Screen Lyrics";
-"灵动岛歌词" = "Dynamic Island Lyrics";
-"在灵动岛与锁屏横幅显示当前歌词，点击打开播放页" = "Show the current lyric line in the Dynamic Island and on the lock-screen banner; tap to open the player";
+"灵动岛活动" = "Dynamic Island Activity";
+"在灵动岛与锁屏横幅显示当前歌曲，点击回到应用" = "Show the current song in the Dynamic Island and on the lock-screen banner; tap to return to the app";
+"灵动岛活动状态" = "Dynamic Island activity status";
 "锁屏与控制中心显示当前歌词，副标题显示歌名与歌手" = "Show the current lyric line on the lock screen and in Control Center, with the song and artist as the subtitle";
 "歌词页面自动全屏" = "Auto Full-Screen Lyrics";
 "歌词界面 3 秒无操作后自动收起控制按钮" = "Hide the controls after 3 seconds without interaction on the lyrics page";

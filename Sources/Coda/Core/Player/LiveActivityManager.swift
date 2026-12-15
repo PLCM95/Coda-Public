@@ -5,9 +5,11 @@ import ActivityKit
 import UIKit
 #endif
 
-/// Entry points the app target can call across the module boundary.
+/// Entry point the app target can call across the module boundary.
 /// `PlayerService` itself is internal to CodaCore, so the app shell goes
-/// through these two functions instead of touching it directly.
+/// through this instead of touching it directly. There is no tap handler:
+/// tapping the activity opens the app by system default, landing wherever
+/// the user left off.
 public enum LiveActivityBootstrap {
     /// Starts mirroring playback into the Live Activity. Safe to call once
     /// at launch; repeated calls re-attach harmlessly.
@@ -15,37 +17,33 @@ public enum LiveActivityBootstrap {
     public static func start() {
         LiveActivityManager.shared.attach(to: PlayerService.shared)
     }
-
-    /// Handles `coda://nowplaying` (the Live Activity tap target): brings
-    /// the player page up when a track is loaded.
-    @MainActor
-    public static func openNowPlaying() {
-        guard PlayerService.shared.currentTrack != nil else { return }
-        PlayerService.shared.showNowPlaying = true
-    }
 }
 
-/// Drives the lyric Live Activity from the same payloads the lock-screen
-/// lyrics use: the emitted `activeIndex` and `lyrics` values, never a
-/// re-read of the cursor (which would observe the pre-assignment value).
-/// The activity shows the first line during the prelude and then follows
-/// the cursor line by line; without lyrics the system's own media island
-/// keeps the stage.
+/// Drives the playback Live Activity: an "entry ticket" showing the song,
+/// its artwork and progress, so the Dynamic Island and lock screen always
+/// offer a tap target back into the app while music plays. It carries no
+/// lyrics and updates only on track, play-state, seek and duration
+/// changes — per-line updates would be throttled anyway while the app is
+/// kept awake by background audio alone. Lock-screen lyrics stay on the
+/// Now Playing channel and are untouched by this type.
+///
+/// `statusText` mirrors the activity's health for the settings page, so a
+/// failed start is visible instead of silent.
 @MainActor
-final class LiveActivityManager {
+final class LiveActivityManager: ObservableObject {
     static let shared = LiveActivityManager()
+
+    @Published private(set) var statusText = "未启动"
 
     private weak var player: PlayerService?
     private var cancellables: Set<AnyCancellable> = []
     // Latest payloads, so every refresh works from settled values.
-    private var activeIndex: Int?
-    private var lyrics: ParsedLyrics?
     private var isPlaying = false
     private var track: Track?
     private var enabled = true
 
     #if os(iOS)
-    /// Type-erased `LyricActivityController` (iOS 16.1+), created lazily.
+    /// Type-erased `PlaybackActivityController` (iOS 16.1+), created lazily.
     private var controllerStorage: AnyObject?
     #endif
 
@@ -53,27 +51,9 @@ final class LiveActivityManager {
         self.player = player
         cancellables.removeAll()
         #if os(iOS)
-        activeIndex = player.lyricsCursor.activeIndex
-        lyrics = player.lyrics
         isPlaying = player.isPlaying
         track = player.currentTrack
         enabled = SettingsManager.shared.liveActivityLyrics
-
-        Publishers.CombineLatest3(
-            player.lyricsCursor.$activeIndex.removeDuplicates(),
-            player.$lyrics,
-            player.$isPlaying
-        )
-        .sink { [weak self] index, lyrics, playing in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.activeIndex = index
-                self.lyrics = lyrics
-                self.isPlaying = playing
-                self.refresh()
-            }
-        }
-        .store(in: &cancellables)
 
         player.$currentTrack
             .sink { [weak self] track in
@@ -85,7 +65,17 @@ final class LiveActivityManager {
             }
             .store(in: &cancellables)
 
-        // A seek moves the progress window without flipping the line.
+        player.$isPlaying
+            .sink { [weak self] playing in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isPlaying = playing
+                    self.refresh()
+                }
+            }
+            .store(in: &cancellables)
+
+        // A seek moves the progress window without changing the track.
         player.lyricsCursor.$seekRevision
             .dropFirst()
             .sink { [weak self] _ in
@@ -110,25 +100,41 @@ final class LiveActivityManager {
             }
             .store(in: &cancellables)
 
+        // Returning to the foreground is the retry point for a start that
+        // failed while backgrounded (activities can only be requested
+        // from the foreground).
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+            .store(in: &cancellables)
+
+        // Re-attach to an activity a previous process left running
+        // instead of stacking a second one beside it.
+        if #available(iOS 16.2, *) {
+            activityController().adoptExisting()
+        }
         refresh()
         #endif
     }
 
     #if os(iOS)
     private func refresh() {
-        guard #available(iOS 16.1, *) else { return }
+        guard #available(iOS 16.2, *) else {
+            statusText = "需 iOS 16.2+"
+            return
+        }
         let controller = activityController()
-        guard enabled, let player, let track, let line = displayLine() else {
+        guard enabled, let player, let track else {
             controller.end()
+            statusText = "未启动"
             return
         }
         let duration = player.duration
         let position = player.livePlaybackTime
         let fraction = duration > 0 ? min(max(position / duration, 0), 1) : 0
         let now = Date()
-        let state = LyricActivityAttributes.ContentState(
-            lyricLine: line.text,
-            translationLine: line.translation,
+        let state = PlaybackActivityAttributes.ContentState(
             songTitle: track.name,
             artist: track.artistNames,
             isPlaying: isPlaying,
@@ -136,77 +142,31 @@ final class LiveActivityManager {
             progressStart: isPlaying && duration > 0 ? now.addingTimeInterval(-position) : nil,
             progressEnd: isPlaying && duration > 0 ? now.addingTimeInterval(duration - position) : nil,
             progressFraction: fraction)
-        controller.apply(state, trackID: track.id,
-                         artworkURL: track.album.picUrl?.resizedImageURL(240),
-                         staleDate: staleDate(from: now, line: line))
+        do {
+            try controller.apply(state, trackID: track.id,
+                                 artworkURL: track.album.picUrl?.resizedImageURL(240),
+                                 staleDate: staleDate(from: now, duration: duration, position: position))
+            statusText = "运行中"
+        } catch PlaybackActivityController.ApplyError.activitiesDisabled {
+            statusText = "系统已关闭实时活动"
+        } catch {
+            statusText = "启动失败：\(error.localizedDescription)"
+        }
     }
 
-    /// The line the island shows, with its translation when the lyrics
-    /// carry one. `lineIndex` is where the text came from in
-    /// `lyrics.lines`; `isPrelude` marks the first line shown ahead of
-    /// the cursor's first flip.
-    private struct DisplayLine {
-        var text: String
-        var translation: String?
-        var lineIndex: Int
-        var isPrelude: Bool
-    }
-
-    /// Mirrors `PlayerService.currentLyricLineText`, computed from the
-    /// subscription payloads instead of the cursor's stored value. Before
-    /// the first line starts (no active index yet) the first sung line
-    /// stands in, so the island is not empty through the intro; the
-    /// position guard keeps that stand-in from appearing in the outro,
-    /// where the index also clears.
-    private func displayLine() -> DisplayLine? {
-        guard let lyrics, !lyrics.isEmpty, !lyrics.isInstrumental else { return nil }
-        if let activeIndex {
-            guard lyrics.lines.indices.contains(activeIndex) else { return nil }
-            let line = lyrics.lines[activeIndex]
-            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            return DisplayLine(text: text, translation: Self.trimmed(line.translation),
-                               lineIndex: activeIndex, isPrelude: false)
-        }
-        guard isPlaying, let player,
-              let first = lyrics.lines.firstIndex(where: {
-                  !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-              }) else { return nil }
-        let line = lyrics.lines[first]
-        guard player.lyricsCursor.playbackTime < line.time + 1 else { return nil }
-        return DisplayLine(text: line.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                           translation: Self.trimmed(line.translation),
-                           lineIndex: first, isPrelude: true)
-    }
-
-    private static func trimmed(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
-    }
-
-    /// The next line boundary, so a suspended app leaves a dimmed activity
-    /// rather than a wrong line. During the prelude the boundary is the
-    /// first line's start. Paused playback holds for ten minutes.
-    private func staleDate(from now: Date, line: DisplayLine) -> Date {
-        guard isPlaying, let player, let lyrics else {
-            return now.addingTimeInterval(isPlaying ? 30 : 600)
-        }
-        if line.isPrelude {
-            let delay = lyrics.lines[line.lineIndex].time - player.lyricsCursor.playbackTime
-            return now.addingTimeInterval(min(max(delay + 2, 3), 120))
-        }
-        guard lyrics.lines.indices.contains(line.lineIndex + 1) else {
-            return now.addingTimeInterval(30)
-        }
-        let delay = lyrics.lines[line.lineIndex + 1].time - player.lyricsCursor.playbackTime
-        return now.addingTimeInterval(min(max(delay + 2, 3), 120))
+    /// Playing: the track's end plus a minute of grace, capped at the
+    /// system's eight-hour activity limit. Paused: half an hour, so a
+    /// forgotten pause does not leave a stale ticket on the lock screen.
+    private func staleDate(from now: Date, duration: TimeInterval, position: TimeInterval) -> Date {
+        guard isPlaying else { return now.addingTimeInterval(1800) }
+        let remaining = duration > 0 ? max(duration - position, 0) : 0
+        return now.addingTimeInterval(min(remaining + 60, 8 * 3600))
     }
 
     @available(iOS 16.1, *)
-    private func activityController() -> LyricActivityController {
-        if let controller = controllerStorage as? LyricActivityController { return controller }
-        let controller = LyricActivityController()
+    private func activityController() -> PlaybackActivityController {
+        if let controller = controllerStorage as? PlaybackActivityController { return controller }
+        let controller = PlaybackActivityController()
         controllerStorage = controller
         return controller
     }
@@ -216,12 +176,18 @@ final class LiveActivityManager {
 #if os(iOS)
 /// Owns the `Activity` handle, the last applied state (for dedupe) and the
 /// per-track artwork cache. Split from the manager so every ActivityKit
-/// type lives behind one availability boundary.
+/// type lives behind one availability boundary. Failures are thrown to
+/// the manager, which surfaces them in the settings page — a start that
+/// cannot succeed must never fail silently.
 @MainActor
 @available(iOS 16.1, *)
-private final class LyricActivityController {
-    private var activity: Activity<LyricActivityAttributes>?
-    private var appliedState: LyricActivityAttributes.ContentState?
+private final class PlaybackActivityController {
+    enum ApplyError: Error {
+        case activitiesDisabled
+    }
+
+    private var activity: Activity<PlaybackActivityAttributes>?
+    private var appliedState: PlaybackActivityAttributes.ContentState?
     private var appliedStaleDate: Date?
     private var appliedTrackID: Int?
     private var artworkCache: [Int: Data] = [:]
@@ -232,19 +198,35 @@ private final class LyricActivityController {
         artworkCache[trackID]
     }
 
-    func apply(_ state: LyricActivityAttributes.ContentState, trackID: Int,
-               artworkURL: URL?, staleDate: Date) {
-        // ActivityContent and the content-based request/update are iOS 16.2
-        // APIs; on 16.1 the feature simply stays off.
-        guard #available(iOS 16.2, *) else { return }
+    /// Takes over an activity left running by a previous process and ends
+    /// any extras, so the island never stacks duplicates. The adopted
+    /// activity's applied state is unknown, so the next apply always
+    /// pushes a full update.
+    @available(iOS 16.2, *)
+    func adoptExisting() {
+        guard activity == nil else { return }
+        let existing = Activity<PlaybackActivityAttributes>.activities
+        guard let first = existing.first else { return }
+        activity = first
+        appliedState = nil
+        appliedStaleDate = nil
+        appliedTrackID = first.attributes.trackID
+        for extra in existing.dropFirst() {
+            Task { await extra.end(nil, dismissalPolicy: .immediate) }
+        }
+    }
+
+    @available(iOS 16.2, *)
+    func apply(_ state: PlaybackActivityAttributes.ContentState, trackID: Int,
+               artworkURL: URL?, staleDate: Date) throws {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             end()
-            return
+            throw ApplyError.activitiesDisabled
         }
         fetchArtworkIfNeeded(trackID: trackID, url: artworkURL)
-        // The prelude-to-first-line flip keeps the same text, so dedupe
-        // must still let a materially later stale date through, or the
-        // island would dim two seconds into the first line.
+        if activity == nil {
+            adoptExisting()
+        }
         if activity != nil, appliedTrackID == trackID, let appliedState,
            Self.isEquivalent(appliedState, state),
            let appliedStaleDate, staleDate.timeIntervalSince(appliedStaleDate) <= 1 {
@@ -255,10 +237,10 @@ private final class LyricActivityController {
         appliedTrackID = trackID
         let content = ActivityContent(state: state, staleDate: staleDate)
         if let activity {
-            Task { await Self.update(activity, content: content) }
+            Task { await activity.update(content) }
         } else {
-            activity = try? Activity.request(
-                attributes: LyricActivityAttributes(trackID: trackID),
+            activity = try Activity.request(
+                attributes: PlaybackActivityAttributes(trackID: trackID),
                 content: content, pushType: nil)
         }
     }
@@ -268,6 +250,7 @@ private final class LyricActivityController {
         artworkTask = nil
         artworkTrackID = nil
         appliedState = nil
+        appliedStaleDate = nil
         appliedTrackID = nil
         guard let activity else { return }
         self.activity = nil
@@ -280,19 +263,12 @@ private final class LyricActivityController {
         }
     }
 
-    @available(iOS 16.2, *)
-    private static func update(_ activity: Activity<LyricActivityAttributes>,
-                               content: ActivityContent<LyricActivityAttributes.ContentState>) async {
-        await activity.update(content)
-    }
-
     /// States count as the same when only the progress window drifted by
     /// less than a second (every refresh re-anchors it); a seek moves it
     /// by more and goes through.
-    private static func isEquivalent(_ lhs: LyricActivityAttributes.ContentState,
-                                     _ rhs: LyricActivityAttributes.ContentState) -> Bool {
-        guard lhs.lyricLine == rhs.lyricLine, lhs.translationLine == rhs.translationLine,
-              lhs.songTitle == rhs.songTitle,
+    private static func isEquivalent(_ lhs: PlaybackActivityAttributes.ContentState,
+                                     _ rhs: PlaybackActivityAttributes.ContentState) -> Bool {
+        guard lhs.songTitle == rhs.songTitle,
               lhs.artist == rhs.artist, lhs.isPlaying == rhs.isPlaying,
               lhs.artworkJPEG == rhs.artworkJPEG else { return false }
         if lhs.isPlaying {
@@ -319,7 +295,7 @@ private final class LyricActivityController {
             state.artworkJPEG = jpeg
             self.appliedState = state
             if #available(iOS 16.2, *) {
-                await Self.update(activity, content: ActivityContent(state: state, staleDate: self.appliedStaleDate))
+                await activity.update(ActivityContent(state: state, staleDate: self.appliedStaleDate))
             }
         }
     }

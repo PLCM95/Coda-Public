@@ -54,6 +54,8 @@ targets:
     sources:
       - path: CodaLiveActivity
       - path: ../Sources/Coda/Core/Player/LyricActivityAttributes.swift
+      - path: CodaLiveActivity/Assets.xcassets
+        buildPhase: resources
     configFiles:
       Debug: CodaLiveActivity/Config.xcconfig
       Release: CodaLiveActivity/Config.xcconfig
