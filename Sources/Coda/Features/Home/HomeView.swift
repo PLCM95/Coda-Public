@@ -122,16 +122,28 @@ final class HomeViewModel: ObservableObject {
         }
         @MainActor @Sendable func loadFeatures() async {
             defer { if refreshGate.isCurrent(ticket) { loadingModules.remove(.features) } }
-            async let daily: Void = refreshDailyCover(loggedIn: loggedIn, force: force)
-            async let radar: Void = refreshRadarPlaylists(loggedIn: loggedIn, force: force)
-            _ = await (daily, radar)
+            let dailyTask = Task { await self.refreshDailyCover(loggedIn: loggedIn, force: force) }
+            let radarTask = Task { await self.refreshRadarPlaylists(loggedIn: loggedIn, force: force) }
+            await withTaskCancellationHandler {
+                await dailyTask.value
+                await radarTask.value
+            } onCancel: {
+                dailyTask.cancel()
+                radarTask.cancel()
+            }
         }
-        async let chartsTask = loadCharts()
-        async let albumsTask = loadAlbums()
-        async let artistsTask = loadArtists()
-        async let featuresTask: Void = loadFeatures()
-        let (charts, albums, artists) = await (chartsTask, albumsTask, artistsTask)
-        await featuresTask
+        let chartsTask = Task { await loadCharts() }
+        let albumsTask = Task { await loadAlbums() }
+        let artistsTask = Task { await loadArtists() }
+        let featuresTask = Task { await loadFeatures() }
+        let (charts, albums, artists) = await withTaskCancellationHandler {
+            let modules = (await chartsTask.value, await albumsTask.value, await artistsTask.value)
+            await featuresTask.value
+            return modules
+        } onCancel: {
+            chartsTask.cancel(); albumsTask.cancel()
+            artistsTask.cancel(); featuresTask.cancel()
+        }
         guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
         success = charts && albums && artists
         refreshError = success ? nil : String(localized: "部分推荐刷新失败，请重试")

@@ -277,14 +277,23 @@ actor AutoMixAudioAnalyzer {
         outgoing: AutoMixAnalysisRequest,
         incoming: AutoMixAnalysisRequest
     ) async throws -> AutoMixPairAnalysis {
-        async let outgoingAnalysis =
-            analyzeFullTrack(outgoing)
-        async let incomingAnalysis =
-            analyzeFullTrack(incoming)
-        return AutoMixPairAnalysis(
-            outgoing: try await outgoingAnalysis,
-            incoming: try await incomingAnalysis
-        )
+        let outgoingTask = Task { try await self.analyzeFullTrack(outgoing) }
+        let incomingTask = Task { try await self.analyzeFullTrack(incoming) }
+        return try await withTaskCancellationHandler {
+            do {
+                return AutoMixPairAnalysis(
+                    outgoing: try await outgoingTask.value,
+                    incoming: try await incomingTask.value
+                )
+            } catch {
+                outgoingTask.cancel()
+                incomingTask.cancel()
+                throw error
+            }
+        } onCancel: {
+            outgoingTask.cancel()
+            incomingTask.cancel()
+        }
     }
 
     func analyzeFullTrack(

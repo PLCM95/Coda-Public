@@ -578,11 +578,15 @@ struct AccountDetailsView: View {
                 detail = nil; records = []; detailFailed = false
                 detailRefresh.invalidate(); recordsRefresh.invalidate()
             }
-            async let profile: Void = loadDetail(force: force)
-            if rankingOnly { await loadRecords(force: force) }
-            await account.refreshLibrary(force: force)
-            await account.refreshSublists(force: force)
-            await profile
+            let profileTask = Task { await loadDetail(force: force) }
+            await withTaskCancellationHandler {
+                if rankingOnly { await loadRecords(force: force) }
+                await account.refreshLibrary(force: force)
+                await account.refreshSublists(force: force)
+                await profileTask.value
+            } onCancel: {
+                profileTask.cancel()
+            }
         }
     }
 

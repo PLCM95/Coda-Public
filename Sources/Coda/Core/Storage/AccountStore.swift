@@ -183,9 +183,13 @@ final class AccountStore: ObservableObject {
 
     /// Refreshes the base platform and every other enabled one.
     func refreshLibrary(force: Bool = true) async {
-        async let others: Void = AggregateMode.shared.refresh(force: force)
-        await refreshActiveLibrary(force: force)
-        await others
+        let othersTask = Task { await AggregateMode.shared.refresh(force: force) }
+        await withTaskCancellationHandler {
+            await refreshActiveLibrary(force: force)
+            await othersTask.value
+        } onCancel: {
+            othersTask.cancel()
+        }
     }
 
     private func refreshActiveLibrary(force: Bool) async {
@@ -270,9 +274,14 @@ final class AccountStore: ObservableObject {
               let ticket = sublistsRefresh.begin(key: scope, lifetime: 300, force: force) else { return }
         var success = false
         defer { sublistsRefresh.finish(ticket, success: success) }
-        async let albums = Self.attempt { try await MusicLibrary.likedAlbums() }
-        async let artists = Self.attempt { try await MusicLibrary.likedArtists() }
-        let (albumResult, artistResult) = await (albums, artists)
+        let albumsTask = Task { await Self.attempt { try await MusicLibrary.likedAlbums() } }
+        let artistsTask = Task { await Self.attempt { try await MusicLibrary.likedArtists() } }
+        let (albumResult, artistResult) = await withTaskCancellationHandler {
+            (await albumsTask.value, await artistsTask.value)
+        } onCancel: {
+            albumsTask.cancel()
+            artistsTask.cancel()
+        }
         guard sublistsRefresh.accepts(ticket), scope == offlineScope else { return }
         let fetchedAlbums = try? albumResult.get(), fetchedArtists = try? artistResult.get()
         success = fetchedAlbums != nil && fetchedArtists != nil

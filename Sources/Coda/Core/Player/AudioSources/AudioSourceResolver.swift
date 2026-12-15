@@ -565,7 +565,9 @@ enum QualityRace {
                 if remaining == 0 || pending == 0 { break race }
             }
         } onCancel: {
-            sink.finish()
+            // Only end the stream here: onCancel can run on another thread,
+            // and the post-loop finish() cancels the tasks on this thread.
+            sink.continuation?.finish()
         }
         sink.finish()
         return outcome ?? (best?.index, answers)

@@ -158,9 +158,15 @@ private struct RecentsList: View {
 
     private func load(force: Bool = true) async {
         guard let provider, usesCloudHistory else {
-            async let history: Void = local.load()
-            async let cache: Void = downloads.refreshCachedTracks()
-            _ = await (history, cache)
+            let historyTask = Task { await local.load() }
+            let cacheTask = Task { await downloads.refreshCachedTracks() }
+            await withTaskCancellationHandler {
+                await historyTask.value
+                await cacheTask.value
+            } onCancel: {
+                historyTask.cancel()
+                cacheTask.cancel()
+            }
             return
         }
         await resource.load(lifetime: 60, force: force) {

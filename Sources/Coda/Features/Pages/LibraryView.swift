@@ -17,9 +17,13 @@ struct LibraryView: View {
         .textCase(nil)
         .appTabRootNavigationTitle(String(localized: "音乐库"))
         .panelRefresh(key: "ios-library:\(account.sessionRevision):\(account.libraryRevision):\(SidebarResources.playbackRevision)") { force in
-            async let saved: Void = AggregateCollections.shared.refresh(force: force)
-            await refresh(force: force)
-            await saved
+            let savedTask = Task { await AggregateCollections.shared.refresh(force: force) }
+            await withTaskCancellationHandler {
+                await refresh(force: force)
+                await savedTask.value
+            } onCancel: {
+                savedTask.cancel()
+            }
         }
         .toolbar {
             if isPhone {

@@ -21,9 +21,9 @@ final class HomeDiscoveryModel: ObservableObject {
 
     init(fetchHome: @escaping (Bool) async throws -> [Slot: Content] = { try await MusicLibrary.homeDiscovery(refresh: $0) },
          fetchPlaylists: @escaping (Bool) async throws -> [PlaylistSummary] = { loggedIn in
-             async let general = MusicLibrary.personalizedPlaylists(limit: 30)
+             let generalTask = Task { try await MusicLibrary.personalizedPlaylists(limit: 30) }
              let daily = loggedIn ? try? await MusicLibrary.recommendResource() : nil
-             let common = try? await general
+             let common = try? await generalTask.value
              guard daily != nil || common != nil else { throw URLError(.cannotLoadFromNetwork) }
              var seen = Set<Int>()
              return ((daily ?? []) + (common ?? [])).filter { seen.insert($0.id).inserted }

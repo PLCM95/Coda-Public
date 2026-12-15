@@ -124,11 +124,23 @@ final class SearchViewModel: ObservableObject {
         do {
             switch tab {
             case .all:
-                async let songsTask = searchSupported(trimmed, .songs, 28, 0)
-                async let artistsTask = searchSupported(trimmed, .artists, 10, 0)
-                async let albumsTask = searchSupported(trimmed, .albums, 10, 0)
-                async let playlistsTask = searchSupported(trimmed, .playlists, 10, 0)
-                let result = try await (songsTask, artistsTask, albumsTask, playlistsTask)
+                let songsTask = Task { try await self.searchSupported(trimmed, .songs, 28, 0) }
+                let artistsTask = Task { try await self.searchSupported(trimmed, .artists, 10, 0) }
+                let albumsTask = Task { try await self.searchSupported(trimmed, .albums, 10, 0) }
+                let playlistsTask = Task { try await self.searchSupported(trimmed, .playlists, 10, 0) }
+                let result = try await withTaskCancellationHandler {
+                    do {
+                        return (try await songsTask.value, try await artistsTask.value,
+                                try await albumsTask.value, try await playlistsTask.value)
+                    } catch {
+                        songsTask.cancel(); artistsTask.cancel()
+                        albumsTask.cancel(); playlistsTask.cancel()
+                        throw error
+                    }
+                } onCancel: {
+                    songsTask.cancel(); artistsTask.cancel()
+                    albumsTask.cancel(); playlistsTask.cancel()
+                }
                 guard !Task.isCancelled, generation == request, query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
                 updateSongPage(result.0, limit: 28)
                 updateCardPage(.artists, count: result.1.artists?.count ?? 0, total: result.1.artistCount, limit: 10)

@@ -273,7 +273,23 @@ final class PluginRuntime: @unchecked Sendable {
         }
     }
 
-    private final class CallBox: @unchecked Sendable { var id: Int? }
+    private final class CallBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedID: Int?
+
+        var id: Int? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return storedID
+            }
+            set {
+                lock.lock()
+                defer { lock.unlock() }
+                storedID = newValue
+            }
+        }
+    }
 
     private func finish(_ id: Int, _ result: Result<JSONValue, PluginError>) {
         calls.removeValue(forKey: id)?(result)

@@ -131,9 +131,14 @@ final class AggregateCollections: ObservableObject {
                     MusicAccountManager.shared.syncLiveSession(of: provider)
                 }
             }
-            async let albums = Self.attempt(provider.supports(.collectionAlbums)) { try await MusicLibrary.likedAlbums() }
-            async let artists = Self.attempt(provider.supports(.collectionArtists)) { try await MusicLibrary.likedArtists() }
-            return await (albums, artists)
+            let albumsTask = Task { await Self.attempt(provider.supports(.collectionAlbums)) { try await MusicLibrary.likedAlbums() } }
+            let artistsTask = Task { await Self.attempt(provider.supports(.collectionArtists)) { try await MusicLibrary.likedArtists() } }
+            return await withTaskCancellationHandler {
+                (await albumsTask.value, await artistsTask.value)
+            } onCancel: {
+                albumsTask.cancel()
+                artistsTask.cancel()
+            }
         }
         guard gate.accepts(ticket), mode.userID(of: provider) == userID else { return }
         var library = libraries[provider].flatMap { $0.userID == userID ? $0 : nil } ?? Library(userID: userID)

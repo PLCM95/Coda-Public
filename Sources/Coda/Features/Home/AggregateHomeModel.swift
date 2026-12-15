@@ -67,13 +67,23 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         // Every request below reads this platform as the current one.
         await MusicProviderContext.scope(provider) {
             await Task {
-                async let songs: Void = loadDaily(force: force)
-                async let shelves: Void = discovery.load(loggedIn: isSignedIn, force: force)
-                async let similar: Void = loadSuggestions(force: force)
-                async let radar: Void = loadRadars(force: force)
-                async let catalog: Void = loadCatalog(force: force)
-                async let modes: Void = loadScenes(force: force)
-                _ = await (songs, shelves, similar, radar, catalog, modes)
+                let songsTask = Task { await self.loadDaily(force: force) }
+                let shelvesTask = Task { await self.discovery.load(loggedIn: self.isSignedIn, force: force) }
+                let similarTask = Task { await self.loadSuggestions(force: force) }
+                let radarTask = Task { await self.loadRadars(force: force) }
+                let catalogTask = Task { await self.loadCatalog(force: force) }
+                let modesTask = Task { await self.loadScenes(force: force) }
+                await withTaskCancellationHandler {
+                    await songsTask.value
+                    await shelvesTask.value
+                    await similarTask.value
+                    await radarTask.value
+                    await catalogTask.value
+                    await modesTask.value
+                } onCancel: {
+                    songsTask.cancel(); shelvesTask.cancel(); similarTask.cancel()
+                    radarTask.cancel(); catalogTask.cancel(); modesTask.cancel()
+                }
             }.value
         }
     }
@@ -117,9 +127,14 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         var success = false
         defer { catalogGate.finish(ticket, success: success) }
         let provider = provider
-        async let newAlbums = provider.supports(.newAlbums) ? try? await MusicLibrary.newAlbums(limit: 30) : []
-        async let topArtists = provider.supports(.topArtists) ? try? await MusicLibrary.topArtists(limit: 60) : []
-        let (freshAlbums, freshArtists) = await (newAlbums, topArtists)
+        let newAlbumsTask = Task { provider.supports(.newAlbums) ? try? await MusicLibrary.newAlbums(limit: 30) : [] }
+        let topArtistsTask = Task { provider.supports(.topArtists) ? try? await MusicLibrary.topArtists(limit: 60) : [] }
+        let (freshAlbums, freshArtists) = await withTaskCancellationHandler {
+            (await newAlbumsTask.value, await topArtistsTask.value)
+        } onCancel: {
+            newAlbumsTask.cancel()
+            topArtistsTask.cancel()
+        }
         guard catalogGate.accepts(ticket) else { return }
         // A failed half keeps its previous content and is asked again next time.
         if let freshAlbums { albums = freshAlbums }

@@ -93,9 +93,14 @@ final class HomeSongSuggestionsModel: ObservableObject {
             seedAccountID = context.accountKey
         }
         let seeds = HomeSongSuggestionSelection.seeds(from: context.likedIDs.shuffled(), avoiding: previousSeeds)
-        async let liked = Self.likedSuggestions(ids: seeds)
-        async let song = Self.songSuggestions(context: context, currentTrack: currentTrack)
-        let (likedResult, songResult) = await (liked, song)
+        let likedTask = Task { await Self.likedSuggestions(ids: seeds) }
+        let songTask = Task { await Self.songSuggestions(context: context, currentTrack: currentTrack) }
+        let (likedResult, songResult) = await withTaskCancellationHandler {
+            (await likedTask.value, await songTask.value)
+        } onCancel: {
+            likedTask.cancel()
+            songTask.cancel()
+        }
         guard !Task.isCancelled, generation == request,
               authentication == MusicProviderContext.shared.authenticationKey else { return }
         hasLoaded = !likedResult.failed && !songResult.failed

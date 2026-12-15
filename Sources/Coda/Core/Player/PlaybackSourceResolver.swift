@@ -128,15 +128,23 @@ enum PlaybackSourceResolver {
             // Query the spatial mix and the expected tier concurrently so songs
             // without spatial audio don't pay two sequential network round-trips.
             if preferSpatial, quality != .sky {
-                async let spatialTask = try? MusicLibrary.preferredSongURL(
-                    id: trackID, quality: .sky, alwaysHighest: false)
-                async let preferredTask = MusicLibrary.preferredSongURL(
-                    id: trackID, quality: quality, alwaysHighest: alwaysHighest)
-                if let spatial = await spatialTask,
-                   spatial.resolvedAudioQuality == .sky, spatial.freeTrialInfo == nil, spatial.url?.isEmpty == false {
-                    return Official(data: spatial)
+                let spatialTask = Task {
+                    try? await MusicLibrary.preferredSongURL(id: trackID, quality: .sky, alwaysHighest: false)
                 }
-                return Official(data: try await preferredTask)
+                let preferredTask = Task {
+                    try await MusicLibrary.preferredSongURL(id: trackID, quality: quality, alwaysHighest: alwaysHighest)
+                }
+                return try await withTaskCancellationHandler {
+                    if let spatial = await spatialTask.value,
+                       spatial.resolvedAudioQuality == .sky, spatial.freeTrialInfo == nil, spatial.url?.isEmpty == false {
+                        preferredTask.cancel()
+                        return Official(data: spatial)
+                    }
+                    return Official(data: try await preferredTask.value)
+                } onCancel: {
+                    spatialTask.cancel()
+                    preferredTask.cancel()
+                }
             }
             return Official(data: try await MusicLibrary.preferredSongURL(
                 id: trackID, quality: quality, alwaysHighest: alwaysHighest))

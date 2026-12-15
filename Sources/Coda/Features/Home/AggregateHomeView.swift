@@ -57,9 +57,13 @@ struct AggregateHomeView: View {
         }
         .onChange(of: mode.browsingProviders) { _ in model.sync() }
         .panelRefresh(key: "aggregate-home:\(providerKey)") { force in
-            async let library: Void = mode.refresh(force: force)
-            await model.load(force: force)
-            await library
+            let libraryTask = Task { await mode.refresh(force: force) }
+            await withTaskCancellationHandler {
+                await model.load(force: force)
+                await libraryTask.value
+            } onCancel: {
+                libraryTask.cancel()
+            }
         }
     }
 
