@@ -292,11 +292,27 @@ private final class PlaybackActivityController {
         if let activity {
             Task { await activity.update(content) }
         } else {
-            let requested = try Activity.request(
-                attributes: PlaybackActivityAttributes(trackID: trackID),
-                content: content, pushType: nil)
-            activity = requested
-            observe(requested)
+            do {
+                let requested = try Activity.request(
+                    attributes: PlaybackActivityAttributes(trackID: trackID),
+                    content: content, pushType: nil)
+                activity = requested
+                observe(requested)
+            } catch {
+                // The encoded state has a hard 4 KB ceiling; if the
+                // artwork pushed it over, start without artwork rather
+                // than not at all.
+                guard state.artworkJPEG != nil else { throw error }
+                var bare = state
+                bare.artworkJPEG = nil
+                appliedState = bare
+                let requested = try Activity.request(
+                    attributes: PlaybackActivityAttributes(trackID: trackID),
+                    content: ActivityContent(state: bare, staleDate: staleDate, relevanceScore: 100),
+                    pushType: nil)
+                activity = requested
+                observe(requested)
+            }
         }
     }
 
@@ -358,7 +374,9 @@ private final class PlaybackActivityController {
     }
 
     /// Square center-cropped JPEG small enough to ride in the activity
-    /// state: 120px at 0.7, stepping down to 80px at 0.6 past 16 KB.
+    /// state. The whole encoded payload (attributes + state) is capped
+    /// at 4 KB, so the artwork budget is 2.4 KB; step down until it
+    /// fits, and give up on artwork rather than fail the activity.
     private static func jpegData(from image: PlatformImage) -> Data? {
         func render(pixels: CGFloat, quality: CGFloat) -> Data? {
             let size = CGSize(width: pixels, height: pixels)
@@ -372,8 +390,12 @@ private final class PlaybackActivityController {
                                       width: drawn.width, height: drawn.height))
             }
         }
-        if let data = render(pixels: 120, quality: 0.7), data.count <= 16_384 { return data }
-        return render(pixels: 80, quality: 0.6)
+        for (pixels, quality) in [(80, 0.55), (64, 0.5), (52, 0.45), (44, 0.4)] as [(CGFloat, CGFloat)] {
+            if let data = render(pixels: pixels, quality: quality), data.count <= 2_400 {
+                return data
+            }
+        }
+        return nil
     }
 }
 #endif
