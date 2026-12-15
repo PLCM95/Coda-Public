@@ -283,7 +283,7 @@ private final class LyricActivityController {
     @available(iOS 16.2, *)
     private static func update(_ activity: Activity<LyricActivityAttributes>,
                                content: ActivityContent<LyricActivityAttributes.ContentState>) async {
-        await activity.update(content, relevanceScore: 50)
+        await activity.update(content)
     }
 
     /// States count as the same when only the progress window drifted by
