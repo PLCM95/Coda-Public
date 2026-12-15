@@ -114,11 +114,12 @@ final class LiveActivityManager: ObservableObject {
         // instead of stacking a second one beside it.
         if #available(iOS 16.2, *) {
             activityController().adoptExisting()
-        }
-        // If the system ends the activity behind our back (update budget,
-        // relevance churn), rebuild it instead of leaving a dead ticket.
-        activityController().onUnexpectedEnd = { [weak self] in
-            MainActor.assumeIsolated { self?.refresh() }
+            // If the system ends the activity behind our back (update
+            // budget, relevance churn), rebuild it instead of leaving a
+            // dead ticket.
+            activityController().onUnexpectedEnd = { [weak self] in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
         }
         // Slow keep-alive: re-apply every ten minutes so a long track or
         // a system-side drop never leaves the island empty for long. The
