@@ -29,41 +29,7 @@ func fanOut<Item: Sendable>(_ items: [Item], _ work: @escaping @Sendable (Item) 
 /// never travel through a task future here.
 func fanOutCollect<Item: Sendable, Output: Sendable>(_ items: [Item], _ work: @escaping @Sendable (Item) async -> Output) async -> [Output] {
     guard !items.isEmpty else { return [] }
-    final class Box: @unchecked Sendable {
-        private let lock = NSLock()
-        private var results: [Output?]
-        private var remaining: Int
-        private var continuation: CheckedContinuation<[Output], Never>?
-
-        init(count: Int) {
-            results = Array(repeating: nil, count: count)
-            remaining = count
-        }
-
-        func start(_ continuation: CheckedContinuation<[Output], Never>) {
-            lock.lock()
-            if remaining == 0 {
-                let done = results.map { $0! }
-                lock.unlock()
-                continuation.resume(returning: done)
-                return
-            }
-            self.continuation = continuation
-            lock.unlock()
-        }
-
-        func store(_ output: Output, at index: Int) {
-            lock.lock()
-            results[index] = output
-            remaining -= 1
-            guard remaining == 0, let waiting = continuation else { lock.unlock(); return }
-            continuation = nil
-            let done = results.map { $0! }
-            lock.unlock()
-            waiting.resume(returning: done)
-        }
-    }
-    let box = Box(count: items.count)
+    let box = FanOutBox<Output>(count: items.count)
     let tasks = items.enumerated().map { index, item in
         Task { box.store(await work(item), at: index) }
     }
@@ -87,5 +53,43 @@ func fanOutStream<Item: Sendable, Output: Sendable>(_ items: [Item], _ work: @es
             tasks.forEach { $0.cancel() }
             finisher.cancel()
         }
+    }
+}
+
+/// Lock-protected result box for `fanOutCollect`: workers store results
+/// here and the last one resumes the waiting continuation, so collected
+/// values never travel through a task future.
+private final class FanOutBox<Output>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var results: [Output?]
+    private var remaining: Int
+    private var continuation: CheckedContinuation<[Output], Never>?
+
+    init(count: Int) {
+        results = Array(repeating: nil, count: count)
+        remaining = count
+    }
+
+    func start(_ continuation: CheckedContinuation<[Output], Never>) {
+        lock.lock()
+        if remaining == 0 {
+            let done = results.map { $0! }
+            lock.unlock()
+            continuation.resume(returning: done)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func store(_ output: Output, at index: Int) {
+        lock.lock()
+        results[index] = output
+        remaining -= 1
+        guard remaining == 0, let waiting = continuation else { lock.unlock(); return }
+        continuation = nil
+        let done = results.map { $0! }
+        lock.unlock()
+        waiting.resume(returning: done)
     }
 }
