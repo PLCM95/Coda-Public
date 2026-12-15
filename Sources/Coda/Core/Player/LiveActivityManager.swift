@@ -37,6 +37,7 @@ final class LiveActivityManager: ObservableObject {
 
     private weak var player: PlayerService?
     private var cancellables: Set<AnyCancellable> = []
+    private var keepAliveTask: Task<Void, Never>?
     // Latest payloads, so every refresh works from settled values.
     private var isPlaying = false
     private var track: Track?
@@ -114,6 +115,22 @@ final class LiveActivityManager: ObservableObject {
         if #available(iOS 16.2, *) {
             activityController().adoptExisting()
         }
+        // If the system ends the activity behind our back (update budget,
+        // relevance churn), rebuild it instead of leaving a dead ticket.
+        activityController().onUnexpectedEnd = { [weak self] in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        // Slow keep-alive: re-apply every ten minutes so a long track or
+        // a system-side drop never leaves the island empty for long. The
+        // cadence stays far inside the background update budget.
+        keepAliveTask?.cancel()
+        keepAliveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 600_000_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run { self?.refresh() }
+            }
+        }
         refresh()
         #endif
     }
@@ -186,7 +203,11 @@ private final class PlaybackActivityController {
         case activitiesDisabled
     }
 
+    /// Called when the system ends the activity without us asking.
+    var onUnexpectedEnd: (() -> Void)?
+
     private var activity: Activity<PlaybackActivityAttributes>?
+    private var stateTask: Task<Void, Never>?
     private var appliedState: PlaybackActivityAttributes.ContentState?
     private var appliedStaleDate: Date?
     private var appliedTrackID: Int?
@@ -202,12 +223,35 @@ private final class PlaybackActivityController {
     /// any extras, so the island never stacks duplicates. The adopted
     /// activity's applied state is unknown, so the next apply always
     /// pushes a full update.
+    /// Watches for the system ending the activity on its own; on death
+    /// the handle is dropped and the manager is asked to rebuild.
+    private func observe(_ activity: Activity<PlaybackActivityAttributes>) {
+        stateTask?.cancel()
+        stateTask = Task { [weak self] in
+            for await state in activity.activityStateUpdates {
+                guard let self else { return }
+                if state == .ended || state == .dismissed {
+                    await MainActor.run {
+                        guard self.activity?.id == activity.id else { return }
+                        self.activity = nil
+                        self.appliedState = nil
+                        self.appliedStaleDate = nil
+                        self.appliedTrackID = nil
+                        self.onUnexpectedEnd?()
+                    }
+                    return
+                }
+            }
+        }
+    }
+
     @available(iOS 16.2, *)
     func adoptExisting() {
         guard activity == nil else { return }
         let existing = Activity<PlaybackActivityAttributes>.activities
         guard let first = existing.first else { return }
         activity = first
+        observe(first)
         appliedState = nil
         appliedStaleDate = nil
         appliedTrackID = first.attributes.trackID
@@ -224,6 +268,12 @@ private final class PlaybackActivityController {
             throw ApplyError.activitiesDisabled
         }
         fetchArtworkIfNeeded(trackID: trackID, url: artworkURL)
+        if let activity, activity.activityState == .ended || activity.activityState == .dismissed {
+            self.activity = nil
+            appliedState = nil
+            appliedStaleDate = nil
+            appliedTrackID = nil
+        }
         if activity == nil {
             adoptExisting()
         }
@@ -235,17 +285,23 @@ private final class PlaybackActivityController {
         appliedState = state
         appliedStaleDate = staleDate
         appliedTrackID = trackID
-        let content = ActivityContent(state: state, staleDate: staleDate)
+        // High relevance keeps the ticket in the island when other
+        // activities compete for the slot.
+        let content = ActivityContent(state: state, staleDate: staleDate, relevanceScore: 100)
         if let activity {
             Task { await activity.update(content) }
         } else {
-            activity = try Activity.request(
+            let requested = try Activity.request(
                 attributes: PlaybackActivityAttributes(trackID: trackID),
                 content: content, pushType: nil)
+            activity = requested
+            observe(requested)
         }
     }
 
     func end() {
+        stateTask?.cancel()
+        stateTask = nil
         artworkTask?.cancel()
         artworkTask = nil
         artworkTrackID = nil
@@ -295,7 +351,7 @@ private final class PlaybackActivityController {
             state.artworkJPEG = jpeg
             self.appliedState = state
             if #available(iOS 16.2, *) {
-                await activity.update(ActivityContent(state: state, staleDate: self.appliedStaleDate))
+                await activity.update(ActivityContent(state: state, staleDate: self.appliedStaleDate, relevanceScore: 100))
             }
         }
     }
