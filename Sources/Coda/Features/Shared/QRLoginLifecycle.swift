@@ -15,6 +15,42 @@ import UIKit
 /// save a confirmed login only in the foreground.
 @MainActor
 enum QRLoginForeground {
+    /// Resumes a waiting request exactly once, with whichever of its
+    /// racing tasks finishes first, and cancels the rest.
+    private final class Gate<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var result: Result<T, Error>?
+        private var tasks: [Task<Void, Never>] = []
+
+        func start(_ continuation: CheckedContinuation<T, Error>) {
+            lock.lock()
+            if let result { lock.unlock(); continuation.resume(with: result); return }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func own(_ tasks: [Task<Void, Never>]) {
+            lock.lock()
+            self.tasks = tasks
+            let done = result != nil
+            lock.unlock()
+            if done { tasks.forEach { $0.cancel() } }
+        }
+
+        func finish(_ value: Result<T, Error>) {
+            lock.lock()
+            guard result == nil else { lock.unlock(); return }
+            result = value
+            let waiting = continuation
+            continuation = nil
+            let tasks = tasks
+            lock.unlock()
+            tasks.forEach { $0.cancel() }
+            waiting?.resume(with: value)
+        }
+    }
+
     /// Returns once the app is in the foreground again. Inactive counts as
     /// away: it is the first step of every app switch.
     static func wait() async throws {
@@ -53,40 +89,7 @@ enum QRLoginForeground {
         #if os(iOS)
         // First finisher wins: the request, or the away-and-back watcher
         // reporting that suspension cut the request off.
-        final class Gate: @unchecked Sendable {
-            private let lock = NSLock()
-            private var continuation: CheckedContinuation<T, Error>?
-            private var result: Result<T, Error>?
-            private var tasks: [Task<Void, Never>] = []
-
-            func start(_ continuation: CheckedContinuation<T, Error>) {
-                lock.lock()
-                if let result { lock.unlock(); continuation.resume(with: result); return }
-                self.continuation = continuation
-                lock.unlock()
-            }
-
-            func own(_ tasks: [Task<Void, Never>]) {
-                lock.lock()
-                self.tasks = tasks
-                let done = result != nil
-                lock.unlock()
-                if done { tasks.forEach { $0.cancel() } }
-            }
-
-            func finish(_ value: Result<T, Error>) {
-                lock.lock()
-                guard result == nil else { lock.unlock(); return }
-                result = value
-                let waiting = continuation
-                continuation = nil
-                let tasks = tasks
-                lock.unlock()
-                tasks.forEach { $0.cancel() }
-                waiting?.resume(with: value)
-            }
-        }
-        let gate = Gate()
+        let gate = Gate<T>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 gate.start(continuation)

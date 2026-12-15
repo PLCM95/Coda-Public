@@ -407,6 +407,24 @@ enum QualityRace {
         case graceEnded
     }
 
+    /// Collects race events from unstructured tasks into a stream.
+    private final class EventSink<T: Sendable>: @unchecked Sendable {
+        var continuation: AsyncStream<Event<T>>.Continuation?
+        private(set) var tasks: [Task<Void, Never>] = []
+
+        func spawn(_ work: @escaping @Sendable () async -> Event<T>) {
+            tasks.append(Task { [weak self] in
+                let event = await work()
+                self?.continuation?.yield(event)
+            })
+        }
+
+        func finish() {
+            tasks.forEach { $0.cancel() }
+            continuation?.finish()
+        }
+    }
+
     static func run<T: Sendable>(
         _ entries: [@Sendable () async -> Answer<T>],
         wanted: AudioQuality,
@@ -444,23 +462,7 @@ enum QualityRace {
         let deadline = shared ?? Deadline(after: window)
         // Unstructured tasks feeding a stream, not a task group: group
         // child-result delivery can abort in newer-compiler builds.
-        final class EventSink: @unchecked Sendable {
-            var continuation: AsyncStream<Event<T>>.Continuation?
-            private(set) var tasks: [Task<Void, Never>] = []
-
-            func spawn(_ work: @escaping @Sendable () async -> Event<T>) {
-                tasks.append(Task { [weak self] in
-                    let event = await work()
-                    self?.continuation?.yield(event)
-                })
-            }
-
-            func finish() {
-                tasks.forEach { $0.cancel() }
-                continuation?.finish()
-            }
-        }
-        let sink = EventSink()
+        let sink = EventSink<T>()
         let stream = AsyncStream<Event<T>> { sink.continuation = $0 }
         var pending = 0
         func spawn(_ work: @escaping @Sendable () async -> Event<T>) {

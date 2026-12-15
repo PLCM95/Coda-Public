@@ -36,7 +36,7 @@ func fanOutCollect<Item: Sendable, Output: Sendable>(_ items: [Item], _ work: @e
 /// lands. Stopping the iteration cancels the remaining work.
 func fanOutStream<Item: Sendable, Output: Sendable>(_ items: [Item], _ work: @escaping @Sendable (Item) async -> Output) -> AsyncStream<Output> {
     AsyncStream { continuation in
-        let tasks = items.map { item in Task { continuation.yield(await work(item)) } }
+        let tasks = items.map { item in Task { _ = continuation.yield(await work(item)) } }
         let finisher = Task {
             for task in tasks { await task.value }
             continuation.finish()
