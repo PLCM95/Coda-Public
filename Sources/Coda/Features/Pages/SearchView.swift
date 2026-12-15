@@ -124,30 +124,56 @@ final class SearchViewModel: ObservableObject {
         do {
             switch tab {
             case .all:
-                let songsTask = Task { try await self.searchSupported(trimmed, .songs, 28, 0) }
-                let artistsTask = Task { try await self.searchSupported(trimmed, .artists, 10, 0) }
-                let albumsTask = Task { try await self.searchSupported(trimmed, .albums, 10, 0) }
-                let playlistsTask = Task { try await self.searchSupported(trimmed, .playlists, 10, 0) }
-                let result = try await withTaskCancellationHandler {
-                    do {
-                        return (try await songsTask.value, try await artistsTask.value,
-                                try await albumsTask.value, try await playlistsTask.value)
-                    } catch {
-                        songsTask.cancel(); artistsTask.cancel()
-                        albumsTask.cancel(); playlistsTask.cancel()
-                        throw error
+                // Publish each kind as it lands instead of holding the
+                // whole page behind the slowest card row; one kind
+                // failing no longer blanks the others. The error is
+                // surfaced only when nothing arrived at all.
+                final class TaskBox { var tasks: [Task<Void, Never>] = [] }
+                let box = TaskBox()
+                var remaining = 4
+                var anyArrived = false
+                var songsError: Error?
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                        func launch(_ kindTab: Tab, _ type: SearchKind, _ limit: Int) {
+                            box.tasks.append(Task {
+                                do {
+                                    let result = try await self.searchSupported(trimmed, type, limit, 0)
+                                    if !Task.isCancelled, self.generation == request,
+                                       self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+                                        anyArrived = true
+                                        switch kindTab {
+                                        case .songs:
+                                            self.updateSongPage(result, limit: limit)
+                                            self.songs = result.songs ?? []
+                                        case .artists:
+                                            self.updateCardPage(.artists, count: result.artists?.count ?? 0, total: result.artistCount, limit: limit)
+                                            self.artists = result.artists ?? []
+                                        case .albums:
+                                            self.updateCardPage(.albums, count: result.albums?.count ?? 0, total: result.albumCount, limit: limit)
+                                            self.albums = result.albums ?? []
+                                        default:
+                                            self.updateCardPage(.playlists, count: result.playlists?.count ?? 0, total: result.playlistCount, limit: limit)
+                                            self.playlists = result.playlists ?? []
+                                        }
+                                    }
+                                } catch {
+                                    if kindTab == .songs { songsError = error }
+                                }
+                                remaining -= 1
+                                if remaining == 0 { done.resume() }
+                            })
+                        }
+                        launch(.songs, .songs, 28)
+                        launch(.artists, .artists, 10)
+                        launch(.albums, .albums, 10)
+                        launch(.playlists, .playlists, 10)
                     }
                 } onCancel: {
-                    songsTask.cancel(); artistsTask.cancel()
-                    albumsTask.cancel(); playlistsTask.cancel()
+                    box.tasks.forEach { $0.cancel() }
                 }
                 guard !Task.isCancelled, generation == request, query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
-                updateSongPage(result.0, limit: 28)
-                updateCardPage(.artists, count: result.1.artists?.count ?? 0, total: result.1.artistCount, limit: 10)
-                updateCardPage(.albums, count: result.2.albums?.count ?? 0, total: result.2.albumCount, limit: 10)
-                updateCardPage(.playlists, count: result.3.playlists?.count ?? 0, total: result.3.playlistCount, limit: 10)
-                songs = result.0.songs ?? []; artists = result.1.artists ?? []
-                albums = result.2.albums ?? []; playlists = result.3.playlists ?? []
+                if !anyArrived, let songsError { throw songsError }
             default:
                 let type: SearchKind
                 switch tab {

@@ -10,6 +10,19 @@
     <true/>
     <key>NSSupportsLiveActivitiesFrequentUpdates</key>
     <true/>
+    <!-- The Live Activity banner's lyrics button deep-links coda://lyrics;
+         every other tap on the activity uses the system-default open. -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>wow.caicai.coda</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>coda</string>
+            </array>
+        </dict>
+    </array>
     <!-- The share sheet's 存储图像 for the listening report card. -->
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>用于将听歌报告图片存储到照片。</string>

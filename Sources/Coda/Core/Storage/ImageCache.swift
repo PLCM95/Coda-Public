@@ -130,7 +130,7 @@ actor ImageCache {
     /// the cache; URLCache stays off so stale entries never shadow it.
     static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
-        configuration.httpMaximumConnectionsPerHost = 12
+        configuration.httpMaximumConnectionsPerHost = 8
         configuration.timeoutIntervalForRequest = 15
         configuration.urlCache = nil
         configuration.waitsForConnectivity = false
@@ -138,15 +138,16 @@ actor ImageCache {
     }
 
     /// Warms memory and disk for covers a page is about to show, without
-    /// binding the work to any view's lifetime. At most six loads run side
-    /// by side; the in-flight coalescing in `image(for:)` makes repeats
-    /// and overlaps with visible rows free.
+    /// binding the work to any view's lifetime. At most three loads run
+    /// side by side so prefetching stays behind visible rows; the
+    /// in-flight coalescing in `image(for:)` makes repeats and overlaps
+    /// with visible rows free.
     nonisolated func prefetch(urls: [URL]) {
         let unique = Array(Set(urls))
         guard !unique.isEmpty else { return }
         Task(priority: .utility) { [self] in
-            for wave in stride(from: 0, to: unique.count, by: 6)
-                .map({ Array(unique.dropFirst($0).prefix(6)) }) {
+            for wave in stride(from: 0, to: unique.count, by: 3)
+                .map({ Array(unique.dropFirst($0).prefix(3)) }) {
                 await fanOut(wave) { url in _ = await self.image(for: url) }
             }
         }

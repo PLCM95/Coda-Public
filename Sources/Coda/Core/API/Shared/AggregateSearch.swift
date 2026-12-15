@@ -29,7 +29,7 @@ final class AggregateSearch: ObservableObject {
     private var session: Session?
 
     init(providers: @escaping @MainActor () -> [MusicProvider] = { AggregateMode.shared.searchProviders },
-         grace: Duration = .milliseconds(2_500),
+         grace: Duration = .milliseconds(1_000),
          canPlay: @escaping @MainActor (Track) -> Bool = AggregateSearch.isPlayable,
          fetch: @escaping Fetch = AggregateSearch.request) {
         self.providers = providers
@@ -101,7 +101,7 @@ final class AggregateSearch: ObservableObject {
         func supporting(_ feature: MusicServiceFeature) -> [MusicProvider] { providers.filter { $0.supports(feature) } }
         // The same song listed twice on one platform's album is still one song to play.
         let songs = AggregateFeed<Track>(
-            providers: supporting(.searchSongs), pageSize: 30, grace: grace, mergesWithinProvider: true,
+            providers: supporting(.searchSongs), pageSize: 40, grace: grace, mergesWithinProvider: true,
             identity: SearchIdentity.song, prefers: canPlay) { provider, limit, offset in
                 let result = try await fetch(provider, keyword, .songs, limit, offset)
                 return (result.songs ?? [], result.songCount)
@@ -294,7 +294,12 @@ final class AggregateFeed<Item: Identifiable> where Item.ID == Int {
         let offset = sources[provider]?.offset ?? 0
         inflight[provider] = Task {
             do {
-                let page = try await fetch(provider, pageSize, offset)
+                // A hung platform must not stall the page up to the
+                // plugin session timeout; partial results are kept and
+                // the platform is marked failed.
+                let page = try await AudioSourceResolver.withTimeout(8) {
+                    try await fetch(provider, pageSize, offset)
+                }
                 receive(page.items, total: page.total, from: provider, offset: offset)
             } catch {
                 sources[provider]?.hasMore = false

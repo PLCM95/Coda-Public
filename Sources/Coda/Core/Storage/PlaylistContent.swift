@@ -190,6 +190,26 @@ final class PlaylistContent: ObservableObject {
             sink?.finish()
         }
 
+        // Coalesce chunk publishes: the first page shows at once, later
+        // pages merge into at most one publish per 300 ms instead of a
+        // full rebuild/sort/list-diff burst per landing page. A final
+        // flush always runs before saving (including on the error path);
+        // a superseded load drops its unpublished pages, as before.
+        var pending: [SongDetailPage] = []
+        var lastPublish: Date?
+        func flushPending() {
+            guard !pending.isEmpty else { return }
+            var known = Dictionary<Int, Track>(minimumCapacity: tracks.count + pending.reduce(0) { $0 + $1.songs.count })
+            for song in tracks { known[song.id] = song }
+            for page in pending { for song in page.songs { known[song.id] = song } }
+            tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
+                .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
+            for page in pending { merge(privileges: page.privileges) }
+            pending = []
+            lastPublish = Date()
+            unsavedPages = true
+        }
+
         guard await current(generation, scope: scope, token: token, background: background) else { return }
         for _ in 0..<min(3, chunks.count) { spawnNext() }
         var finished = 0
@@ -207,13 +227,10 @@ final class PlaylistContent: ObservableObject {
                         superseded = true
                         break
                     }
-                    var known = Dictionary<Int, Track>(minimumCapacity: tracks.count + response.songs.count)
-                    for song in tracks { known[song.id] = song }
-                    for song in response.songs { known[song.id] = song }
-                    tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
-                        .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
-                    merge(privileges: response.privileges)
-                    unsavedPages = true
+                    pending.append(response)
+                    if lastPublish == nil || Date().timeIntervalSince(lastPublish!) >= 0.3 {
+                        flushPending()
+                    }
                     guard await current(generation, scope: scope, token: token, background: background) else {
                         superseded = true
                         break
@@ -226,6 +243,7 @@ final class PlaylistContent: ObservableObject {
             sink?.finish()
         }
         cancelRemaining()
+        if !superseded { flushPending() }
         if let firstError {
             if unsavedPages { await save(scope: scope, token: token) }
             throw firstError
