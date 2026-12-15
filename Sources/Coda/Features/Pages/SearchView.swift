@@ -128,20 +128,34 @@ final class SearchViewModel: ObservableObject {
                 // whole page behind the slowest card row; one kind
                 // failing no longer blanks the others. The error is
                 // surfaced only when nothing arrived at all.
-                final class TaskBox { var tasks: [Task<Void, Never>] = [] }
+                // Lock-protected: appended from the continuation closure,
+                // cancelled from the (nonisolated) cancellation handler.
+                final class TaskBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var tasks: [Task<Void, Never>] = []
+                    func add(_ task: Task<Void, Never>) { lock.withLock { tasks.append(task) } }
+                    func cancelAll() { lock.withLock { tasks }.forEach { $0.cancel() } }
+                }
+                // Shared landing state, touched only on the main actor.
+                @MainActor final class Landing {
+                    var remaining = 4
+                    var anyArrived = false
+                    var songsError: Error?
+                }
                 let box = TaskBox()
-                var remaining = 4
-                var anyArrived = false
-                var songsError: Error?
+                let landing = Landing()
                 await withTaskCancellationHandler {
                     await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                         func launch(_ kindTab: Tab, _ type: SearchKind, _ limit: Int) {
-                            box.tasks.append(Task {
+                            // @MainActor: the continuation closure is
+                            // nonisolated, so the task would not inherit
+                            // the view model's isolation on its own.
+                            box.add(Task { @MainActor in
                                 do {
                                     let result = try await self.searchSupported(trimmed, type, limit, 0)
                                     if !Task.isCancelled, self.generation == request,
                                        self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
-                                        anyArrived = true
+                                        landing.anyArrived = true
                                         switch kindTab {
                                         case .songs:
                                             self.updateSongPage(result, limit: limit)
@@ -158,10 +172,10 @@ final class SearchViewModel: ObservableObject {
                                         }
                                     }
                                 } catch {
-                                    if kindTab == .songs { songsError = error }
+                                    if kindTab == .songs { landing.songsError = error }
                                 }
-                                remaining -= 1
-                                if remaining == 0 { done.resume() }
+                                landing.remaining -= 1
+                                if landing.remaining == 0 { done.resume() }
                             })
                         }
                         launch(.songs, .songs, 28)
@@ -170,10 +184,10 @@ final class SearchViewModel: ObservableObject {
                         launch(.playlists, .playlists, 10)
                     }
                 } onCancel: {
-                    box.tasks.forEach { $0.cancel() }
+                    box.cancelAll()
                 }
                 guard !Task.isCancelled, generation == request, query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
-                if !anyArrived, let songsError { throw songsError }
+                if !landing.anyArrived, let songsError = landing.songsError { throw songsError }
             default:
                 let type: SearchKind
                 switch tab {

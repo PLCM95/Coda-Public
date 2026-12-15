@@ -292,6 +292,9 @@ final class AggregateFeed<Item: Identifiable> where Item.ID == Int {
 
     private func start(_ provider: MusicProvider) {
         let offset = sources[provider]?.offset ?? 0
+        // Captured into locals: the timeout closure is nonisolated, so it
+        // cannot reach back into this MainActor-isolated feed.
+        let fetch = fetch, pageSize = pageSize
         inflight[provider] = Task {
             do {
                 // A hung platform must not stall the page up to the
