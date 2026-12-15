@@ -148,6 +148,12 @@ struct PlaylistDetailView: View {
         .onChange(of: displayedDetail?.coverURL) { cover in
             RecentCollectionHistory.shared.rememberCover(kind: .playlist, id: playlistID, coverURL: cover)
         }
+        .task(id: model.tracks.prefix(24).map(\.id)) {
+            // Warm the first screenful of row covers while the page settles,
+            // so scrolling does not wait on each row's own download.
+            let urls = model.tracks.prefix(24).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+            ImageCache.shared.prefetch(urls: urls)
+        }
         .confirmationDialog("删除歌单？", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("删除歌单", role: .destructive) { deletePlaylist() }
             Button("取消", role: .cancel) {}

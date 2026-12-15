@@ -226,6 +226,7 @@ private struct GeneralSettingsPage: View {
             }
             Section {
                 toggle("锁屏歌词", detail: "锁屏与控制中心显示当前歌词，副标题显示歌名与歌手", isOn: $settings.lockScreenLyrics)
+                toggle("灵动岛歌词", detail: "在灵动岛与锁屏横幅显示当前歌词，点击打开播放页", isOn: $settings.liveActivityLyrics)
                 toggle("歌词页面自动全屏", detail: "歌词界面 3 秒无操作后自动收起控制按钮", isOn: $settings.lyricsAutoFullscreen)
             } header: {
                 Text("歌词")

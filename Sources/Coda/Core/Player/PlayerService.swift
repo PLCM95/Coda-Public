@@ -802,11 +802,9 @@ final class PlayerService: ObservableObject {
     /// Uses the same media-time basis as karaoke word highlighting.
     private func updateLyricsCursor(at seconds: TimeInterval, wordByWord: Bool? = nil) {
         let wordTimed = (wordByWord ?? SettingsManager.shared.verbatimLyrics) && lyricsHaveWordTiming
-        // Line lyrics lead by 0.52s: the lead absorbs the system's now-playing
-        // delivery latency so the lock screen flips on time (upstream tuning).
-        // Authored word timing uses its original timestamps.
+        // Line lyrics lead by 0.2s. Authored word timing uses its original timestamps.
         lyricsCursor.synchronize(lyrics: lyrics, revision: lyricsRevision, at: seconds, playing: isPlaying && !isBuffering && pendingSeek == nil,
-            rate: Double(engine.rate), duration: duration, advanceTime: wordTimed ? 0 : 0.52, timeOffset: lyricsTimeOffset)
+            rate: Double(engine.rate), duration: duration, advanceTime: wordTimed ? 0 : 0.2, timeOffset: lyricsTimeOffset)
     }
 
     /// After a user adjustment (progress, lyrics timing/source, audio quality),

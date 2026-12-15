@@ -21,11 +21,11 @@ final class NowPlayingManager {
     private var elapsedAnchor: (elapsed: TimeInterval, rate: Double, uptime: TimeInterval)?
     private var lastRate: Double = 1.0
     #if os(iOS)
-    private var lyricBoundaryTimer: DispatchSourceTimer?
-    /// How far ahead of a line boundary the lock-screen line flips, to
-    /// absorb background timer coalescing and the system's now-playing
-    /// refresh latency (together ~0.5-2s, a full line at typical pace).
-    private static let lyricEarlyBias: TimeInterval = 0.05
+    /// The lyric line last written to the system surfaces, with the track
+    /// it belongs to. Refreshes that would rewrite the same line skip the
+    /// now-playing assignment entirely.
+    private var appliedLyricLine: String?
+    private var appliedLyricTrackID: Int?
     #endif
 
     private init() {}
@@ -140,24 +140,23 @@ final class NowPlayingManager {
             .store(in: &playbackStateCancellables)
 
         #if os(iOS)
-        // Lock-screen lyrics: re-derive the title/subtitle whenever the
-        // current line, the lyrics themselves, or the setting changes.
-        player.lyricsCursor.$activeIndex
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.applyLyricPresentation() }
+        // Lock-screen lyrics: one combined subscription whose payload
+        // carries the new line index, the lyrics, and the setting. The
+        // values must come from the payload, never from re-reading the
+        // cursor: @Published notifies in willSet, so a re-read inside
+        // the callback still sees the previous line and the flip is
+        // lost until the next one.
+        Publishers.CombineLatest3(
+            player.lyricsCursor.$activeIndex.removeDuplicates(),
+            player.$lyrics,
+            SettingsManager.shared.$lockScreenLyrics
+        )
+        .sink { [weak self] activeIndex, lyrics, enabled in
+            MainActor.assumeIsolated {
+                self?.refreshLockScreenLyric(activeIndex: activeIndex, lyrics: lyrics, enabled: enabled)
             }
-            .store(in: &playbackStateCancellables)
-        player.$lyrics
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.applyLyricPresentation() }
-            }
-            .store(in: &playbackStateCancellables)
-        SettingsManager.shared.$lockScreenLyrics
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.applyLyricPresentation() }
-            }
-            .store(in: &playbackStateCancellables)
+        }
+        .store(in: &playbackStateCancellables)
         #endif
     }
 
@@ -189,7 +188,15 @@ final class NowPlayingManager {
         lastRate = 1.0
         refreshLikeState()
         #if os(iOS)
-        applyLyricPresentation()
+        // The info dict was just rebuilt, so the next refresh must write
+        // even if it computes the same line as before. Reading the
+        // cursor here is safe: these are settled values, not a
+        // willSet-time payload.
+        appliedLyricLine = nil
+        appliedLyricTrackID = nil
+        refreshLockScreenLyric(activeIndex: player?.lyricsCursor.activeIndex,
+                               lyrics: player?.lyrics,
+                               enabled: SettingsManager.shared.lockScreenLyrics)
         #endif
 
         artworkTask?.cancel()
@@ -218,13 +225,6 @@ final class NowPlayingManager {
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
         lastRate = rate
-        #if os(iOS)
-        if rate <= 0 {
-            cancelLyricBoundaryTimer()
-        } else if lyricBoundaryTimer == nil {
-            scheduleLyricBoundary()
-        }
-        #endif
         let now = ProcessInfo.processInfo.systemUptime
         if let anchor = elapsedAnchor, anchor.rate == rate {
             let projected = anchor.elapsed + max(0, now - anchor.uptime) * anchor.rate
@@ -241,65 +241,43 @@ final class NowPlayingManager {
 
     #if os(iOS)
     /// Swaps the system title/subtitle between the standard song metadata
-    /// and the current lyric line. Mutates the persistent info dict so
-    /// artwork and duration survive, and re-anchors the elapsed time so
-    /// the lock-screen progress bar does not jump between the throttled
-    /// elapsed updates.
-    private func applyLyricPresentation() {
+    /// and the current lyric line, computed from the subscription
+    /// payload. Mutates the persistent info dict so artwork and duration
+    /// survive, and re-anchors the elapsed time to the live playback
+    /// position so the lock-screen progress bar does not jump between
+    /// the throttled elapsed updates. Line flips are driven by the
+    /// cursor's own transition task and the engine sampler; each flip
+    /// arrives here with its index, so no boundary timer is needed.
+    private func refreshLockScreenLyric(activeIndex: Int?, lyrics: ParsedLyrics?, enabled: Bool) {
         guard let player, let track = player.currentTrack, !info.isEmpty else { return }
-        let title: String
-        let artist: String
-        if SettingsManager.shared.lockScreenLyrics, let line = player.currentLyricLineText {
-            title = line
-            artist = "\(track.name) - \(track.artistNames)"
+        let line = enabled ? Self.lyricLineText(activeIndex: activeIndex, lyrics: lyrics) : nil
+        if appliedLyricTrackID == track.id, appliedLyricLine == line { return }
+        appliedLyricTrackID = track.id
+        appliedLyricLine = line
+        if let line {
+            info[MPMediaItemPropertyTitle] = line
+            info[MPMediaItemPropertyArtist] = "\(track.name) - \(track.artistNames)"
         } else {
-            title = track.name
-            artist = track.artistNames
+            info[MPMediaItemPropertyTitle] = track.name
+            info[MPMediaItemPropertyArtist] = track.artistNames
         }
-        if info[MPMediaItemPropertyTitle] as? String != title
-            || info[MPMediaItemPropertyArtist] as? String != artist {
-            info[MPMediaItemPropertyTitle] = title
-            info[MPMediaItemPropertyArtist] = artist
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.progress
-            info[MPNowPlayingInfoPropertyPlaybackRate] = lastRate
-            elapsedAnchor = (player.progress, lastRate, ProcessInfo.processInfo.systemUptime)
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        }
-        scheduleLyricBoundary()
+        let elapsed = player.livePlaybackTime
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+        info[MPNowPlayingInfoPropertyPlaybackRate] = lastRate
+        elapsedAnchor = (elapsed, lastRate, ProcessInfo.processInfo.systemUptime)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    /// Arms a one-shot timer for the next lyric boundary. The cursor's
-    /// own transition task and the 500ms background sampler are both
-    /// subject to iOS timer coalescing, so relying on sample-driven
-    /// `activeIndex` publishes alone leaves the lock screen a line
-    /// behind. At the boundary this timer refreshes the cursor's
-    /// position from its clock — the same `activeIndex` the lyrics
-    /// page renders — and reapplies the presentation, so the lock
-    /// screen always shows the lyrics page's line, flipped on time.
-    /// (Projecting a lookahead line instead made the two writers
-    /// disagree for a moment at each boundary: the timer showed the
-    /// next line, then the cursor's next publish flipped it back.)
-    private func scheduleLyricBoundary() {
-        cancelLyricBoundaryTimer()
-        guard SettingsManager.shared.lockScreenLyrics, lastRate > 0,
-              let player, player.currentTrack != nil,
-              let delay = player.lyricsCursor.nextFocusDelay() else { return }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + max(0.02, delay - Self.lyricEarlyBias), leeway: .nanoseconds(0))
-        timer.setEventHandler { [weak self] in
-            Task { @MainActor in
-                guard let self, let player = self.player else { return }
-                player.lyricsCursor.refreshPosition()
-                self.applyLyricPresentation()
-            }
-        }
-        lyricBoundaryTimer = timer
-        timer.resume()
-    }
-
-    private func cancelLyricBoundaryTimer() {
-        lyricBoundaryTimer?.cancel()
-        lyricBoundaryTimer = nil
+    /// The lyric line under the playhead for one-line surfaces, from
+    /// payload values. Mirrors `PlayerService.currentLyricLineText`:
+    /// nil when there are no lyrics, the track is instrumental, the
+    /// playhead is before the first line, or the line's text is blank.
+    private static func lyricLineText(activeIndex: Int?, lyrics: ParsedLyrics?) -> String? {
+        guard let lyrics, !lyrics.isEmpty, !lyrics.isInstrumental,
+              let index = activeIndex,
+              lyrics.lines.indices.contains(index) else { return nil }
+        let text = lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
     #endif
 
@@ -307,7 +285,8 @@ final class NowPlayingManager {
         artworkTask?.cancel()
         artworkTask = nil
         #if os(iOS)
-        cancelLyricBoundaryTimer()
+        appliedLyricLine = nil
+        appliedLyricTrackID = nil
         #endif
         #if os(iOS)
         animatedArtworkTask?.cancel()
@@ -335,18 +314,36 @@ final class NowPlayingManager {
                 // Skipping through songs should not trigger Apple Music lookups for each track.
                 do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
             }
-            guard let videoURL = await MotionCoverStore.shared.video(for: track),
-                  !Task.isCancelled else { return }
-
-            let asset = AVURLAsset(url: videoURL)
-            guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
-                  !Task.isCancelled else { return }
-            let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? .zero
-            let transform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
-            let transformed = naturalSize.applying(transform)
-            let width = abs(transformed.width)
-            let height = abs(transformed.height)
-            guard width > 0, height > 0 else { return }
+            // A cached file that will not load (truncated download, wrong
+            // album) is discarded and fetched once more; a second failure
+            // leaves the still cover in place.
+            var videoURL: URL?
+            var asset: AVURLAsset?
+            var width: CGFloat = 0
+            var height: CGFloat = 0
+            for attempt in 0..<2 {
+                guard let candidate = await MotionCoverStore.shared.video(for: track),
+                      !Task.isCancelled else { return }
+                let candidateAsset = AVURLAsset(url: candidate)
+                let playable = (try? await candidateAsset.load(.isPlayable)) == true
+                let videoTrack = playable ? try? await candidateAsset.loadTracks(withMediaType: .video).first : nil
+                guard !Task.isCancelled else { return }
+                if let videoTrack {
+                    let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? .zero
+                    let transform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
+                    let transformed = naturalSize.applying(transform)
+                    width = abs(transformed.width)
+                    height = abs(transformed.height)
+                    if width > 0, height > 0 {
+                        videoURL = candidate
+                        asset = candidateAsset
+                        break
+                    }
+                }
+                guard attempt == 0 else { return }
+                MotionCoverStore.shared.discard(for: track)
+            }
+            guard let videoURL, let asset else { return }
 
             let isTall = height > width * 1.15
             let key = isTall ? MPNowPlayingInfoProperty3x4AnimatedArtwork : MPNowPlayingInfoProperty1x1AnimatedArtwork

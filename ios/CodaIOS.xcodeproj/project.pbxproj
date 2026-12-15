@@ -17,6 +17,10 @@
 		D9F91CD66CD84FCA9C9D1BF7 /* ThirdPartyNotices in Resources */ = {isa = PBXBuildFile; fileRef = AC5271E2EF9EB2DAABE700F6 /* ThirdPartyNotices */; };
 		F0DD9710241D4A0C3C2100D9 /* CodaCore in Frameworks */ = {isa = PBXBuildFile; productRef = 132004D72BE5242D792F7076 /* CodaCore */; };
 		F8599876FBD0CC842D0B5E84 /* CarPlayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D3392DE1AE24C9863DD9E48 /* CarPlayTests.swift */; };
+		0BD644DECA0E4C749810A593 /* CodaLiveActivityBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD77BFE6602648AE8A621C01 /* CodaLiveActivityBundle.swift */; };
+		B332FA2F3C754505A4550912 /* LyricActivityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF4A78E313A6487D8406765F /* LyricActivityViews.swift */; };
+		CF0F150C7BE54E8A9116A5DD /* LyricActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0DF814F427A45658820454D /* LyricActivityAttributes.swift */; };
+		B87DE1313EA040E187AD53C0 /* CodaLiveActivity.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = E81C38F3D9324EC4ABB01288 /* CodaLiveActivity.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -26,6 +30,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 96483245763A5282848511CE;
 			remoteInfo = CodaIOS;
+		};
+		FAF1422CAB7D413D95BA9753 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 7A4D419366FFBB9BCA87E059 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4E1DC5E42EE04F1096A68988;
+			remoteInfo = CodaLiveActivity;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -45,7 +56,27 @@
 		DE922B3FD74800DAA3596CB9 /* Tests.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Tests.xcconfig; sourceTree = "<group>"; };
 		E2D57F7E6C3F5136DAF6322F /* LICENSE */ = {isa = PBXFileReference; path = LICENSE; sourceTree = "<group>"; };
 		F5E2B88CF2AA16179D9F69E8 /* COPYING */ = {isa = PBXFileReference; path = COPYING; sourceTree = "<group>"; };
+		E81C38F3D9324EC4ABB01288 /* CodaLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; includeInIndex = 0; path = CodaLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AD77BFE6602648AE8A621C01 /* CodaLiveActivityBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodaLiveActivityBundle.swift; sourceTree = "<group>"; };
+		BF4A78E313A6487D8406765F /* LyricActivityViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricActivityViews.swift; sourceTree = "<group>"; };
+		E0DF814F427A45658820454D /* LyricActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../Sources/Coda/Core/Player/LyricActivityAttributes.swift; sourceTree = SOURCE_ROOT; };
+		88C96F8CB5214C6EBC31944D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		70B5BB43FB0A4481997761F0 /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		18D8288EB89D4825A5E1E529 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				B87DE1313EA040E187AD53C0 /* CodaLiveActivity.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		00A1DB2AECD549A3374C46B6 /* Frameworks */ = {
@@ -61,6 +92,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				F0DD9710241D4A0C3C2100D9 /* CodaCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C668E24C1BBA438E8870EA5C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -134,6 +172,7 @@
 		A23FA285C6D4761E4FE84773 /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				E81C38F3D9324EC4ABB01288 /* CodaLiveActivity.appex */,
 				71BE902DF48C9652E0BC1163 /* CodaIOS.app */,
 				4F4C6821CD0A5450563AE1EF /* CodaIOSCoreTests.xctest */,
 				779EB0DAAFDB96CBE879E3D4 /* CodaIOSUITests.xctest */,
@@ -144,6 +183,7 @@
 		B92C05327E856CCD80516E6F = {
 			isa = PBXGroup;
 			children = (
+				8D5C1B7C1A0D4B5ABDA5701D /* CodaLiveActivity */,
 				740558CDDA39D33906E0EF9A /* Coda */,
 				CA5FA9E3098CFA3BF58778E2 /* CodaIOS */,
 				16A9A00F556B790BBDE1C94D /* CodaIOSUITests */,
@@ -185,6 +225,18 @@
 			path = "iOS&iPadOS";
 			sourceTree = "<group>";
 		};
+		8D5C1B7C1A0D4B5ABDA5701D /* CodaLiveActivity */ = {
+			isa = PBXGroup;
+			children = (
+				AD77BFE6602648AE8A621C01 /* CodaLiveActivityBundle.swift */,
+				BF4A78E313A6487D8406765F /* LyricActivityViews.swift */,
+				E0DF814F427A45658820454D /* LyricActivityAttributes.swift */,
+				88C96F8CB5214C6EBC31944D /* Info.plist */,
+				70B5BB43FB0A4481997761F0 /* Config.xcconfig */,
+			);
+			path = CodaLiveActivity;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -214,10 +266,12 @@
 				91EC136582BF779CFE626C2C /* Sources */,
 				FBBC62CA24B748C5B6839C08 /* Resources */,
 				00A1DB2AECD549A3374C46B6 /* Frameworks */,
+				18D8288EB89D4825A5E1E529 /* Embed App Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				FE87267162F64025BFC01903 /* PBXTargetDependency */,
 			);
 			name = CodaIOS;
 			packageProductDependencies = (
@@ -245,6 +299,25 @@
 			productReference = 779EB0DAAFDB96CBE879E3D4 /* CodaIOSUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		4E1DC5E42EE04F1096A68988 /* CodaLiveActivity */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3F1A58B1E51442BCB296058F /* Build configuration list for PBXNativeTarget "CodaLiveActivity" */;
+			buildPhases = (
+				FA82B385132C488382856D04 /* Sources */,
+				C668E24C1BBA438E8870EA5C /* Frameworks */,
+				ED281C074F9E45769F5879E1 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CodaLiveActivity;
+			packageProductDependencies = (
+			);
+			productName = CodaLiveActivity;
+			productReference = E81C38F3D9324EC4ABB01288 /* CodaLiveActivity.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -254,6 +327,10 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
+					4E1DC5E42EE04F1096A68988 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
 					7C6D7277A32475D977434568 = {
 						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
@@ -284,6 +361,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				4E1DC5E42EE04F1096A68988 /* CodaLiveActivity */,
 				96483245763A5282848511CE /* CodaIOS */,
 				7C6D7277A32475D977434568 /* CodaIOSCoreTests */,
 				D5EFED5B949AEA5FA3DBAF7D /* CodaIOSUITests */,
@@ -301,6 +379,13 @@
 				08B0DE0148ADA0B394AB613F /* LICENSE in Resources */,
 				0A2B4E3E38405A59DBC1AEA2 /* PrivacyInfo.xcprivacy in Resources */,
 				D9F91CD66CD84FCA9C9D1BF7 /* ThirdPartyNotices in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		ED281C074F9E45769F5879E1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -331,6 +416,16 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		FA82B385132C488382856D04 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0BD644DECA0E4C749810A593 /* CodaLiveActivityBundle.swift in Sources */,
+				B332FA2F3C754505A4550912 /* LyricActivityViews.swift in Sources */,
+				CF0F150C7BE54E8A9116A5DD /* LyricActivityAttributes.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -338,6 +433,11 @@
 			isa = PBXTargetDependency;
 			target = 96483245763A5282848511CE /* CodaIOS */;
 			targetProxy = 1BC3B8BD3E5F425E6ADFBF9D /* PBXContainerItemProxy */;
+		};
+		FE87267162F64025BFC01903 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4E1DC5E42EE04F1096A68988 /* CodaLiveActivity */;
+			targetProxy = FAF1422CAB7D413D95BA9753 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -553,6 +653,32 @@
 			};
 			name = Debug;
 		};
+		27A51302698B4F298479A1ED /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 70B5BB43FB0A4481997761F0 /* Config.xcconfig */;
+			buildSettings = {
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				SDKROOT = iphoneos;
+			};
+			name = Debug;
+		};
+		066E5FA52DD9461FA8C960CF /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 70B5BB43FB0A4481997761F0 /* Config.xcconfig */;
+			buildSettings = {
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				SDKROOT = iphoneos;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -588,6 +714,15 @@
 			buildConfigurations = (
 				CCF361D258D13322F7F32CF0 /* Debug */,
 				6953BE5DDF40886DA228FC03 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		3F1A58B1E51442BCB296058F /* Build configuration list for PBXNativeTarget "CodaLiveActivity" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				27A51302698B4F298479A1ED /* Debug */,
+				066E5FA52DD9461FA8C960CF /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

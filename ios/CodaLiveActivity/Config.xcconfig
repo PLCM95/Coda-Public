@@ -1,0 +1,17 @@
+// CodaLiveActivity (WidgetKit extension) build settings.
+// The extension carries no entitlements: artwork travels inside the
+// activity state, so no App Group is required and any signing profile
+// that can sign the app can sign this extension too.
+#include "../../Config/AppIdentity.xcconfig"
+
+PRODUCT_BUNDLE_IDENTIFIER = $(CODA_BUNDLE_IDENTIFIER).liveactivity
+PRODUCT_NAME = $(TARGET_NAME)
+IPHONEOS_DEPLOYMENT_TARGET = 16.1
+SWIFT_VERSION = 5.0
+TARGETED_DEVICE_FAMILY = 1,2
+GENERATE_INFOPLIST_FILE = NO
+INFOPLIST_FILE = $(SRCROOT)/CodaLiveActivity/Info.plist
+MARKETING_VERSION = 0.1.7
+CURRENT_PROJECT_VERSION = 1
+CODE_SIGN_STYLE = Automatic
+DEVELOPMENT_TEAM =

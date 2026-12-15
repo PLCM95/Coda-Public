@@ -52,11 +52,32 @@ final class MotionCoverStore {
         "\(album)|\(RecordingMatcher.normalized(track.name))"
     }
 
-    /// The saved video, without waiting.
+    /// The saved video, without waiting. A zero-byte file is a truncated
+    /// download, not a cover: drop it (and its entry) so the next lookup
+    /// fetches a fresh copy instead of serving the husk for a week.
     func cached(for track: Track) -> URL? {
         guard let key = Self.albumKey(track), let file = entries[key]?.file else { return nil }
         let url = directory.appendingPathComponent(file)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: url)
+            entries[key] = nil
+            save()
+            return nil
+        }
+        return url
+    }
+
+    /// Forgets the album's saved video after it proved unplayable, so the
+    /// next `video(for:)` downloads it again instead of returning the
+    /// same broken file.
+    func discard(for track: Track) {
+        guard let key = Self.albumKey(track) else { return }
+        if let file = entries[key]?.file {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(file))
+        }
+        entries[key] = nil
+        save()
     }
 
     /// The video for the song's album, matched and downloaded when needed.

@@ -3,7 +3,28 @@
 @preconcurrency import AVFoundation
 
 enum AudioPlaybackFormat {
+    /// Probed formats by URL, so replaying a track does not re-open its
+    /// stream just to learn the sample rate again. `AVAudioFormat` is
+    /// immutable once created; the lock only guards the dictionary.
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cache: [URL: AVAudioFormat] = [:]
+
     static func load(from url: URL) async -> AVAudioFormat? {
+        cacheLock.lock()
+        let cached = cache[url]
+        cacheLock.unlock()
+        if let cached { return cached }
+        let format = await probe(from: url)
+        if let format {
+            cacheLock.lock()
+            if cache.count >= 64 { cache.removeAll() }
+            cache[url] = format
+            cacheLock.unlock()
+        }
+        return format
+    }
+
+    private static func probe(from url: URL) async -> AVAudioFormat? {
         if !url.isFileURL,
            ContentDecryption.scheme(of: url) == .qmc,
            let ekey = EncryptedAudio.key(in: url), !ekey.isEmpty,
@@ -34,15 +55,22 @@ enum AudioPlaybackFormat {
             guard let file = try? AVAudioFile(forReading: url) else { return nil }
             format = file.processingFormat
         } else {
-            let asset = AVURLAsset(url: url)
-            guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
-                  let description = try? await track.load(.formatDescriptions).first else { return nil }
-            // Surround files (QQ Music and KuGou atmos tiers) crash the
-            // conversion below; the player's default stereo output plays
-            // them, downmixed by its converter.
-            guard let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
-                  basic.mSampleRate > 0, (1...2).contains(basic.mChannelsPerFrame) else { return nil }
-            format = AVAudioFormat(cmAudioFormatDescription: description)
+            // The probe opens its own connection ahead of the player's
+            // stream; a slow CDN must not hold the start hostage. On
+            // timeout the player falls back to its default stereo format.
+            let probed: ProbedFormat? = try? await AudioSourceResolver.withTimeout(1.2) {
+                let asset = AVURLAsset(url: url)
+                guard let track = try await asset.loadTracks(withMediaType: .audio).first,
+                      let description = try await track.load(.formatDescriptions).first else { return nil }
+                // Surround files (QQ Music and KuGou atmos tiers) crash the
+                // conversion below; the player's default stereo output plays
+                // them, downmixed by its converter.
+                guard let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+                      basic.mSampleRate > 0, (1...2).contains(basic.mChannelsPerFrame) else { return nil }
+                return ProbedFormat(format: AVAudioFormat(cmAudioFormatDescription: description))
+            }
+            guard let probed else { return nil }
+            format = probed.format
         }
         if let layout = format.channelLayout {
             return AVAudioFormat(
@@ -58,6 +86,12 @@ enum AudioPlaybackFormat {
             channels: format.channelCount,
             interleaved: true
         )
+    }
+
+    /// Carries the probed format across the timeout boundary; the format
+    /// is immutable and only read afterwards.
+    private struct ProbedFormat: @unchecked Sendable {
+        let format: AVAudioFormat
     }
 
     /// Reads sample rate and channel count from a decrypted FLAC header

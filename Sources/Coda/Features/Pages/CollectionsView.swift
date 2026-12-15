@@ -380,6 +380,18 @@ struct LibrarySectionView: View {
         .panelRefresh(key: "library-section:\(section):\(account.authenticatedAccountID.map(String.init) ?? "guest")") {
             await refresh(force: $0)
         }
+        .task(id: playlists.prefix(6).map(\.id)) {
+            // Warm the first few playlists' snapshots in the background so
+            // opening one shows its tracks at once. The background load
+            // refreshes only when the saved copy is stale.
+            guard section == .createdPlaylists || section == .subscribedPlaylists else { return }
+            let ids = playlists.prefix(6).map(\.id)
+            guard !ids.isEmpty else { return }
+            await fanOut(ids) { id in
+                let content = await MainActor.run { PlaylistContent(playlistID: id) }
+                await content.load(background: true)
+            }
+        }
     }
 
     private func refresh(force: Bool) async {

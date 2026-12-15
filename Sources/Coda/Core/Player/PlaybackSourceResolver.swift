@@ -88,7 +88,7 @@ enum NeteaseRefusal {
 /// that fails leaves a reason.
 @MainActor
 enum PlaybackSourceResolver {
-    struct Official {
+    struct Official: @unchecked Sendable {
         var data: SongURLData?
         var error: Error?
 
@@ -116,6 +116,50 @@ enum PlaybackSourceResolver {
     /// expected tier, how long the custom sources still have to beat it,
     /// rather than the rest of the race's window.
     static let catchUp: TimeInterval = 2.5
+
+    /// Short-lived cache of successful playback resolutions, so skipping
+    /// back to a track just played does not re-ask every source. Entries
+    /// live three minutes (stream URLs outlive that comfortably) and are
+    /// dropped as soon as a resolve runs with exclusions — the retry path
+    /// a failed stream takes — so a dead URL is never served twice.
+    private struct ResolutionCacheKey: Hashable {
+        let trackID: Int
+        let wanted: String
+        let strict: Bool
+        let spatial: Bool
+        let mode: String
+    }
+    private static var resolutionCache: [ResolutionCacheKey: (resolution: Resolution, storedAt: Date)] = [:]
+    private static let resolutionCacheLifetime: TimeInterval = 180
+    private static let resolutionCacheCapacity = 200
+
+    private static func cachedResolution(for key: ResolutionCacheKey) -> Resolution? {
+        guard let entry = resolutionCache[key] else { return nil }
+        guard Date().timeIntervalSince(entry.storedAt) < resolutionCacheLifetime else {
+            resolutionCache[key] = nil
+            return nil
+        }
+        return entry.resolution
+    }
+
+    private static func storeResolution(_ resolution: Resolution, for key: ResolutionCacheKey) {
+        if resolutionCache.count >= resolutionCacheCapacity,
+           let oldest = resolutionCache.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
+            resolutionCache[oldest] = nil
+        }
+        resolutionCache[key] = (resolution, Date())
+    }
+
+    /// The own platform's answer with a hard ceiling: a hung platform
+    /// request must not stall playback start (or, now that it races the
+    /// other sources, the decision between them).
+    private static func officialWithTimeout(_ track: Track) async -> Official {
+        do {
+            return try await AudioSourceResolver.withTimeout(8) { await Self.official(track) }
+        } catch {
+            return Official(error: error)
+        }
+    }
 
     /// Asks the track's own platform.
     static func official(_ track: Track) async -> Official {
@@ -166,6 +210,17 @@ enum PlaybackSourceResolver {
         let goal = QualityRace.Goal.current
         let wanted = goal.wanted
         let mode = SettingsManager.shared.playbackSourceMode
+        let cacheKey = ResolutionCacheKey(trackID: track.id, wanted: wanted.rawValue,
+                                          strict: goal.strict, spatial: goal.spatial, mode: mode.rawValue)
+        if purpose == .playback {
+            if excluded.isEmpty, known == nil, let cached = cachedResolution(for: cacheKey) {
+                PlaybackDiagnostics.note("resolve cache hit \(track.id)")
+                return cached
+            }
+            // A resolve with exclusions is a retry after something failed;
+            // whatever was cached for this track is suspect now.
+            if !excluded.isEmpty { resolutionCache[cacheKey] = nil }
+        }
         let start = Date()
         PlaybackDiagnostics.note("resolve start \(PlaybackDiagnostics.name(track)) mode=\(mode.rawValue) wanted=\(wanted.rawValue)"
             + "\(goal.strict ? " strict" : "")\(goal.spatial ? " spatial" : "") "
@@ -256,6 +311,9 @@ enum PlaybackSourceResolver {
         }
         PlaybackDiagnostics.note("resolve end \(track.id) -> \(chosen) in \(String(format: "%.1f", Date().timeIntervalSince(start)))s "
             + "attempted=\(resolution.attemptedSources.map(\.rawValue).sorted()) failures=\(resolution.failure.lines)")
+        if purpose == .playback, resolution.url != nil, !Task.isCancelled {
+            storeResolution(resolution, for: cacheKey)
+        }
         return resolution
     }
 
@@ -308,14 +366,85 @@ enum PlaybackSourceResolver {
             && enabled.contains(track.provider))
         let raceStart = Date()
 
-        // Step 1: Ask the track's own platform first.
-        var answered = known
-        if asksOwn && answered == nil {
-            answered = await Self.official(track)
-            if Task.isCancelled {
-                return Resolution(failure: PlaybackFailure(platform: platformName(track),
-                                                           reason: PlaybackFailure.describe(CancellationError())))
+        // Ask the track's own platform and run the race side by side
+        // instead of serially: the own request used to be awaited in full
+        // before the other sources were even asked, so a slow or refusing
+        // own platform added its whole round trip to every start. The own
+        // answer keeps its priority — it wins outright when it satisfies
+        // the goal, and an external winner still replaces it only on a
+        // strictly higher tier (the comparison below is unchanged).
+        let officialTask: Task<Official, Never>? = (asksOwn && known == nil)
+            ? Task { await Self.officialWithTimeout(track) } : nil
+
+        let others = await AudioSourceResolver.platformCandidates(query, excluding: excluded, purpose: purpose)
+        let otherEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = others.map { source in
+            {
+                switch await AudioSourceResolver.attempt(source, query: query, quality: wanted,
+                                                         timeout: AudioSourceResolver.timeout(for: source.id)) {
+                case .found(let stream): return .found(.other(source.id, stream), stream.quality)
+                case .failed(let reason): return .failed(reason, nil)
+                }
             }
+        }
+        // The race starts with the full window; if the own platform turns
+        // out to hold a lower-tier full stream, the deadline is pulled in
+        // to the catch-up window once its answer lands (the serial code
+        // gave the race that window from its start, after the own answer).
+        let deadline = QualityRace.Deadline(after: goal.spatial ? QualityRace.spatialWindow : QualityRace.window)
+        // The custom sources race their scripts and platforms a tier at a
+        // time (`CustomAudioSource`) and answer as one entry here.
+        let custom = CustomAudioSource()
+        let usesCustom = excluded.contains(.custom) ? false : await custom.isAvailable()
+        let customEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = usesCustom ? [{
+            do {
+                let stream = try await AudioSourceResolver.withTimeout(AudioSourceResolver.importedTimeout) {
+                    try await custom.resolve(query, goal: goal, store: .shared, within: deadline)
+                }
+                guard let stream else { return .failed(AudioSourceMiss.noMatch.localizedDescription, nil) }
+                return .found(.other(.custom, stream), stream.quality)
+            } catch {
+                return .failed(PlaybackFailure.describe(error), nil)
+            }
+        }] : []
+
+        let otherPlatformCount = others.count
+        let entries = otherEntries + customEntries
+        let ids: [AudioSourceID] = others.map(\.id) + (usesCustom ? [.custom] : [])
+        let names = ids.map(\.rawValue)
+        let timed: [@Sendable () async -> QualityRace.Answer<Candidate>] = zip(names, entries).map { name, entry in
+            {
+                let answer = await entry()
+                let elapsed = String(format: "%.1f", Date().timeIntervalSince(raceStart))
+                switch answer {
+                case .found(_, let quality): PlaybackDiagnostics.note("  \(name) found \(quality?.rawValue ?? "?") at \(elapsed)s")
+                case .failed(let reason, _): PlaybackDiagnostics.note("  \(name) failed at \(elapsed)s: \(reason)")
+                }
+                return answer
+            }
+        }
+        struct RaceOutcome: Sendable {
+            let winner: Int?
+            let answers: [QualityRace.Answer<Candidate>?]
+        }
+        let raceTask: Task<RaceOutcome, Never>? = entries.isEmpty ? nil : Task {
+            let outcome = await QualityRace.run(
+                timed, goal: goal, deadline: deadline,
+                catchUp: otherPlatformCount > 0 ? (otherPlatformCount, catchUp) : nil, isSlow: { $0.isSlow })
+            return RaceOutcome(winner: outcome.winner, answers: outcome.answers)
+        }
+
+        var answered = known
+        if let officialTask {
+            answered = await withTaskCancellationHandler {
+                await officialTask.value
+            } onCancel: {
+                officialTask.cancel()
+            }
+        }
+        if Task.isCancelled {
+            raceTask?.cancel()
+            return Resolution(failure: PlaybackFailure(platform: platformName(track),
+                                                       reason: PlaybackFailure.describe(CancellationError())))
         }
         let official = answered ?? Official()
         let officialURL = official.data?.url.flatMap { track.playbackURL($0) }
@@ -337,48 +466,15 @@ enum PlaybackSourceResolver {
 
         // If the track's own platform already satisfies the expected quality tier
         // (having already checked its own spatial mix when preferSpatialAudio is on),
-        // play it immediately without querying other platforms or custom sources.
+        // play it immediately; the race running beside it is called off.
         if officialFullStream && (goal.meets(officialQuality) || goal.meetsTier(officialQuality)) {
+            raceTask?.cancel()
             PlaybackDiagnostics.note("  race winner=official (own platform satisfied goal)")
             return Resolution(url: officialURL, data: official.data, attemptedSources: [],
                               failure: failure, official: answered)
         }
 
-        // Step 2: Own platform failed, was trial-only, or fell short of the goal.
-        // Race other enabled platforms and (unless excluded) custom sources.
-        let others = await AudioSourceResolver.platformCandidates(query, excluding: excluded, purpose: purpose)
-        let otherEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = others.map { source in
-            {
-                switch await AudioSourceResolver.attempt(source, query: query, quality: wanted,
-                                                         timeout: AudioSourceResolver.timeout(for: source.id)) {
-                case .found(let stream): return .found(.other(source.id, stream), stream.quality)
-                case .failed(let reason): return .failed(reason, nil)
-                }
-            }
-        }
-        let window = officialFullStream
-            ? catchUp
-            : (goal.spatial ? QualityRace.spatialWindow : QualityRace.window)
-        let deadline = QualityRace.Deadline(after: window)
-        // The custom sources race their scripts and platforms a tier at a
-        // time (`CustomAudioSource`) and answer as one entry here.
-        let custom = CustomAudioSource()
-        let usesCustom = excluded.contains(.custom) ? false : await custom.isAvailable()
-        let customEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = usesCustom ? [{
-            do {
-                let stream = try await AudioSourceResolver.withTimeout(AudioSourceResolver.importedTimeout) {
-                    try await custom.resolve(query, goal: goal, store: .shared, within: deadline)
-                }
-                guard let stream else { return .failed(AudioSourceMiss.noMatch.localizedDescription, nil) }
-                return .found(.other(.custom, stream), stream.quality)
-            } catch {
-                return .failed(PlaybackFailure.describe(error), nil)
-            }
-        }] : []
-
-        let otherPlatformCount = others.count
-        let entries = otherEntries + customEntries
-        guard !entries.isEmpty else {
+        guard let raceTask else {
             if officialFullStream || officialURL != nil {
                 return Resolution(url: officialURL, data: official.data, attemptedSources: [],
                                   failure: failure, official: answered)
@@ -386,22 +482,15 @@ enum PlaybackSourceResolver {
             return Resolution(failure: asksOwn ? failure : noSourceFailure, official: answered)
         }
 
-        let ids: [AudioSourceID] = others.map(\.id) + (usesCustom ? [.custom] : [])
-        let names = ids.map(\.rawValue)
-        let timed: [@Sendable () async -> QualityRace.Answer<Candidate>] = zip(names, entries).map { name, entry in
-            {
-                let answer = await entry()
-                let elapsed = String(format: "%.1f", Date().timeIntervalSince(raceStart))
-                switch answer {
-                case .found(_, let quality): PlaybackDiagnostics.note("  \(name) found \(quality?.rawValue ?? "?") at \(elapsed)s")
-                case .failed(let reason, _): PlaybackDiagnostics.note("  \(name) failed at \(elapsed)s: \(reason)")
-                }
-                return answer
-            }
+        if officialFullStream {
+            deadline.pull(to: ContinuousClock.now + .seconds(catchUp))
         }
-        let (winner, answers) = await QualityRace.run(
-            timed, goal: goal, deadline: deadline,
-            catchUp: otherPlatformCount > 0 ? (otherPlatformCount, catchUp) : nil, isSlow: { $0.isSlow })
+        let outcome = await withTaskCancellationHandler {
+            await raceTask.value
+        } onCancel: {
+            raceTask.cancel()
+        }
+        let (winner, answers) = (outcome.winner, outcome.answers)
         PlaybackDiagnostics.note("  race winner=\(winner.map { names[$0] } ?? "none") unanswered=\(answers.indices.filter { answers[$0] == nil }.map { names[$0] })")
 
         // Only sources that failed, and the one that plays, count as tried: a

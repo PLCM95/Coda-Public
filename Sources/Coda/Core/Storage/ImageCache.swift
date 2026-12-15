@@ -33,7 +33,7 @@ actor ImageCache {
     }
     private var inflight: [String: Request] = [:]
 
-    init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
+    init(directory: URL = CodaPaths.imageCache, session: URLSession = ImageCache.makeSession(),
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
          now: @escaping @Sendable () -> Date = { Date() },
          offlineArtwork: @escaping @Sendable (URL) async -> Data? = { await ImageCache.loadOfflineArtwork(for: $0) }) {
@@ -49,8 +49,8 @@ actor ImageCache {
         memory.countLimit = 2_000
         memory.totalCostLimit = 192 * 1024 * 1024
         #else
-        memory.countLimit = 300
-        memory.totalCostLimit = 64 * 1024 * 1024
+        memory.countLimit = 600
+        memory.totalCostLimit = 96 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
@@ -122,6 +122,34 @@ actor ImageCache {
         if inflight[key]?.generation == requestGeneration { inflight[key] = nil }
         // Smaller fallbacks must not prevent a later resolution upgrade.
         return result
+    }
+
+    /// Covers arrive in bursts (a playlist grid asks for dozens at once),
+    /// so images get their own session instead of queueing behind the
+    /// shared one's six connections per host. The two-tier cache above is
+    /// the cache; URLCache stays off so stale entries never shadow it.
+    static func makeSession() -> URLSession {
+        let configuration = URLSessionConfiguration.default
+        configuration.httpMaximumConnectionsPerHost = 12
+        configuration.timeoutIntervalForRequest = 15
+        configuration.urlCache = nil
+        configuration.waitsForConnectivity = false
+        return URLSession(configuration: configuration)
+    }
+
+    /// Warms memory and disk for covers a page is about to show, without
+    /// binding the work to any view's lifetime. At most six loads run side
+    /// by side; the in-flight coalescing in `image(for:)` makes repeats
+    /// and overlaps with visible rows free.
+    nonisolated func prefetch(urls: [URL]) {
+        let unique = Array(Set(urls))
+        guard !unique.isEmpty else { return }
+        Task(priority: .utility) { [self] in
+            for wave in stride(from: 0, to: unique.count, by: 6)
+                .map({ Array(unique.dropFirst($0).prefix(6)) }) {
+                await fanOut(wave) { url in _ = await self.image(for: url) }
+            }
+        }
     }
 
     /// The source cover is cached as usual; only the composed heart variant

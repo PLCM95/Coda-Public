@@ -157,6 +157,9 @@ final class PluginRuntime: @unchecked Sendable {
         configuration.httpCookieAcceptPolicy = .never
         configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = 20
+        // Playlist pages and source races now fetch in parallel; the
+        // default six connections per host would queue them.
+        configuration.httpMaximumConnectionsPerHost = 10
         configuration.timeoutIntervalForResource = Self.uploadTimeout
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
         session = URLSession(configuration: configuration)

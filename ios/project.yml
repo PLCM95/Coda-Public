@@ -34,6 +34,8 @@ targets:
     dependencies:
       - package: Coda
         product: CodaCore
+      - target: CodaLiveActivity
+        embed: true
     settings:
       base:
         # CODE_SIGN_ENTITLEMENTS is deliberately NOT set here. Target-level build
@@ -46,6 +48,15 @@ targets:
           DEVELOPMENT_TEAM: 9ZGVJ862WJ
         Release:
           DEVELOPMENT_TEAM: M2DXV97G43
+  CodaLiveActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: CodaLiveActivity
+      - path: ../Sources/Coda/Core/Player/LyricActivityAttributes.swift
+    configFiles:
+      Debug: CodaLiveActivity/Config.xcconfig
+      Release: CodaLiveActivity/Config.xcconfig
   CodaIOSCoreTests:
     type: bundle.unit-test
     platform: iOS

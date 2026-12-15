@@ -151,35 +151,87 @@ final class PlaylistContent: ObservableObject {
         isLoadingMore = true
         let loadedIDs = Set(tracks.map(\.id))
         let remaining = detail.trackIds.map(\.id).filter { !loadedIDs.contains($0) && !reducedRecommendationIDs.contains($0) }
+        let chunks = stride(from: 0, to: remaining.count, by: 500)
+            .map { Array(remaining.dropFirst($0).prefix(500)) }
+        guard !chunks.isEmpty else { return }
         var unsavedPages = false
-        do {
-            for chunk in stride(from: 0, to: remaining.count, by: 500)
-                .map({ Array(remaining.dropFirst($0).prefix(500)) }) {
-                guard await current(generation, scope: scope, token: token, background: background) else {
-                    if unsavedPages { await save(scope: scope, token: token) }
-                    return
+
+        // Hydrate up to three 500-track pages side by side instead of one
+        // round trip after another; each page publishes as it lands. The
+        // first failure cancels the rest and follows the old error path,
+        // with pages already published saved first. A superseded load
+        // (newer generation, scope change, cancellation) stops the same
+        // way the serial loop did: save what landed, then return quietly.
+        struct Outcome {
+            let index: Int
+            let result: Result<SongDetailPage, Error>
+        }
+        var continuation: AsyncStream<Outcome>.Continuation!
+        let stream = AsyncStream<Outcome> { continuation = $0 }
+        let sink = continuation
+        var tasks: [Int: Task<Void, Never>] = [:]
+        var nextToSpawn = 0
+        func spawnNext() {
+            guard nextToSpawn < chunks.count else { return }
+            let index = nextToSpawn
+            nextToSpawn += 1
+            let chunk = chunks[index]
+            tasks[index] = Task {
+                do {
+                    sink.yield(Outcome(index: index, result: .success(try await tracksLoader(chunk))))
+                } catch {
+                    sink.yield(Outcome(index: index, result: .failure(error)))
                 }
-                let response = try await tracksLoader(chunk)
-                guard await current(generation, scope: scope, token: token, background: background) else {
-                    if unsavedPages { await save(scope: scope, token: token) }
-                    return
+            }
+        }
+        func cancelRemaining() {
+            tasks.values.forEach { $0.cancel() }
+            tasks.removeAll()
+            sink.finish()
+        }
+
+        guard await current(generation, scope: scope, token: token, background: background) else { return }
+        for _ in 0..<min(3, chunks.count) { spawnNext() }
+        var finished = 0
+        var firstError: Error?
+        var superseded = false
+        await withTaskCancellationHandler {
+            for await outcome in stream {
+                tasks[outcome.index] = nil
+                finished += 1
+                switch outcome.result {
+                case .failure(let error):
+                    firstError = error
+                case .success(let response):
+                    guard await current(generation, scope: scope, token: token, background: background) else {
+                        superseded = true
+                        break
+                    }
+                    var known = Dictionary<Int, Track>(minimumCapacity: tracks.count + response.songs.count)
+                    for song in tracks { known[song.id] = song }
+                    for song in response.songs { known[song.id] = song }
+                    tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
+                        .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
+                    merge(privileges: response.privileges)
+                    unsavedPages = true
+                    guard await current(generation, scope: scope, token: token, background: background) else {
+                        superseded = true
+                        break
+                    }
+                    spawnNext()
                 }
-                var known = Dictionary<Int, Track>(minimumCapacity: tracks.count + response.songs.count)
-                for song in tracks { known[song.id] = song }
-                for song in response.songs { known[song.id] = song }
-                tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
-                    .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
-                merge(privileges: response.privileges)
-                unsavedPages = true
+                if firstError != nil || superseded || finished == chunks.count { break }
             }
-            if unsavedPages {
-                await save(scope: scope, token: token)
-            }
-        } catch {
-            if unsavedPages {
-                await save(scope: scope, token: token)
-            }
-            throw error
+        } onCancel: {
+            sink.finish()
+        }
+        cancelRemaining()
+        if let firstError {
+            if unsavedPages { await save(scope: scope, token: token) }
+            throw firstError
+        }
+        if unsavedPages {
+            await save(scope: scope, token: token)
         }
     }
 
