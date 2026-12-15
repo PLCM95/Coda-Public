@@ -20,6 +20,13 @@ final class NowPlayingManager {
     private var info: [String: Any] = [:]
     private var elapsedAnchor: (elapsed: TimeInterval, rate: Double, uptime: TimeInterval)?
     private var lastRate: Double = 1.0
+    #if os(iOS)
+    private var lyricBoundaryTimer: DispatchSourceTimer?
+    /// How far ahead of a line boundary the lock-screen line flips, to
+    /// absorb background timer coalescing and the system's now-playing
+    /// refresh latency (together ~0.5-2s, a full line at typical pace).
+    private static let lyricEarlyBias: TimeInterval = 0.35
+    #endif
 
     private init() {}
 
@@ -211,6 +218,13 @@ final class NowPlayingManager {
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
         lastRate = rate
+        #if os(iOS)
+        if rate <= 0 {
+            cancelLyricBoundaryTimer()
+        } else if lyricBoundaryTimer == nil {
+            scheduleLyricBoundary()
+        }
+        #endif
         let now = ProcessInfo.processInfo.systemUptime
         if let anchor = elapsedAnchor, anchor.rate == rate {
             let projected = anchor.elapsed + max(0, now - anchor.uptime) * anchor.rate
@@ -231,31 +245,61 @@ final class NowPlayingManager {
     /// artwork and duration survive, and re-anchors the elapsed time so
     /// the lock-screen progress bar does not jump between the throttled
     /// elapsed updates.
-    private func applyLyricPresentation() {
+    private func applyLyricPresentation(lookahead: TimeInterval = 0) {
         guard let player, let track = player.currentTrack, !info.isEmpty else { return }
         let title: String
         let artist: String
-        if SettingsManager.shared.lockScreenLyrics, let line = player.currentLyricLineText {
+        if SettingsManager.shared.lockScreenLyrics, let line = player.lyricLineText(lookahead: lookahead) {
             title = line
             artist = "\(track.name) - \(track.artistNames)"
         } else {
             title = track.name
             artist = track.artistNames
         }
-        guard info[MPMediaItemPropertyTitle] as? String != title
-                || info[MPMediaItemPropertyArtist] as? String != artist else { return }
-        info[MPMediaItemPropertyTitle] = title
-        info[MPMediaItemPropertyArtist] = artist
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.progress
-        info[MPNowPlayingInfoPropertyPlaybackRate] = lastRate
-        elapsedAnchor = (player.progress, lastRate, ProcessInfo.processInfo.systemUptime)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        if info[MPMediaItemPropertyTitle] as? String != title
+            || info[MPMediaItemPropertyArtist] as? String != artist {
+            info[MPMediaItemPropertyTitle] = title
+            info[MPMediaItemPropertyArtist] = artist
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.progress
+            info[MPNowPlayingInfoPropertyPlaybackRate] = lastRate
+            elapsedAnchor = (player.progress, lastRate, ProcessInfo.processInfo.systemUptime)
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
+        scheduleLyricBoundary()
+    }
+
+    /// Arms a one-shot timer for the next lyric boundary (minus the
+    /// early bias). The cursor's own transition task and the 500ms
+    /// background sampler are both subject to iOS timer coalescing, so
+    /// relying on `activeIndex` publishes alone leaves the lock screen
+    /// a line behind; a leeway-0 dispatch timer on a utility queue
+    /// lands the flip on the boundary instead.
+    private func scheduleLyricBoundary() {
+        cancelLyricBoundaryTimer()
+        guard SettingsManager.shared.lockScreenLyrics, lastRate > 0,
+              let player, player.currentTrack != nil,
+              let delay = player.lyricsCursor.nextFocusDelay() else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + max(0.05, delay - Self.lyricEarlyBias), leeway: .nanoseconds(0))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor in self?.applyLyricPresentation(lookahead: Self.lyricEarlyBias) }
+        }
+        lyricBoundaryTimer = timer
+        timer.resume()
+    }
+
+    private func cancelLyricBoundaryTimer() {
+        lyricBoundaryTimer?.cancel()
+        lyricBoundaryTimer = nil
     }
     #endif
 
     func clear() {
         artworkTask?.cancel()
         artworkTask = nil
+        #if os(iOS)
+        cancelLyricBoundaryTimer()
+        #endif
         #if os(iOS)
         animatedArtworkTask?.cancel()
         animatedArtworkTask = nil

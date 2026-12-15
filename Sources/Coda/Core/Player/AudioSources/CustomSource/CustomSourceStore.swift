@@ -281,8 +281,7 @@ final class CustomSourceStore: ObservableObject {
         guard let source = sources.first(where: { $0.id == id }) else { throw LXScriptRuntime.RuntimeError.notLoaded }
         if runtimes[id] != nil { return source.capabilities ?? [:] }
 
-        let runtime = LXScriptRuntime(name: source.name)
-        runtime.onUpdateNotice = { [weak self] notice in
+        let runtime = LXScriptRuntime(name: source.name) { [weak self] notice in
             Task { @MainActor in self?.updateNotices[id] = notice }
         }
         statuses[id] = .loading

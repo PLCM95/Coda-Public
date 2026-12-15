@@ -39,6 +39,23 @@ final class LyricsCursor: ObservableObject {
         return (lyricTime - (playbackTime + advanceTime)) / rate
     }
 
+    /// Seconds until the highlighted line next changes, for schedulers
+    /// outside the cursor (the lock-screen presentation), or nil when
+    /// paused or no further boundary exists.
+    func nextFocusDelay() -> TimeInterval? {
+        nextTransitionDelay()
+    }
+
+    /// The highlighted line index as it will be `lookahead` seconds from
+    /// now, for presentations that must absorb delivery latency (the
+    /// lock screen, where background timer delivery and the system's
+    /// now-playing refresh both lag the boundary).
+    func highlightedIndex(lookahead: TimeInterval) -> Int? {
+        let position = LyricPlaybackTimeline.position(
+            at: playbackTime + lookahead + advanceTime, in: lines)
+        return position.highlightedLyricID.flatMap { indicesByID[$0] }
+    }
+
     func synchronize(lyrics: ParsedLyrics?, revision: UInt? = nil, at time: TimeInterval, playing: Bool,
                      rate: Double = 1, duration: TimeInterval = 0,
                      advanceTime: TimeInterval = 0, timeOffset: TimeInterval = 0, sampledAt date: Date = Date()) {

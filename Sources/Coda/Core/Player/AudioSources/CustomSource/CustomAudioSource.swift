@@ -251,10 +251,16 @@ struct CustomAudioSource: AudioSource {
     /// serve, answers no round.
     private static func prepare(_ states: [EntryState], goal: QualityRace.Goal, store: CustomSourceStore) async {
         let scripts = Array(Set(states.map(\.entry.scriptID)))
-        let loadedList = await fanOutCollect(scripts) { id -> (String, Result<(LXScriptRuntime, LXScriptRuntime.Capabilities), Error>) in
-            do { return (id, .success(try await store.runtime(for: id))) } catch { return (id, .failure(error)) }
+        // Load one script at a time: there are only a handful, loads are
+        // cached after the first resolve, and the parallel fan-out that
+        // fed a Dictionary(uniqueKeysWithValues:) merge is where the
+        // corrupted-String crashes surfaced. Sequential awaits keep this
+        // path free of task-result delivery and bulk dictionary merges.
+        var loaded: [String: Result<(LXScriptRuntime, LXScriptRuntime.Capabilities), Error>] = [:]
+        for id in scripts {
+            do { loaded[id] = .success(try await store.runtime(for: id)) }
+            catch { loaded[id] = .failure(error) }
         }
-        let loaded: [String: Result<(LXScriptRuntime, LXScriptRuntime.Capabilities), Error>] = Dictionary(uniqueKeysWithValues: loadedList)
         for state in states {
             switch loaded[state.entry.scriptID] {
             case .success(let (runtime, capabilities))?:
@@ -366,9 +372,45 @@ struct CustomAudioSource: AudioSource {
     /// `CustomSourceResults` for every later reader; a request already sent
     /// still finishes and is recorded when the caller stops waiting, since
     /// the service counted it either way.
+    private struct AskKey: Hashable {
+        let song: String
+        let sourceID: String
+        let platform: String
+        let token: String
+    }
+
+    @MainActor private static var inFlightAsks: [AskKey: (token: UUID, task: Task<CustomSourceResults.Found, Error>)] = [:]
+
     static func ask(_ pin: CustomSourcePin, info: [String: Any], runtime: LXScriptRuntime,
                     query: AudioSourceQuery) async throws -> CustomSourceResults.Found {
         let durationMS = query.durationMS
+        let key = AskKey(song: CustomSourceResults.song(query), sourceID: pin.sourceID,
+                         platform: pin.platform, token: pin.token)
+        // Overlapping resolves (a timed-out playback attempt still running
+        // while prefetch or a probe asks the same pin) share one request:
+        // the service counted it once, and concurrent duplicate JS calls
+        // only multiply load in the crash window. The shared task is
+        // never cancelled by a waiter stopping (waitDetached).
+        let request: Task<CustomSourceResults.Found, Error> = await MainActor.run {
+            if let existing = Self.inFlightAsks[key] { return existing.task }
+            let token = UUID()
+            let task = Task<CustomSourceResults.Found, Error> {
+                defer {
+                    Task { @MainActor in
+                        if Self.inFlightAsks[key]?.token == token { Self.inFlightAsks[key] = nil }
+                    }
+                }
+                return try await Self.performAsk(pin, info: info, runtime: runtime,
+                                                 query: query, durationMS: durationMS)
+            }
+            Self.inFlightAsks[key] = (token, task)
+            return task
+        }
+        return try await waitDetached(request)
+    }
+
+    private static func performAsk(_ pin: CustomSourcePin, info: [String: Any], runtime: LXScriptRuntime,
+                                   query: AudioSourceQuery, durationMS: Int) async throws -> CustomSourceResults.Found {
         let request = Task<CustomSourceResults.Found, Error> {
             let clock = ContinuousClock()
             let start = clock.now
@@ -394,7 +436,7 @@ struct CustomAudioSource: AudioSource {
                 throw error
             }
         }
-        return try await waitDetached(request)
+        return try await request.value
     }
 
     /// The task's value, or `CancellationError` as soon as the caller is

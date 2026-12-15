@@ -265,8 +265,18 @@ final class PlayerService: ObservableObject {
     /// screen, mini player). Nil when there is nothing to show: no lyrics,
     /// an instrumental track, or before the first line starts.
     var currentLyricLineText: String? {
+        lyricLineText(lookahead: 0)
+    }
+
+    /// The lyric line for system presentations (lock screen, Control
+    /// Center). `lookahead` projects the highlight slightly into the
+    /// future so the line lands on time despite background delivery
+    /// latency; 0 is the line highlighted right now.
+    func lyricLineText(lookahead: TimeInterval) -> String? {
         guard let lyrics, !lyrics.isEmpty, !lyrics.isInstrumental,
-              let index = lyricsCursor.activeIndex,
+              let index = lookahead > 0
+                ? lyricsCursor.highlightedIndex(lookahead: lookahead)
+                : lyricsCursor.activeIndex,
               lyrics.lines.indices.contains(index) else { return nil }
         let text = lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text

@@ -47,7 +47,7 @@ final class LXScriptRuntime: @unchecked Sendable {
     private static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
     let name: String
-    var onUpdateNotice: (@Sendable (UpdateNotice) -> Void)?
+    let onUpdateNotice: (@Sendable (UpdateNotice) -> Void)?
 
     private let queue = DispatchQueue(label: "wow.caicai.coda.custom-source")
     private let session: URLSession
@@ -58,8 +58,9 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var tasks: [String: URLSessionTask] = [:]
     private var isClosed = false
 
-    init(name: String) {
+    init(name: String, onUpdateNotice: (@Sendable (UpdateNotice) -> Void)? = nil) {
         self.name = name
+        self.onUpdateNotice = onUpdateNotice
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false

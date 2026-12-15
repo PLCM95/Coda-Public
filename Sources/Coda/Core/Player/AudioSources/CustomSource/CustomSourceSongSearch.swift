@@ -42,11 +42,14 @@ actor CustomSourceSongSearch {
             }
             entries[key] = (now.addingTimeInterval(Self.lifetime), task)
         }
+        let myExpiry = entries[key]?.expiry
         do {
             return try await task.value
         } catch {
             // Errors are transient; only a definite answer is remembered.
-            entries[key] = nil
+            // Evict only our own entry: a newer search may already have
+            // replaced it while this one was failing.
+            if entries[key]?.expiry == myExpiry { entries[key] = nil }
             throw error
         }
     }
