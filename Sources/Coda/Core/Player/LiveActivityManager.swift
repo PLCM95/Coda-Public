@@ -52,6 +52,9 @@ final class LiveActivityManager: ObservableObject {
     private var isPlaying = false
     private var track: Track?
     private var enabled = true
+    /// The user swiped the activity away: respect it and do not
+    /// re-request until the next play transition or foreground return.
+    private var userDismissed = false
 
     #if os(iOS)
     /// Type-erased `PlaybackActivityController` (iOS 16.1+), created lazily.
@@ -80,6 +83,9 @@ final class LiveActivityManager: ObservableObject {
             .sink { [weak self] playing in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    if playing, !self.isPlaying {
+                        self.userDismissed = false
+                    }
                     self.isPlaying = playing
                     self.refresh()
                 }
@@ -168,7 +174,11 @@ final class LiveActivityManager: ObservableObject {
         // from the foreground).
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.userDismissed = false
+                    self.refresh()
+                }
             }
             .store(in: &cancellables)
 
@@ -176,22 +186,33 @@ final class LiveActivityManager: ObservableObject {
         // instead of stacking a second one beside it.
         if #available(iOS 16.2, *) {
             activityController().adoptExisting()
-            // If the system ends the activity behind our back (update
-            // budget, relevance churn), rebuild it instead of leaving a
-            // dead ticket.
-            activityController().onUnexpectedEnd = { [weak self] in
+            // If the system ends the activity behind our back while
+            // playing (update budget, relevance churn), rebuild it.
+            // A user swipe-dismiss is the opposite: never fight it.
+            activityController().onSystemEnded = { [weak self] in
                 MainActor.assumeIsolated { self?.refresh() }
             }
+            activityController().onUserDismissed = { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.userDismissed = true
+                    self.statusText = "已手动关闭"
+                }
+            }
         }
-        // Slow keep-alive: re-apply every ten minutes so a long track or
-        // a system-side drop never leaves the island empty for long. The
-        // cadence stays far inside the background update budget.
+        // Slow keep-alive: while playing, re-apply every ten minutes so
+        // a long track or a system-side drop never leaves the island
+        // empty for long. It must never renew a paused ticket — pause
+        // ends the activity immediately, like other music apps.
         keepAliveTask?.cancel()
         keepAliveTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 600_000_000_000)
                 guard !Task.isCancelled else { return }
-                await MainActor.run { self?.refresh() }
+                await MainActor.run {
+                    guard let self, self.isPlaying else { return }
+                    self.refresh()
+                }
             }
         }
         refresh()
@@ -208,6 +229,17 @@ final class LiveActivityManager: ObservableObject {
         guard enabled, let player, let track else {
             controller.end()
             statusText = "未启动"
+            return
+        }
+        // Pause ends the ticket immediately — no paused island or lock
+        // screen card lingering and preempting other activities.
+        guard isPlaying else {
+            controller.end()
+            statusText = "已暂停"
+            return
+        }
+        guard !userDismissed else {
+            statusText = "已手动关闭"
             return
         }
         let duration = player.duration
@@ -233,6 +265,12 @@ final class LiveActivityManager: ObservableObject {
             statusText = "运行中"
         } catch PlaybackActivityController.ApplyError.activitiesDisabled {
             statusText = "系统已关闭实时活动"
+        } catch PlaybackActivityController.ApplyError.backgroundStart {
+            // Resumed from the lock screen after a pause ended the
+            // ticket: a new activity can only be requested from the
+            // foreground, so wait for the next foreground return
+            // instead of reporting a failure.
+            statusText = "待打开应用恢复"
         } catch {
             statusText = "启动失败：\(error.localizedDescription)"
         }
@@ -285,11 +323,10 @@ final class LiveActivityManager: ObservableObject {
         return AudioQualityOption(quality: quality, title: "").badgeText
     }
 
-    /// Playing: the track's end plus a minute of grace, capped at the
-    /// system's eight-hour activity limit. Paused: half an hour, so a
-    /// forgotten pause does not leave a stale ticket on the lock screen.
+    /// The track's end plus a minute of grace, capped at the system's
+    /// eight-hour activity limit. Only called while playing; pause ends
+    /// the activity instead of parking it with a stale date.
     private func staleDate(from now: Date, duration: TimeInterval, position: TimeInterval) -> Date {
-        guard isPlaying else { return now.addingTimeInterval(1800) }
         let remaining = duration > 0 ? max(duration - position, 0) : 0
         return now.addingTimeInterval(min(remaining + 60, 8 * 3600))
     }
@@ -315,10 +352,15 @@ final class LiveActivityManager: ObservableObject {
 private final class PlaybackActivityController {
     enum ApplyError: Error {
         case activitiesDisabled
+        /// No activity exists and the app is backgrounded, so a new
+        /// one cannot be requested yet.
+        case backgroundStart
     }
 
     /// Called when the system ends the activity without us asking.
-    var onUnexpectedEnd: (() -> Void)?
+    var onSystemEnded: (() -> Void)?
+    /// Called when the user swipes the activity away.
+    var onUserDismissed: (() -> Void)?
 
     private var activity: Activity<PlaybackActivityAttributes>?
     private var stateTask: Task<Void, Never>?
@@ -328,6 +370,11 @@ private final class PlaybackActivityController {
     private var artworkCache: [Int: Data] = [:]
     private var artworkTask: Task<Void, Never>?
     private var artworkTrackID: Int?
+    /// Activities we asked the system to end whose removal has not
+    /// completed yet. A pause followed by a quick resume must not
+    /// re-adopt one of these — the pending end would kill the ticket
+    /// the resume just revived.
+    private var endingActivityIDs: Set<String> = []
 
     func artwork(for trackID: Int) -> Data? {
         artworkCache[trackID]
@@ -351,7 +398,11 @@ private final class PlaybackActivityController {
                         self.appliedState = nil
                         self.appliedStaleDate = nil
                         self.appliedTrackID = nil
-                        self.onUnexpectedEnd?()
+                        if state == .dismissed {
+                            self.onUserDismissed?()
+                        } else {
+                            self.onSystemEnded?()
+                        }
                     }
                     return
                 }
