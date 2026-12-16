@@ -1691,75 +1691,57 @@ private struct PlayerChromeTopOverlay: ViewModifier {
     }
 }
 
-/// Holds off auto-lock only while the setting is on, the player is shown
-/// and this scene is active. This modifier never touches the app-wide
-/// idle-timer flag itself; it reports what it wants to
-/// `ScreenAwakeCoordinator`, the flag's single owner.
+/// Holds off auto-lock only while the setting is on, the player (cover or
+/// lyrics panel — both live inside the presented Now Playing page) is shown
+/// and this scene is active. Exiting the player, disabling the setting or
+/// backgrounding restores the system auto-lock behaviour.
 ///
-/// Reporting is level-triggered: every input change re-reports the value
-/// recomputed from all current inputs. The previous version wrote the
-/// flag from `onChange(of: awake)` alone, so a single missed delivery —
-/// scene-phase updates are not guaranteed to reach a view while its scene
-/// is backgrounding, and this process stays alive for background audio —
-/// left `isIdleTimerDisabled` stuck on app-wide, and no later change
-/// could clear it because the derived `awake` never flipped again
-/// (closing the player or returning to a non-player page kept it
-/// `false` → `false`). Now any later input change, appearance or
-/// foreground return re-reports and the coordinator re-applies.
+/// Reporting is level-triggered through `task(id:)`: it runs on first
+/// appearance and again whenever the recomputed `awake` flips, always
+/// reporting the value derived from all current inputs. There is no
+/// `onDisappear` withdrawal and no per-window owner entry — the previous
+/// version removed its coordinator entry from `onDisappear`, which fires
+/// for the covered root when the player presents, after the
+/// `nowPlayingVisible` change had already reported `true`; nothing
+/// re-reported afterwards, so the screen never stayed awake.
 private struct ScreenAwake: ViewModifier {
     let enabled: Bool
     let nowPlayingVisible: Bool
     @Environment(\.scenePhase) private var scenePhase
-    /// One entry per window, so several scenes (iPad) cannot clear each
-    /// other's request, and a disappearing window removes only its own.
-    @State private var ownerID = UUID()
 
     private var awake: Bool { enabled && nowPlayingVisible && scenePhase == .active }
 
     func body(content: Content) -> some View {
         content
-            .onAppear { report() }
-            .onDisappear { withdraw() }
-            .onChange(of: enabled) { _ in report() }
-            .onChange(of: nowPlayingVisible) { _ in report() }
-            .onChange(of: scenePhase) { _ in report() }
+            .task(id: awake) { report() }
             // Foreground return re-reports from current inputs even if a
-            // change landed while the scene was backgrounded and its
-            // `onChange` was never delivered.
+            // change landed while the scene was backgrounded.
             .onReceive(NotificationCenter.default.publisher(
                 for: UIApplication.didBecomeActiveNotification)) { _ in report() }
     }
 
     private func report() {
-        let ownerID = ownerID
         let awake = awake
         MainActor.assumeIsolated {
-            ScreenAwakeCoordinator.shared.update(ownerID, wantsAwake: awake)
-        }
-    }
-
-    private func withdraw() {
-        let ownerID = ownerID
-        MainActor.assumeIsolated {
-            ScreenAwakeCoordinator.shared.remove(ownerID)
+            ScreenAwakeCoordinator.shared.update(wantsAwake: awake)
         }
     }
 }
 
-/// Single owner of `UIApplication.isIdleTimerDisabled`. Windows report
-/// whether they want the screen held awake; the flag is on only while at
-/// least one window wants it and the app itself is active.
-///
-/// The app-active half is driven by UIKit notifications, not SwiftUI's
-/// scene phase, as a belt-and-braces path: resigning active or entering
-/// the background restores the idle timer immediately, even if no view
-/// ever receives the scene-phase change. Applying is idempotent, so
-/// duplicate reports and notifications are harmless.
+/// Single owner of `UIApplication.isIdleTimerDisabled`. The flag is on only
+/// while the player wants it and the app itself is active. The app-active
+/// half is driven by UIKit notifications, not SwiftUI's scene phase:
+/// resigning active or entering the background restores the idle timer
+/// immediately, even if no view receives the scene-phase change (this
+/// process stays alive for background audio). Applying is idempotent, so
+/// duplicate reports and notifications are harmless, and because every
+/// report recomputes from current inputs there is no edge-triggered state
+/// that can stick on or off.
 @MainActor
 private final class ScreenAwakeCoordinator {
     static let shared = ScreenAwakeCoordinator()
 
-    private var wantsAwakeByOwner: [UUID: Bool] = [:]
+    private var wantsAwake = false
     private var appIsActive: Bool
     private var observers: [NSObjectProtocol] = []
 
@@ -1782,13 +1764,8 @@ private final class ScreenAwakeCoordinator {
         ]
     }
 
-    func update(_ owner: UUID, wantsAwake: Bool) {
-        wantsAwakeByOwner[owner] = wantsAwake
-        apply()
-    }
-
-    func remove(_ owner: UUID) {
-        wantsAwakeByOwner[owner] = nil
+    func update(wantsAwake: Bool) {
+        self.wantsAwake = wantsAwake
         apply()
     }
 
@@ -1798,7 +1775,7 @@ private final class ScreenAwakeCoordinator {
     }
 
     private func apply() {
-        let awake = appIsActive && wantsAwakeByOwner.values.contains(true)
+        let awake = appIsActive && wantsAwake
         if UIApplication.shared.isIdleTimerDisabled != awake {
             UIApplication.shared.isIdleTimerDisabled = awake
         }
