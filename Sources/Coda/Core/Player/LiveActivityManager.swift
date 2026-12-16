@@ -70,6 +70,14 @@ final class LiveActivityManager: ObservableObject {
     /// Ends the activity 3 s after a pause unless playback resumes —
     /// absorbs buffering/track-transition flicker of `isPlaying`.
     private var pauseEndTask: Task<Void, Never>?
+    #if os(iOS)
+    /// Keeps the process alive across the pause debounce. Pausing stops
+    /// background audio, so without an assertion iOS suspends the app
+    /// before the 3 s timer fires and the activity never ends (the
+    /// lock-screen pause case). Released when the end lands or the
+    /// debounce is cancelled by a resume.
+    private var pauseBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    #endif
     // Latest payloads, so every refresh works from settled values.
     private var isPlaying = false
     private var track: Track?
@@ -236,6 +244,7 @@ final class LiveActivityManager: ObservableObject {
         guard enabled, let player, let track else {
             pauseEndTask?.cancel()
             pauseEndTask = nil
+            endPauseBackgroundTask()
             controller.end()
             statusText = "未启动"
             return
@@ -243,6 +252,7 @@ final class LiveActivityManager: ObservableObject {
         guard !userDismissed else {
             pauseEndTask?.cancel()
             pauseEndTask = nil
+            endPauseBackgroundTask()
             statusText = "已手动关闭"
             return
         }
@@ -253,6 +263,7 @@ final class LiveActivityManager: ObservableObject {
         guard isPlaying else {
             statusText = "已暂停"
             if pauseEndTask == nil {
+                beginPauseBackgroundTask()
                 pauseEndTask = Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     guard !Task.isCancelled else { return }
@@ -261,11 +272,19 @@ final class LiveActivityManager: ObservableObject {
                         self.pauseEndTask = nil
                         guard !self.isPlaying, self.enabled,
                               self.track != nil, !self.userDismissed else {
+                            self.endPauseBackgroundTask()
                             self.refresh()
                             return
                         }
-                        self.activityController().end()
                         self.statusText = "已暂停"
+                        // Release the assertion only once the async
+                        // end has actually landed: end() spawns a
+                        // task, and dropping the assertion first
+                        // would let iOS suspend us mid-IPC — the
+                        // exact race this assertion exists to close.
+                        self.activityController().end { [weak self] in
+                            self?.endPauseBackgroundTask()
+                        }
                     }
                 }
             }
@@ -273,6 +292,7 @@ final class LiveActivityManager: ObservableObject {
         }
         pauseEndTask?.cancel()
         pauseEndTask = nil
+        endPauseBackgroundTask()
         let duration = player.duration
         let position = player.livePlaybackTime
         let fraction = duration > 0 ? min(max(position / duration, 0), 1) : 0
@@ -305,6 +325,33 @@ final class LiveActivityManager: ObservableObject {
         } catch {
             statusText = "启动失败：\(error.localizedDescription)"
         }
+    }
+
+    private func beginPauseBackgroundTask() {
+        guard pauseBackgroundTask == .invalid else { return }
+        pauseBackgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "LiveActivityPauseEnd") { [weak self] in
+            // Assertion expiring: end now rather than be suspended
+            // with the ticket still up.
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pauseEndTask?.cancel()
+                self.pauseEndTask = nil
+                if !self.isPlaying {
+                    self.activityController().end { [weak self] in
+                        self?.endPauseBackgroundTask()
+                    }
+                } else {
+                    self.endPauseBackgroundTask()
+                }
+            }
+        }
+    }
+
+    private func endPauseBackgroundTask() {
+        guard pauseBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(pauseBackgroundTask)
+        pauseBackgroundTask = .invalid
     }
 
     /// The banner's four-state mode, derived from the player's shuffle
@@ -536,7 +583,10 @@ private final class PlaybackActivityController {
         }
     }
 
-    func end() {
+    /// Ends the activity (and any orphans); `completion` runs on the
+    /// main actor after the system has processed the end, for callers
+    /// holding a background assertion across it.
+    func end(completion: (@MainActor () -> Void)? = nil) {
         stateTask?.cancel()
         stateTask = nil
         artworkTask?.cancel()
@@ -545,16 +595,32 @@ private final class PlaybackActivityController {
         appliedState = nil
         appliedStaleDate = nil
         appliedTrackID = nil
-        guard let activity else { return }
-        self.activity = nil
-        endingActivityIDs.insert(activity.id)
-        Task { [weak self] in
-            if #available(iOS 16.2, *) {
-                await activity.end(nil, dismissalPolicy: .immediate)
-            } else {
-                await activity.end(using: nil, dismissalPolicy: .immediate)
+        // End every activity of this type, not just the held handle:
+        // an orphan left by a previous process (or a handle dropped by
+        // a state update) must not survive a pause/disable sweep.
+        var targets: [Activity<PlaybackActivityAttributes>] = []
+        if let activity { targets.append(activity) }
+        if #available(iOS 16.2, *) {
+            for other in Activity<PlaybackActivityAttributes>.activities
+            where other.id != activity?.id && !endingActivityIDs.contains(other.id) {
+                targets.append(other)
             }
-            await MainActor.run { self?.endingActivityIDs.remove(activity.id) }
+        }
+        self.activity = nil
+        guard !targets.isEmpty else { completion?(); return }
+        for target in targets { endingActivityIDs.insert(target.id) }
+        Task { [weak self] in
+            for target in targets {
+                if #available(iOS 16.2, *) {
+                    await target.end(nil, dismissalPolicy: .immediate)
+                } else {
+                    await target.end(using: nil, dismissalPolicy: .immediate)
+                }
+            }
+            await MainActor.run {
+                for target in targets { self?.endingActivityIDs.remove(target.id) }
+                completion?()
+            }
         }
     }
 
