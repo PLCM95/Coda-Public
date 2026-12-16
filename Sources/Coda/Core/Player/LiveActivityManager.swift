@@ -337,7 +337,7 @@ final class LiveActivityManager: ObservableObject {
                 guard let self else { return }
                 self.pauseEndTask?.cancel()
                 self.pauseEndTask = nil
-                if !self.isPlaying {
+                if !self.isPlaying, #available(iOS 16.1, *) {
                     self.activityController().end { [weak self] in
                         self?.endPauseBackgroundTask()
                     }
