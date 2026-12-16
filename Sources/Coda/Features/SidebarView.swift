@@ -524,7 +524,7 @@ struct AccountDetailsView: View {
                             .padding(.top, Theme.Spacing.component)
                             .accessibilityIdentifier("accountPageHeader")
                     }
-                    if rankingOnly, account.provider.supports(.playRanking) {
+                    if account.provider.supports(.playRanking) {
                         rankingHeader.padding(.horizontal, layout.contentInset)
                         rankingSongs
                     }
@@ -578,14 +578,18 @@ struct AccountDetailsView: View {
                 detail = nil; records = []; detailFailed = false
                 detailRefresh.invalidate(); recordsRefresh.invalidate()
             }
+            // Upstream loads profile + ranking in parallel;
+            // kept as unstructured Tasks per our concurrency refactor.
             let profileTask = Task { await loadDetail(force: force) }
+            let rankingTask = Task { await loadRecords(force: force) }
             await withTaskCancellationHandler {
-                if rankingOnly { await loadRecords(force: force) }
                 await account.refreshLibrary(force: force)
                 await account.refreshSublists(force: force)
                 await profileTask.value
+                await rankingTask.value
             } onCancel: {
                 profileTask.cancel()
+                rankingTask.cancel()
             }
         }
     }
@@ -606,14 +610,20 @@ struct AccountDetailsView: View {
     }
 
     private var libraryExtras: [LibraryShortcut] {
-        [
+        var extras: [LibraryShortcut] = [
             LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
                 openDestination(.cloud)
-            },
-            LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
-                openDestination(.listeningReport)
             }
         ]
+        if aggregate.providers.contains(where: { $0.supports(.playRanking) }) {
+            extras.append(LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
+                openDestination(.playRanking)
+            })
+        }
+        extras.append(LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
+            openDestination(.listeningReport)
+        })
+        return extras
     }
 
     private var profileActions: some View {
@@ -644,6 +654,9 @@ struct AccountDetailsView: View {
                     }
                 }
                 Button { openDestination(.downloaded) } label: { Label("下载", systemImage: "arrow.down.circle") }
+                if hasProfile && account.provider.supports(.playRanking) {
+                    Button { openDestination(.playRanking) } label: { Label("播放排行", systemImage: "chart.bar") }
+                }
                 Button { openDestination(.listeningReport) } label: { Label("听歌报告", systemImage: "chart.pie") }
             } label: { PlaylistMoreLabel() }
             .accessibilityLabel("账户选项")

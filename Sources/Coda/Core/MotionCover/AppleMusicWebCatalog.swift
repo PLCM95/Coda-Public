@@ -34,6 +34,19 @@ enum AppleMusicPage {
         let squareVideo: URL?
     }
 
+    struct ArtistHit: Equatable, Sendable {
+        let id: String
+        let name: String
+    }
+
+    struct Artist: Equatable, Sendable {
+        let id: String
+        let name: String
+        /// HLS master playlists from `ArtistDetailHeader`: 1:1 square and 16:9 wide.
+        let squareVideo: URL?
+        let wideVideo: URL?
+    }
+
     private typealias Object = [String: Any]
 
     private static func sections(in html: String) -> [Object]? {
@@ -99,6 +112,30 @@ enum AppleMusicPage {
         return Album(id: id, title: title, artists: artists, tracks: tracks,
                      tallVideo: video(header["tallVideoArtwork"], "motionDetailTall"),
                      squareVideo: video(header["videoArtwork"], "motionDetailSquare"))
+    }
+
+    static func searchArtists(_ html: String) -> [ArtistHit]? {
+        guard let sections = sections(in: html) else { return nil }
+        var artists: [ArtistHit] = []
+        var seen = Set<String>()
+        for item in sections.flatMap(items) {
+            guard let found = descriptor(item), found.kind == "artist" else { continue }
+            let name = item["title"] as? String ?? titles(item["titleLinks"]).first ?? ""
+            guard !name.isEmpty, seen.insert(found.id).inserted else { continue }
+            artists.append(.init(id: found.id, name: name))
+        }
+        return artists
+    }
+
+    static func artist(_ html: String) -> Artist? {
+        guard let sections = sections(in: html),
+              let header = sections.first(where: { ($0["id"] as? String)?.contains("ArtistDetailHeader") == true })
+                .flatMap({ items($0).first }),
+              let id = descriptor(header)?.id, let name = header["title"] as? String else { return nil }
+        let square = video(header["videoArtwork"], "motionArtistSquare1x1")
+        let wide = video(header["wideVideoArtwork"], "motionArtistFullscreen16x9")
+            ?? video(header["wideVideoArtwork"], "motionArtistWide16x9")
+        return Artist(id: id, name: name, squareVideo: square, wideVideo: wide)
     }
 
     private static func video(_ artwork: Any?, _ key: String) -> URL? {

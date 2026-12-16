@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// The iPad queue shares the player's backdrop and replaces its lyric column.
 /// There is no navigation container, sheet chrome, or separate background.
@@ -36,6 +39,10 @@ struct IOSInlinePlaybackQueueView: View {
                         .listRowInsets(EdgeInsets(top: 7, leading: flushPanelEdges ? 0 : 8, bottom: 7, trailing: flushPanelEdges ? 0 : 8))
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
+                        #if os(iOS)
+                        .contentShape(.dragPreview, RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(QueueReorderCellAppearance())
+                        #endif
                 }
                 .onMove { offsets, destination in
                     if player.moveUpcoming(from: offsets, to: destination, matching: rows.map { $0.track.id }) {
@@ -183,3 +190,56 @@ private struct InlineQueueItem: Identifiable {
     let id = UUID()
     var track: Track
 }
+
+#if os(iOS)
+/// Replaces UIKit's default opaque dark-gray sharp-cornered lift/reorder cell
+/// backdrop inside `List` with a soft translucent rounded pill that blends
+/// naturally with the Now Playing artwork background.
+private struct QueueReorderCellAppearance: UIViewRepresentable {
+    func makeUIView(context: Context) -> ProbeView { ProbeView() }
+    func updateUIView(_ uiView: ProbeView, context: Context) { uiView.configureCellIfNeeded() }
+
+    final class ProbeView: UIView {
+        private weak var configuredCell: UICollectionViewCell?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            configureCellIfNeeded()
+        }
+
+        func configureCellIfNeeded() {
+            var current: UIView? = superview
+            while let view = current {
+                if let cell = view as? UICollectionViewCell {
+                    guard configuredCell !== cell else { return }
+                    configuredCell = cell
+                    cell.backgroundColor = .clear
+                    cell.layer.cornerRadius = 12
+                    cell.layer.cornerCurve = .continuous
+                    cell.clipsToBounds = true
+                    cell.configurationUpdateHandler = { cell, state in
+                        var bg = UIBackgroundConfiguration.clear()
+                        bg.cornerRadius = 12
+                        if state.isReordering || state.isSwiped {
+                            bg.backgroundColor = UIColor.white.withAlphaComponent(0.16)
+                        } else {
+                            bg.backgroundColor = .clear
+                        }
+                        cell.backgroundConfiguration = bg
+                    }
+                    return
+                }
+                current = view.superview
+            }
+        }
+    }
+}
+#endif

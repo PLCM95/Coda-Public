@@ -42,9 +42,19 @@ final class MotionCoverStore {
 
     /// One key for every song of an album; nil when the album is unknown.
     static func albumKey(_ track: Track) -> String? {
-        let album = RecordingMatcher.normalized(track.album.name)
-        guard !album.isEmpty, let artist = track.artists.first.map({ RecordingArtistName.key($0.name) }), !artist.isEmpty else { return nil }
-        return "\(artist)|\(album)"
+        albumKey(name: track.album.name, artist: track.artists.first?.name ?? "")
+    }
+
+    static func albumKey(name: String, artist: String) -> String? {
+        let album = RecordingMatcher.normalized(name)
+        let artistKey = RecordingArtistName.key(artist)
+        guard !album.isEmpty, !artistKey.isEmpty else { return nil }
+        return "\(artistKey)|\(album)"
+    }
+
+    static func artistKey(name: String) -> String? {
+        let key = RecordingArtistName.key(name)
+        return key.isEmpty ? nil : "artist|\(key)"
     }
 
     /// A song that was not found says nothing about the rest of its album.
@@ -52,12 +62,29 @@ final class MotionCoverStore {
         "\(album)|\(RecordingMatcher.normalized(track.name))"
     }
 
-    /// The saved video, without waiting. A zero-byte file is a truncated
-    /// download, not a cover: drop it (and its entry) so the next lookup
-    /// fetches a fresh copy instead of serving the husk for a week.
+    /// The saved video, without waiting.
     func cached(for track: Track) -> URL? {
-        guard let key = Self.albumKey(track), let file = entries[key]?.file else { return nil }
+        guard let key = Self.albumKey(track) else { return nil }
+        return cachedFile(forKey: key)
+    }
+
+    func cached(forAlbumName name: String, artist: String, tracks: [Track]) -> URL? {
+        if let first = tracks.first, let url = cached(for: first) { return url }
+        guard let key = Self.albumKey(name: name, artist: artist) else { return nil }
+        return cachedFile(forKey: key)
+    }
+
+    func cached(forArtist name: String) -> URL? {
+        guard let key = Self.artistKey(name: name) else { return nil }
+        return cachedFile(forKey: key)
+    }
+
+    private func cachedFile(forKey key: String) -> URL? {
+        guard let file = entries[key]?.file else { return nil }
         let url = directory.appendingPathComponent(file)
+        // A zero-byte file is a truncated download, not a cover: drop it
+        // (and its entry) so the next lookup fetches a fresh copy instead
+        // of serving the husk for a week.
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         guard size > 0 else {
             try? FileManager.default.removeItem(at: url)
@@ -83,33 +110,66 @@ final class MotionCoverStore {
     /// The video for the song's album, matched and downloaded when needed.
     func video(for track: Track) async -> URL? {
         guard let album = Self.albumKey(track) else { return nil }
-        if let url = cached(for: track) {
+        let song = Self.songKey(track, album: album)
+        return await resolve(cacheKey: album, unmatchedKey: song, logLabel: "Apple Music 专辑") {
+            try await self.fetcher.find(track)
+        }
+    }
+
+    /// The video for an album detail page, sharing cache keys with track playback.
+    func video(forAlbumName name: String, artist: String, tracks: [Track]) async -> URL? {
+        if let first = tracks.first, Self.albumKey(first) != nil {
+            return await video(for: first)
+        }
+        guard let key = Self.albumKey(name: name, artist: artist) else { return nil }
+        return await resolve(cacheKey: key, unmatchedKey: key, logLabel: "Apple Music 专辑") {
+            try await self.fetcher.findAlbum(name: name, artist: artist, tracks: tracks)
+        }
+    }
+
+    /// The hero motion video for an artist detail page.
+    func video(forArtist name: String, aliases: [String] = []) async -> URL? {
+        guard let key = Self.artistKey(name: name) else { return nil }
+        return await resolve(cacheKey: key, unmatchedKey: key, logLabel: "Apple Music 歌手") {
+            try await self.fetcher.findArtist(name: name, aliases: aliases)
+        }
+    }
+
+    private func resolve(cacheKey: String,
+                         unmatchedKey: String,
+                         logLabel: String,
+                         lookup: @escaping @Sendable () async throws -> MotionCoverMatcher.Outcome) async -> URL? {
+        if let url = cachedFile(forKey: cacheKey) {
             try? FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
             return url
         }
-        let song = Self.songKey(track, album: album)
-        if isCurrent(entries[album]) || isCurrent(entries[song]) { return nil }
-        if let failed = failures[song], now().timeIntervalSince(failed) < Self.failureLifetime { return nil }
+        if isCurrent(entries[cacheKey]) || isCurrent(entries[unmatchedKey]) { return nil }
+        if let failed = failures[unmatchedKey], now().timeIntervalSince(failed) < Self.failureLifetime { return nil }
 
-        // Not tied to the caller: skipping on quickly must not throw away a
-        // lookup that the next song of the album would start again.
-        let task = inflight[song] ?? Task { try await self.load(track, album: album, song: song) }
-        inflight[song] = task
-        defer { if inflight[song] == task { inflight[song] = nil } }
+        // Not tied to the caller: navigating away quickly must not throw away a
+        // lookup that the next view for the same album/artist would start again.
+        let task = inflight[unmatchedKey] ?? Task {
+            try await self.load(cacheKey: cacheKey, unmatchedKey: unmatchedKey, logLabel: logLabel, lookup: lookup)
+        }
+        inflight[unmatchedKey] = task
+        defer { if inflight[unmatchedKey] == task { inflight[unmatchedKey] = nil } }
         do {
             return try await task.value
         } catch {
-            failures[song] = now()
+            failures[unmatchedKey] = now()
             RunLog.warning(.playback, "动态封面查找失败：\(RunLog.describe(error))")
             return nil
         }
     }
 
-    private func load(_ track: Track, album: String, song: String) async throws -> URL? {
+    private func load(cacheKey: String,
+                      unmatchedKey: String,
+                      logLabel: String,
+                      lookup: @Sendable () async throws -> MotionCoverMatcher.Outcome) async throws -> URL? {
         let started = generation
-        switch try await fetcher.find(track) {
-        case .video(let albumID, let playlist):
-            let name = "\(albumID).mp4"
+        switch try await lookup() {
+        case .video(let mediaID, let playlist):
+            let name = "\(mediaID).mp4"
             let url = directory.appendingPathComponent(name)
             if !FileManager.default.fileExists(atPath: url.path) {
                 try await fetcher.download(playlist, to: url)
@@ -119,17 +179,17 @@ final class MotionCoverStore {
                 try? FileManager.default.removeItem(at: url)
                 return nil
             }
-            entries[album] = Entry(file: name, matched: true, checkedAt: now())
+            entries[cacheKey] = Entry(file: name, matched: true, checkedAt: now())
             trim(keeping: name)
             save()
-            RunLog.info(.playback, "已匹配动态封面（Apple Music 专辑 \(albumID)）")
+            RunLog.info(.playback, "已匹配动态封面（\(logLabel) \(mediaID)）")
             return url
         case .noVideo:
             guard generation == started else { return nil }
-            entries[album] = Entry(file: nil, matched: true, checkedAt: now())
+            entries[cacheKey] = Entry(file: nil, matched: true, checkedAt: now())
         case .unmatched:
             guard generation == started else { return nil }
-            entries[song] = Entry(file: nil, matched: false, checkedAt: now())
+            entries[unmatchedKey] = Entry(file: nil, matched: false, checkedAt: now())
         }
         save()
         return nil
@@ -199,12 +259,25 @@ struct MotionCoverFetcher: Sendable {
     }()
 
     func find(_ track: Track) async throws -> MotionCoverMatcher.Outcome {
-        try await MotionCoverMatcher(
+        try await matcher().find(track)
+    }
+
+    func findAlbum(name: String, artist: String, tracks: [Track]) async throws -> MotionCoverMatcher.Outcome {
+        try await matcher().findAlbum(name: name, artist: artist, tracks: tracks)
+    }
+
+    func findArtist(name: String, aliases: [String]) async throws -> MotionCoverMatcher.Outcome {
+        try await matcher().findArtist(name: name, aliases: aliases)
+    }
+
+    private func matcher() -> MotionCoverMatcher {
+        MotionCoverMatcher(
             searchPage: { term in
                 try await page("search", query: [URLQueryItem(name: "term", value: term)])
             },
-            albumPage: { id in try await page("album/\(id)") }
-        ).find(track)
+            albumPage: { id in try await page("album/\(id)") },
+            artistPage: { id in try await page("artist/\(id)") }
+        )
     }
 
     private func page(_ path: String, query: [URLQueryItem] = []) async throws -> String {

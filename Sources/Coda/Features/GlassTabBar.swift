@@ -311,7 +311,7 @@ struct IOSMiniPlayerBar: View {
         .padding(.leading, presentation.isInline ? 15 : 16)
         .padding(.trailing, presentation.isInline ? 8 : 20)
         .padding(.vertical, presentation.isInline ? 3 : 6)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: presentation.drawsBackground ? .infinity : nil)
         .animation(nil, value: presentation.isInline)
     }
 

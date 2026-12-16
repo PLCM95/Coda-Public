@@ -20,6 +20,7 @@ struct PlaylistHeader<Actions: View>: View {
     var searchPlaceholder: String = String(localized: "在歌单中搜索")
     var isLoading = false
     var fullBleedArtwork = false
+    var motionCoverURL: URL? = nil
     var showsInlineSearch = true
     @ViewBuilder var actions: () -> Actions
 
@@ -62,6 +63,7 @@ struct PlaylistHeader<Actions: View>: View {
                                                subtitle: subtitle, subtitleDestination: subtitleDestination, avatarURL: avatarURL,
                                                metadataText: metadataText, isLoading: isLoading,
                                                fullBleedArtwork: fullBleedArtwork,
+                                               motionCoverURL: motionCoverURL,
                                                bottomPadding: 0, actions: actions)
                     }
                 }
@@ -272,11 +274,17 @@ struct PlaylistDetailHero<Actions: View>: View {
     var showsAvatar = true
     var isLoading = false
     var fullBleedArtwork = false
+    var motionCoverURL: URL? = nil
     var bottomPadding: CGFloat = Theme.Spacing.small
     @ViewBuilder var actions: () -> Actions
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var availableWidth: CGFloat = 320
+    #if os(iOS)
+    @State private var motionVideoReady = false
+    @State private var heroOnScreen = true
+    @State private var nowPlayingPresented = PlayerService.shared.showNowPlaying
+    #endif
     @ScaledMetric(relativeTo: .title2) private var titleLineHeight: CGFloat = 26
     @ScaledMetric(relativeTo: .title3) private var subtitleLineHeight: CGFloat = 24
     @ScaledMetric(relativeTo: .subheadline) private var metadataLineHeight: CGFloat = 18
@@ -311,7 +319,14 @@ struct PlaylistDetailHero<Actions: View>: View {
                         SkeletonView(cornerRadius: 0)
                             .frame(width: coverWidth, height: coverHeight)
                     } else {
-                        fullBleedCover(width: coverWidth, height: coverHeight)
+                        let isMotionPlaying: Bool = {
+                            #if os(iOS)
+                            return heroOnScreen && !nowPlayingPresented && geo.frame(in: .global).maxY > 0
+                            #else
+                            return false
+                            #endif
+                        }()
+                        fullBleedCover(width: coverWidth, height: coverHeight, playingMotion: isMotionPlaying)
                     }
                 }
                 .frame(width: coverWidth, height: coverHeight, alignment: .top)
@@ -366,9 +381,17 @@ struct PlaylistDetailHero<Actions: View>: View {
             .padding(.bottom, bottomPadding)
         }
         .frame(maxWidth: .infinity)
+        #if os(iOS)
+        .onAppear { heroOnScreen = true }
+        .onDisappear { heroOnScreen = false }
+        .onChange(of: motionCoverURL) { _ in motionVideoReady = false }
+        .onReceive(PlayerService.shared.$showNowPlaying) { presented in
+            if nowPlayingPresented != presented { nowPlayingPresented = presented }
+        }
+        #endif
     }
 
-    private func fullBleedCover(width: CGFloat, height: CGFloat) -> some View {
+    private func fullBleedCover(width: CGFloat, height: CGFloat, playingMotion: Bool = false) -> some View {
         let imageURL = artworkURL?.resizedImageURL(1536)
         // All full-bleed covers (playlist, album, artist, library) bleed cleanly to the top
         // edge with no top blur, fading into the mirrored soft extension only at the bottom.
@@ -409,6 +432,19 @@ struct PlaylistDetailHero<Actions: View>: View {
                         endPoint: .bottom
                     )
                 }
+
+            #if os(iOS)
+            if let motionCoverURL {
+                LoopingVideo(url: motionCoverURL, playing: playingMotion, onReady: {
+                    motionVideoReady = true
+                })
+                .id(motionCoverURL)
+                .frame(width: width, height: height)
+                .clipped()
+                .opacity(motionVideoReady ? 1 : 0)
+                .animation(.easeInOut(duration: 0.35), value: motionVideoReady)
+            }
+            #endif
         }
         .frame(width: width, height: height, alignment: .top)
         .compositingGroup()

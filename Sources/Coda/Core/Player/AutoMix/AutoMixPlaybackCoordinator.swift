@@ -207,6 +207,9 @@ final class AutoMixPlaybackCoordinator {
                 identifier: plannedTransition.context.incoming.id,
                 plan: plannedTransition.plan,
                 httpDataSink: writer.map { writer in { chunk in writer.receive(chunk) } },
+                cachedChunkReader: writer.map { writer in
+                    { offset, maxLength in writer.readCached(from: offset, maxLength: maxLength) }
+                },
                 sampleSink: incoming.spectrumChannel?.sink)
             if Task.isCancelled { return }
             guard generation == self.preparationGeneration else { return }

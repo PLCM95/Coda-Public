@@ -257,8 +257,8 @@ final class KaraokeLineView: NSView {
                            width: CGFloat?) -> CGSize? {
         let fitted = KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
                                                    alignment: alignment, rounded: rounded,
-                                                   width: width.map { max(1, $0 - 16) })
-        return CGSize(width: fitted.width + 16, height: fitted.height + 16)
+                                                   width: width.map { max(1, $0 - 48) })
+        return CGSize(width: fitted.width + 48, height: fitted.height + 48)
     }
 
     override func viewDidMoveToWindow() {
@@ -273,7 +273,7 @@ final class KaraokeLineView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        content.draw(in: bounds.insetBy(dx: 8, dy: 8), context: context, at: PlayerService.shared.lyricsCursor.playbackTime,
+        content.draw(in: bounds.insetBy(dx: 24, dy: 24), context: context, at: PlayerService.shared.lyricsCursor.playbackTime,
                      scale: window?.backingScaleFactor ?? 2)
     }
 
@@ -394,8 +394,8 @@ final class KaraokeLineView: UIView {
                            width: CGFloat?) -> CGSize? {
         let fitted = KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
                                                    alignment: alignment, rounded: rounded,
-                                                   width: width.map { max(1, $0 - 16) })
-        return CGSize(width: fitted.width + 16, height: fitted.height + 16)
+                                                   width: width.map { max(1, $0 - 48) })
+        return CGSize(width: fitted.width + 48, height: fitted.height + 48)
     }
 
     override func didMoveToWindow() {
@@ -414,7 +414,7 @@ final class KaraokeLineView: UIView {
         // Core Text draws bottom-up; UIKit hands over a top-down context.
         context.translateBy(x: 0, y: bounds.height)
         context.scaleBy(x: 1, y: -1)
-        content.draw(in: bounds.insetBy(dx: 8, dy: 8), context: context, at: PlayerService.shared.lyricsCursor.playbackTime,
+        content.draw(in: bounds.insetBy(dx: 24, dy: 24), context: context, at: PlayerService.shared.lyricsCursor.playbackTime,
                      scale: max(2, traitCollection.displayScale))
         context.restoreGState()
     }

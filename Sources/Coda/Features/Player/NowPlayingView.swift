@@ -699,9 +699,9 @@ struct NowPlayingView: View {
             .noFocusRing()
             .accessibilityLabel("返回专辑封面")
             .accessibilityIdentifier("portraitSmallArtwork")
-        } else if let album = player.currentTrack?.album, album.id != 0 {
+        } else {
             Button {
-                openTrackDestination(.album(album.id))
+                close()
             } label: {
                 Color.clear
                     .frame(width: size, height: size)
@@ -709,12 +709,8 @@ struct NowPlayingView: View {
             }
             .buttonStyle(.plain)
             .noFocusRing()
-            .accessibilityLabel("打开专辑：\(album.name)")
+            .accessibilityLabel("收起正在播放")
             .accessibilityIdentifier("portraitLargeArtwork")
-        } else {
-            Color.clear.frame(width: size, height: size)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
         }
     }
 
@@ -1315,43 +1311,35 @@ struct NowPlayingView: View {
     }
 
     #if os(iOS)
-    /// Landscape artwork: swipe left/right to skip, tap to open the album.
+    /// Landscape artwork: swipe left/right to skip, tap to minimize now playing.
     private func swipeableArtwork(size: CGFloat, cornerRadius: CGFloat?) -> some View {
-        let album = player.currentTrack?.album
-        let opensAlbum = album.map { $0.id != 0 && !$0.name.isEmpty } ?? false
         let canGoPrevious = PlaybackAdvancePlan.previousIndex(
             queueCount: player.activeQueue.count, currentIndex: player.currentIndex,
             isFM: player.isFMMode, repeatMode: player.repeatMode) != nil
         return NowPlayingArtworkSwipe(
             cardWidth: size,
             canGoPrevious: canGoPrevious,
-            onOpen: opensAlbum ? { if let id = album?.id { openTrackDestination(.album(id)) } } : nil,
+            onOpen: { close() },
             onPrevious: { player.previous() },
             onNext: { player.next() }
         ) {
             artworkSurface(size: size, cornerRadius: cornerRadius)
         }
-        .accessibilityLabel(opensAlbum ? "打开专辑：\(album?.name ?? "")" : "专辑封面")
+        .accessibilityLabel("收起正在播放")
         .accessibilityHint("左右滑动切换上一首或下一首")
     }
     #endif
 
     @ViewBuilder
     private func tappableArtwork(size: CGFloat, cornerRadius: CGFloat?) -> some View {
-        Group {
-            if let album = player.currentTrack?.album, album.id != 0, !album.name.isEmpty {
-                Button {
-                    openTrackDestination(.album(album.id))
-                } label: {
-                    artworkSurface(size: size, cornerRadius: cornerRadius)
-                }
-                .buttonStyle(.plain)
-                .noFocusRing()
-                .accessibilityLabel("打开专辑：\(album.name)")
-            } else {
-                artworkSurface(size: size, cornerRadius: cornerRadius)
-            }
+        Button {
+            close()
+        } label: {
+            artworkSurface(size: size, cornerRadius: cornerRadius)
         }
+        .buttonStyle(.plain)
+        .noFocusRing()
+        .accessibilityLabel("收起正在播放")
     }
 
     private func artworkSurface(size: CGFloat, cornerRadius: CGFloat? = nil) -> some View {
@@ -1521,7 +1509,7 @@ private struct ActiveKaraokeLyricText: View {
             revision: cursor.seekRevision,
             playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation && !blurGate.suppressed
         )
-        .padding(-8) // Native drawing reserves room for glow and lifted ascenders.
+        .padding(-24) // Native drawing reserves room for glow and lifted ascenders.
     }
 }
 
@@ -1801,6 +1789,11 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         if showsLyricsAdjustment {
             lyricsTimingControls
         }
+        #if os(iOS)
+        Divider()
+        SleepTimerMenu(player: player)
+        #endif
+        Divider()
         TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
         Divider()
         if track.album.id != 0 {

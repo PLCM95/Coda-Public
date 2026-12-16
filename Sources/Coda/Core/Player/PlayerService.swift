@@ -1387,7 +1387,7 @@ final class PlayerService: ObservableObject {
         guard clockIsActive else { return .seconds(1) }
         #if os(iOS)
         if UIApplication.shared.applicationState == .background {
-            return .milliseconds(500)
+            return .seconds(1)
         }
         let showsLyrics = showNowPlaying || activePanel == .lyrics
         #else
@@ -1408,6 +1408,7 @@ final class PlayerService: ObservableObject {
         if AudioSpectrum.isSamplingEnabled != visible {
             AudioSpectrum.isSamplingEnabled = visible
         }
+        engine.setSpectrumTapEnabled(visible)
     }
 
     private func superviseSoundGap() {
@@ -1455,7 +1456,12 @@ final class PlayerService: ObservableObject {
             duration = actualDuration
             if let track = currentTrack { NowPlayingManager.shared.updateMetadata(for: track, duration: duration) }
         }
-        if abs(seconds - progress) > 0.45 {
+        #if os(iOS)
+        let isBackground = UIApplication.shared.applicationState == .background
+        #else
+        let isBackground = false
+        #endif
+        if !isBackground, abs(seconds - progress) > 0.45 {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
@@ -2247,6 +2253,7 @@ final class PlayerService: ObservableObject {
                 onCompleted: { [weak self] in
                     guard let self, self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
                         self.localAudioPlaybackKind = .cached
                     }
@@ -2257,6 +2264,11 @@ final class PlayerService: ObservableObject {
             }
             streamCache = writer
             engine.httpDataSink = writer.map { writer in { chunk in writer.receive(chunk) } }
+            engine.cachedChunkReader = writer.map { writer in
+                { offset, maxLength in writer.readCached(from: offset, maxLength: maxLength) }
+            }
+        } else {
+            engine.cachedChunkReader = nil
         }
         engine.sampleSink = AudioSpectrum.shared.makeStreamingSink()
         bindEngineCallbacks(track: track, generation: generation, installationID: installationID,
@@ -2775,7 +2787,19 @@ final class PlayerService: ObservableObject {
                 servedQuality: served,
                 source: external.map { AudioCacheSource.external($0.displayName) } ?? .netease,
                 servedBitrate: external?.bitrate,
-                origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current))
+                origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current),
+                onProgress: { [weak self] progress in
+                    guard let self, self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = progress
+                },
+                onCompleted: { [weak self] in
+                    guard let self, self.currentTrack?.id == track.id else { return }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
+                    if self.localAudioPlaybackKind == nil {
+                        self.localAudioPlaybackKind = .cached
+                    }
+                })
         }
         return incoming
     }
@@ -2825,6 +2849,14 @@ final class PlayerService: ObservableObject {
         audioCacheLease = incoming.cacheLease
         offlinePlaybackLease = incoming.offlineLease
         streamCache = incoming.streamCache
+        if offlinePlaybackLease != nil {
+            localAudioPlaybackKind = .downloaded
+        } else if audioCacheLease != nil {
+            localAudioPlaybackKind = .cached
+        } else {
+            localAudioPlaybackKind = nil
+        }
+        currentTrackCacheProgress = nil
         if let spectrumChannel = incoming.spectrumChannel {
             AudioSpectrum.shared.activate(spectrumChannel)
         }

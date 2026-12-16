@@ -122,6 +122,9 @@ struct TrackRow: View {
     @ObservedObject private var playback = TrackRowPlaybackState.shared
     @Environment(\.openDestination) private var openDestination
     @Environment(\.colorScheme) private var colorScheme
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @ScaledMetric(relativeTo: .body) private var compactArtworkSize: CGFloat = Theme.Layout.trackArtworkSize
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = Theme.Layout.trackRowHeight
     @ScaledMetric(relativeTo: .body) private var denseArtworkSize: CGFloat = Theme.Layout.denseTrackArtworkSize
@@ -211,6 +214,14 @@ struct TrackRow: View {
     }
 
     private var isCompact: Bool { true }
+    private var displaysAlbumSubtitle: Bool {
+        guard showsAlbumSubtitle, !track.album.name.isEmpty else { return false }
+        #if os(iOS)
+        return horizontalSizeClass == .regular
+        #else
+        return true
+        #endif
+    }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.control) {
@@ -231,8 +242,7 @@ struct TrackRow: View {
                 if showsSubtitleLine {
                     HStack(spacing: Theme.Spacing.tight + 2) {
                         if showsPlatformMarks { PlatformMarkRow(providers: versions.map(\.provider), size: 14) }
-                        localAudioStatusIcon
-                        if showsAlbumSubtitle, !track.album.name.isEmpty {
+                        if displaysAlbumSubtitle {
                             Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
                                 .font(Theme.Typography.secondary)
                                 .foregroundStyle(.secondary)
@@ -316,7 +326,7 @@ struct TrackRow: View {
             playSelectedTrack()
         }
         #endif
-        .contextMenu { contextMenuItems }
+        .contextMenu { contextMenuItems.tint(.primary) }
         .disabled(needsNetwork)
         .allowsHitTesting(!needsNetwork)
         .onChange(of: needsNetwork) { offlineBlocked in
@@ -505,12 +515,21 @@ struct TrackRow: View {
                 // Keep download confirmation and in-flight button state bound
                 // to their original song without replacing the whole row.
                 .id(track.id)
-            #else
-            TrackDownloadButton(track: track, state: downloadState, isVisible: false, showsCompleted: false)
-            #endif
             if !showsMoreMenu && showsLikeButton {
                 TrackRowFavoriteIcon(track: track)
             }
+            if !downloadState.isDownloaded && downloadState.isCached {
+                localAudioStatusIcon
+            }
+            #else
+            TrackDownloadButton(track: track, state: downloadState, isVisible: false, showsCompleted: false)
+            if !showsMoreMenu && showsLikeButton {
+                TrackRowFavoriteIcon(track: track)
+            }
+            if !showsMoreMenu {
+                localAudioStatusIcon
+            }
+            #endif
 
             if let chartRank {
                 ZStack(alignment: .center) {
@@ -537,15 +556,19 @@ struct TrackRow: View {
                 if showsLikeButton {
                     TrackRowFavoriteIcon(track: track)
                 }
+                #if os(iOS)
+                localAudioStatusIcon
+                #endif
                 moreMenuButton
             } else if showsDuration {
                 // End the duration and its playback replacement on the row's
                 // trailing inset, mirroring the artwork on the leading inset,
                 // so both columns of a two-column list look the same width.
-                ZStack(alignment: .trailing) {
+                ZStack {
                     Text(Formatters.duration(track.duration))
                         .font(Theme.Typography.caption.monospacedDigit())
                         .foregroundStyle(!isCompact && style == .likedMusic ? .secondary : .tertiary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                         .opacity(isCompact && isCurrent ? 0 : 1)
                         .accessibilityHidden(isCompact && isCurrent)
                     if isCompact && isCurrent {
@@ -554,7 +577,7 @@ struct TrackRow: View {
                             .accessibilityLabel(playback.snapshot.isPlaying ? "正在播放" : "已暂停")
                     }
                 }
-                .frame(width: Self.durationColumnWidth, alignment: .trailing)
+                .frame(width: Self.durationColumnWidth)
             }
         }
     }
@@ -590,6 +613,7 @@ struct TrackRow: View {
         .fixedSize()
         #else
         .buttonStyle(.plain)
+        .tint(.primary)
         #endif
         .accessibilityLabel("更多操作")
     }
@@ -637,35 +661,51 @@ struct TrackRow: View {
     @ViewBuilder
     private var contextMenuItems: some View {
         let account = AccountStore.shared
-        Button("播放") { onPlay() }
-            .disabled(needsNetwork || !isPlayable)
-        TrackDownloadActions(track: track)
-        Button("下一首播放") {
+        Button { onPlay() } label: {
+            Label("播放", systemImage: "play")
+        }
+        .disabled(needsNetwork || !isPlayable)
+        TrackDownloadActions(track: track, showsIcons: true)
+        Button {
             player.addToPlayNext(track)
+        } label: {
+            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
         }
         .disabled(needsNetwork || !isPlayable)
         if versions.count > 1 {
-            Menu("播放平台") {
+            Menu {
                 ForEach(versions, id: \.provider) { version in
                     Button(version.provider.name) { player.play(tracks: [version.item], source: .none) }
                 }
+            } label: {
+                Label("播放平台", systemImage: "square.stack")
             }
         }
         Divider()
         if account.provider(for: track).descriptor.offersSongRelatedPage {
-            Button("歌曲相关内容") { openDestination(.qqBrowse(.songRelated(track.id))) }
+            Button {
+                openDestination(.qqBrowse(.songRelated(track.id)))
+            } label: {
+                Label("歌曲相关内容", systemImage: "sparkles")
+            }
         }
         let trackProvider = account.provider(for: track)
         if trackProvider.supportsFavoriteChanges || trackProvider.supports(.playlistTrackAddition) {
-        Button("收藏…") {
-            AddToPlaylistPresenter.shared.track = track
-        }
+            Button {
+                AddToPlaylistPresenter.shared.track = track
+            } label: {
+                Label("收藏…", systemImage: "text.badge.plus")
+            }
         }
         if let onDeleteFromCloud {
-            Button("从云盘中删除", role: .destructive) { onDeleteFromCloud(track) }
+            Button(role: .destructive) {
+                onDeleteFromCloud(track)
+            } label: {
+                Label("从云盘中删除", systemImage: "trash")
+            }
         }
         if let pid = removableFromPlaylistID {
-            Button("从歌单中删除", role: .destructive) {
+            Button(role: .destructive) {
                 Task {
                     do {
                         try await MusicLibrary.playlistTracks(op: "del", playlistID: pid, trackIDs: [track.id])
@@ -675,11 +715,13 @@ struct TrackRow: View {
                         ToastCenter.shared.show(error.localizedDescription)
                     }
                 }
+            } label: {
+                Label("从歌单中删除", systemImage: "trash")
             }
         }
         #if os(macOS)
         if !account.isLiked(track.id), let onRecommendationReduced {
-            Button(String(localized: "减少推荐"), role: .destructive) {
+            Button(role: .destructive) {
                 guard !isReducingRecommendation else { return }
                 let trackID = track.id
                 reducingRecommendationIDs.insert(trackID)
@@ -693,25 +735,42 @@ struct TrackRow: View {
                         ToastCenter.shared.show(error.localizedDescription)
                     }
                 }
+            } label: {
+                Label(String(localized: "减少推荐"), systemImage: "hand.thumbsdown")
             }
             .disabled(isReducingRecommendation)
         }
         #endif
         Divider()
         if track.album.id != 0 {
-            Button("查看专辑") {
+            Button {
                 openDestination(.album(track.album.id))
+            } label: {
+                Label("查看专辑", systemImage: "music.note.list")
             }
         }
-        ForEach(track.artists.filter { $0.id != 0 && !$0.name.isEmpty }.prefix(3)) { artist in
-            Button("查看歌手：\(artist.name)") {
+        let validArtists = track.artists.filter { $0.id != 0 && !$0.name.isEmpty }
+        if validArtists.count == 1, let artist = validArtists.first {
+            Button {
                 openDestination(.artist(artist.id))
+            } label: {
+                Label("查看歌手", systemImage: "music.mic")
+            }
+        } else if !validArtists.isEmpty {
+            Menu {
+                ForEach(validArtists) { artist in
+                    Button(artist.name) { openDestination(.artist(artist.id)) }
+                }
+            } label: {
+                Label("查看歌手", systemImage: "music.mic")
             }
         }
         Divider()
-        Button("复制链接") {
+        Button {
             Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
             ToastCenter.shared.show(String(localized: "链接已复制"))
+        } label: {
+            Label("复制链接", systemImage: "link")
         }
     }
 }
@@ -723,15 +782,12 @@ private struct TrackRowFavoriteIcon: View {
     @EnvironmentObject private var account: AccountStore
 
     var body: some View {
-        if account.provider(for: track).supportsFavoriteChanges {
-            let liked = account.isLiked(track.id)
-            PlayerFavoriteIcon(liked: liked, size: 16, tint: Theme.accent)
-                .frame(width: 24, height: 24)
-                .opacity(liked ? 1 : 0)
+        if account.provider(for: track).supportsFavoriteChanges, account.isLiked(track.id) {
+            PlayerFavoriteIcon(liked: true, size: 16, tint: Theme.accent)
+                .frame(width: 20, height: 20)
                 .allowsHitTesting(false)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("已收藏")
-                .accessibilityHidden(!liked)
         }
     }
 }

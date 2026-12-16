@@ -304,9 +304,11 @@ final class QueuePrefetcher {
         let byteCount = Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         guard byteCount > 0 else { throw URLError(.zeroByteResource) }
         guard CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
-        guard let fileExtension = decryptedExtension.flatMap({ Self.sanitized($0) })
+        let fileExtension = decryptedExtension.flatMap({ Self.sanitized($0) })
             ?? source.fileExtension.flatMap({ Self.sanitized($0) })
-            ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType) else { return nil }
+            ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType)
+            ?? (try? WholeFileDownload.audioHeader(of: temporary)).flatMap(WholeFileDownload.fileExtension(header:))
+            ?? "audio"
         let session = try await cache.beginWrite(trackID: track.id, requestedQuality: quality, servedQuality: source.servedQuality,
                                                  source: source.cacheSource, servedBitrate: source.servedBitrate,
                                                  origin: source.origin, fileExtension: fileExtension, maximumSizeMB: limitMB)

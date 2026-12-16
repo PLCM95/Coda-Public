@@ -58,7 +58,16 @@ final class MotionCoverModel: ObservableObject {
             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
         }
         guard let url = await store.video(for: track), !Task.isCancelled else { return }
-        let loaded = await MotionCover.load(url)
+        var loaded = await MotionCover.load(url)
+        if loaded == nil, saved == url {
+            // The saved file is unplayable (a bad cache entry): forget it
+            // and fetch a fresh copy once instead of showing the still
+            // cover until the entry expires.
+            store.discard(for: track)
+            if let fresh = await store.video(for: track), !Task.isCancelled {
+                loaded = await MotionCover.load(fresh)
+            }
+        }
         guard !Task.isCancelled else { return }
         show(loaded)
     }
@@ -114,7 +123,7 @@ struct NowPlayingMotionCover: View {
     }
 }
 
-private struct LoopingVideo: UIViewRepresentable {
+struct LoopingVideo: UIViewRepresentable {
     let url: URL
     let playing: Bool
     let onReady: () -> Void

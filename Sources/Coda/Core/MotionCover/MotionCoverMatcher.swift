@@ -14,10 +14,11 @@ struct MotionCoverMatcher: Sendable {
     /// Album pages opened per song at most.
     static let pageLimit = 4
 
-    /// The search page for a term, and the page of an album. Both throw when
-    /// the network fails, which must not be remembered as "no such album".
+    /// The search page for a term, and the page of an album or artist. All throw
+    /// when the network fails, which must not be remembered as "no such album".
     let searchPage: @Sendable (String) async throws -> String
     let albumPage: @Sendable (String) async throws -> String
+    var artistPage: (@Sendable (String) async throws -> String)? = nil
 
     func find(_ track: Track) async throws -> Outcome {
         let target = RecordingTarget(track: track)
@@ -53,6 +54,68 @@ struct MotionCoverMatcher: Sendable {
                     && RecordingMatcher.creditsMainArtist($0.artists, target: target)
             }
             if let found = try await open(songs.map(\.albumID)) { return found }
+        }
+        return matched ? .noVideo : .unmatched
+    }
+
+    /// Matches an album directly (used by the album detail page when a track
+    /// isn't enough or the track list is still empty).
+    func findAlbum(name: String, artist: String, tracks: [Track]) async throws -> Outcome {
+        if let first = tracks.first,
+           !first.album.name.isEmpty,
+           !(first.artists.first?.name ?? "").isEmpty {
+            return try await find(first)
+        }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, !cleanArtist.isEmpty else { return .unmatched }
+        let artistSpellings = RecordingArtistName.spellings(of: cleanArtist)
+        guard !artistSpellings.isEmpty else { return .unmatched }
+        guard let hits = AppleMusicPage.search(try await searchPage("\(cleanName) \(cleanArtist)")) else { return .unmatched }
+        let albums = hits.albums.filter { hit in
+            Self.sameRelease(hit.title, cleanName)
+                && hit.artists.contains { !RecordingArtistName.spellings(of: $0).isDisjoint(with: artistSpellings) }
+        }
+        let exact = albums.filter { Self.exactTitle($0.title, cleanName) }
+        var opened = Set<String>()
+        var matched = false
+        for id in (exact.isEmpty ? albums : exact).map(\.id) where opened.count < Self.pageLimit && opened.insert(id).inserted {
+            try Task.checkCancellation()
+            guard let album = AppleMusicPage.album(try await albumPage(id)),
+                  Self.sameRelease(album.title, cleanName) else { continue }
+            matched = true
+            if let playlist = album.tallVideo ?? album.squareVideo {
+                return .video(albumID: album.id, playlist: playlist)
+            }
+        }
+        return matched ? .noVideo : .unmatched
+    }
+
+    /// Matches an artist page on Apple Music and returns its motion hero video.
+    func findArtist(name: String, aliases: [String] = []) async throws -> Outcome {
+        guard let artistPage else { return .unmatched }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return .unmatched }
+        var spellings = RecordingArtistName.spellings(of: cleanName)
+        for alias in aliases {
+            spellings.formUnion(RecordingArtistName.spellings(of: alias))
+        }
+        guard !spellings.isEmpty else { return .unmatched }
+        let primarySpellings = RecordingArtistName.spellings(of: cleanName)
+        guard let hits = AppleMusicPage.searchArtists(try await searchPage(cleanName)) else { return .unmatched }
+        let matching = hits.filter { !RecordingArtistName.spellings(of: $0.name).isDisjoint(with: spellings) }
+        let exact = matching.filter { !RecordingArtistName.spellings(of: $0.name).isDisjoint(with: primarySpellings) }
+        let ordered = exact.isEmpty ? matching : exact
+        var opened = Set<String>()
+        var matched = false
+        for hit in ordered where opened.count < 2 && opened.insert(hit.id).inserted {
+            try Task.checkCancellation()
+            guard let artist = AppleMusicPage.artist(try await artistPage(hit.id)) else { continue }
+            guard !RecordingArtistName.spellings(of: artist.name).isDisjoint(with: spellings) else { continue }
+            matched = true
+            if let playlist = artist.squareVideo ?? artist.wideVideo {
+                return .video(albumID: "artist-\(artist.id)", playlist: playlist)
+            }
         }
         return matched ? .noVideo : .unmatched
     }

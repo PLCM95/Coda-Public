@@ -243,8 +243,8 @@ private extension LyricLongToneEmphasis {
         static let fullExpansionDuration: TimeInterval = 2.8
         static let minimumExpansionAmount = 0.7
         static let maximumExpansionAmount = 1.0
-        static let fullGlowDuration: TimeInterval = 2.8
-        static let minimumGlowAmount = 0.32
-        static let maximumGlowAmount = 0.7
+        static let fullGlowDuration: TimeInterval = 2.6
+        static let minimumGlowAmount = 0.55
+        static let maximumGlowAmount = 1.0
     }
 }

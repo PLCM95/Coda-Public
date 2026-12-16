@@ -16,6 +16,11 @@ struct ArtistDetailView: View {
     @State private var errorMessage: String?
     @State private var refreshGate = PanelRefreshGate()
     @State private var authentication: String?
+    #if os(iOS)
+    @State private var motionCoverURL: URL?
+    @ObservedObject private var settings = SettingsManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #endif
 
     private let player = PlayerService.shared
     @Environment(\.openDestination) private var openDestination
@@ -27,6 +32,11 @@ struct ArtistDetailView: View {
 
     var phoneLayout = PhonePageLayout()
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
+    #if os(iOS)
+    private var motionCoverEnabled: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && usesPhoneHeader && settings.motionCoverEnabled && !reduceMotion
+    }
+    #endif
 
     init(artistID: Int) {
         self.artistID = artistID
@@ -103,6 +113,23 @@ struct ArtistDetailView: View {
         .panelRefresh(key: "artist:\(artistID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") {
             await load(force: $0)
         }
+        #if os(iOS)
+        .task(id: "\(artistID):\(artist?.name ?? ""):\(motionCoverEnabled)") {
+            guard motionCoverEnabled, let artist else {
+                motionCoverURL = nil
+                return
+            }
+            if let cached = MotionCoverStore.shared.cached(forArtist: artist.name) {
+                motionCoverURL = cached
+                return
+            }
+            motionCoverURL = nil
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            let url = await MotionCoverStore.shared.video(forArtist: artist.name, aliases: artist.alias)
+            guard !Task.isCancelled else { return }
+            motionCoverURL = url
+        }
+        #endif
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: artist == nil ? nil : errorMessage) { Task { await load() } }
         }
@@ -157,7 +184,8 @@ struct ArtistDetailView: View {
         // A paged horizontal shelf on every width, like the album shelves below.
         MusicTrackPanel(tracks: hotSongs, scrollsHorizontally: true,
                         showsHorizontalPanel: false, source: .artist(artistID),
-                                  context: artist.map { .artist(id: artistID, name: $0.name) })
+                        context: artist.map { .artist(id: artistID, name: $0.name) },
+                        showsLikeButton: true)
     }
 
     private var provider: MusicProvider { account.provider(for: artistID) }
@@ -234,7 +262,14 @@ struct ArtistDetailView: View {
             subtitle: artist.alias.isEmpty ? String(localized: "歌手") : artist.alias.joined(separator: " / "),
             avatarURL: nil,
             metadataText: catalogText(artist),
-            circularArtwork: true, showsAvatar: false, fullBleedArtwork: true
+            circularArtwork: true, showsAvatar: false, fullBleedArtwork: true,
+            motionCoverURL: {
+                #if os(iOS)
+                return motionCoverEnabled ? motionCoverURL : nil
+                #else
+                return nil
+                #endif
+            }()
         ) {
             detailActions(artist)
         }
@@ -353,7 +388,8 @@ struct ArtistSectionView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 if section == .songs {
                     MusicTrackPanel(tracks: songs, source: .artist(artistID),
-                                    context: artistName.map { .artist(id: artistID, name: $0) })
+                                    context: artistName.map { .artist(id: artistID, name: $0) },
+                                    showsLikeButton: true)
                 } else {
                     CardGrid(compactColumns: section == .similar ? 3 : 2) {
                         if section == .similar {

@@ -257,9 +257,12 @@ final class NowPlayingManager {
         if let line {
             info[MPMediaItemPropertyTitle] = line
             info[MPMediaItemPropertyArtist] = "\(track.name) - \(track.artistNames)"
+            // Upstream: drop the album name while a lyric line is shown.
+            info.removeValue(forKey: MPMediaItemPropertyAlbumTitle)
         } else {
             info[MPMediaItemPropertyTitle] = track.name
             info[MPMediaItemPropertyArtist] = track.artistNames
+            info[MPMediaItemPropertyAlbumTitle] = track.album.name
         }
         let elapsed = player.livePlaybackTime
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed

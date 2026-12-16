@@ -18,6 +18,11 @@ struct AlbumDetailView: View {
     @State private var searchFocused = false
     @State private var showSearch = false
     @State private var isSubscribing = false
+    #if os(iOS)
+    @State private var motionCoverURL: URL?
+    @ObservedObject private var settings = SettingsManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #endif
     @ObservedObject private var downloads = DownloadManager.shared
 
     private let player = PlayerService.shared
@@ -30,6 +35,11 @@ struct AlbumDetailView: View {
 
     var phoneLayout = PhonePageLayout()
     private var usesPlaylistStyle: Bool { phoneLayout.isEnabled }
+    #if os(iOS)
+    private var motionCoverEnabled: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && usesPlaylistStyle && settings.motionCoverEnabled && !reduceMotion
+    }
+    #endif
 
     private var displayedTracks: [Track] {
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -88,6 +98,24 @@ struct AlbumDetailView: View {
         .onChange(of: album?.picUrl) { cover in
             RecentCollectionHistory.shared.rememberCover(kind: .album, id: albumID, coverURL: cover)
         }
+        #if os(iOS)
+        .task(id: "\(albumID):\(album?.name ?? ""):\(tracks.first?.id ?? 0):\(motionCoverEnabled)") {
+            guard motionCoverEnabled, let album else {
+                motionCoverURL = nil
+                return
+            }
+            let artistName = album.artist?.name ?? albumArtistName ?? ""
+            if let cached = MotionCoverStore.shared.cached(forAlbumName: album.name, artist: artistName, tracks: tracks) {
+                motionCoverURL = cached
+                return
+            }
+            motionCoverURL = nil
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            let url = await MotionCoverStore.shared.video(forAlbumName: album.name, artist: artistName, tracks: tracks)
+            guard !Task.isCancelled else { return }
+            motionCoverURL = url
+        }
+        #endif
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: album == nil || savedCollectionID != nil ? nil : errorMessage) {
                 Task { await load() }
@@ -287,6 +315,13 @@ struct AlbumDetailView: View {
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: String(localized: "在专辑中搜索"),
             fullBleedArtwork: usesPlaylistStyle,
+            motionCoverURL: {
+                #if os(iOS)
+                return motionCoverEnabled ? motionCoverURL : nil
+                #else
+                return nil
+                #endif
+            }(),
             showsInlineSearch: !usesPlaylistStyle
         ) {
             PlaylistPrimaryActions(

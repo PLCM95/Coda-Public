@@ -217,7 +217,7 @@ public class RemoteAudioSource: AudioStreamSource {
         relativePosition = 0
         seekOffset = offset
 
-        if !supportsSeek, offset != relativePosition {
+        if !supportsSeek, offset != relativePosition, networkingClient.cachedChunkReader == nil {
             return
         }
 
@@ -276,6 +276,17 @@ public class RemoteAudioSource: AudioStreamSource {
                 }
                 return
             }
+            // When seeking back to byte 0 (e.g. VBR MP3 or FLAC without a seek table),
+            // serve already-cached bytes directly from local disk instead of re-fetching
+            // the whole file over HTTP.
+            if qmcDecryptor == nil, qishuiSourceURL == nil, parsedHeaderOutput != nil,
+               let reader = networkingClient.cachedChunkReader,
+               let slice = reader(0, 262_144) {
+                streamOperationQueue.isSuspended = false
+                metadataStreamProcessor.delegate = self
+                pumpCachedChunk(at: 0, slice: slice, generation: generation)
+                return
+            }
             openFromStart(generation: generation)
         } else {
             if mp4Restructure.dataOptimized {
@@ -289,7 +300,7 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private func openFromCacheOrNetwork(seek seekOffset: Int, generation: Int) {
         if let reader = networkingClient.cachedChunkReader,
-           let slice = reader(Int64(seekOffset), 65_536) {
+           let slice = reader(Int64(seekOffset), 262_144) {
             streamOperationQueue.isSuspended = false
             metadataStreamProcessor.delegate = self
             pumpCachedChunk(at: Int64(seekOffset), slice: slice, generation: generation)
@@ -309,7 +320,7 @@ public class RemoteAudioSource: AudioStreamSource {
                 return
             }
             if let reader = self.networkingClient.cachedChunkReader,
-               let nextSlice = reader(nextOffset, 65_536) {
+               let nextSlice = reader(nextOffset, 262_144) {
                 self.pumpCachedChunk(at: nextOffset, slice: nextSlice, generation: generation)
             } else {
                 self.doPerfomOpen(seek: Int(nextOffset), generation: generation)

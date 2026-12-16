@@ -29,6 +29,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var wantsPlayback = false
     private var playbackRate: Float = 1
     private var outputVolume: Float = 1
+    private var spectrumTapEnabled = true
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
     var cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)?
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
@@ -115,7 +116,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
         autoMixEqualizer.attach(to: player)
-        if let sampleSink {
+        if spectrumTapEnabled, let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
         }
         return await withCheckedContinuation { continuation in
@@ -144,6 +145,21 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     func play(atRate rate: Float) { self.rate = rate }
+
+    /// Removes or re-installs the mainMixerNode audio tap so background playback
+    /// does not allocate and copy PCM buffers on every audio render slice.
+    func setSpectrumTapEnabled(_ enabled: Bool) {
+        guard spectrumTapEnabled != enabled else { return }
+        spectrumTapEnabled = enabled
+        guard let player else { return }
+        if enabled {
+            if let sampleSink, !player.frameFiltering.hasEntries {
+                player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
+            }
+        } else {
+            player.frameFiltering.remove(entry: "coda.spectrum")
+        }
+    }
 
     func setAutoMixEqualizer(lowGain: Float, midGain: Float, highGain: Float) {
         autoMixEqualizer.setGains(low: lowGain, mid: midGain, high: highGain)
@@ -227,7 +243,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             isSeeking = false
             player.volume = outputVolume
             if wantsPlayback {
-                player.setRenderGain(1, rampDuration: 0.012)
+                player.setRenderGain(1, rampDuration: 0.025)
             } else {
                 player.pause()
             }
@@ -315,14 +331,21 @@ final class AutoMixEqualizerProcessor {
             band.frequency = Float(frequency)
             band.bandwidth = 1.4
             band.gain = 0
-            band.bypass = false
+            band.bypass = true
         }
+        equalizer.bypass = true
         self.equalizer = equalizer
         player.attach(nodes: [equalizer])
     }
 
     func setGains(low: Float, mid: Float, high: Float) {
         guard let equalizer else { return }
-        for (band, gain) in zip(equalizer.bands, [low, mid, high]) { band.gain = gain }
+        let gains = [low, mid, high]
+        let isFlat = gains.allSatisfy { abs($0) < 0.01 }
+        equalizer.bypass = isFlat
+        for (band, gain) in zip(equalizer.bands, gains) {
+            band.gain = gain
+            band.bypass = abs(gain) < 0.01
+        }
     }
 }

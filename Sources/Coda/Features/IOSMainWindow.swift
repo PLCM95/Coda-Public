@@ -887,7 +887,9 @@ public struct IOSMainWindow: View {
             .environment(\.openDestination, destinationRouter.action(openDestination))
             .modifier(PlaybackLifecycle())
             .modifier(PluginInterfaceHost())
-            .modifier(PlayerChromeGate { ScreenAwake(enabled: settings.keepNowPlayingAwake && $0) })
+            .modifier(PlayerChromeGate {
+                ScreenAwake(enabled: settings.keepNowPlayingAwake, nowPlayingVisible: $0)
+            })
             .task {
                 // Prepare independently of authentication/download setup and page transitions.
                 _ = await ArtworkFlowRenderer.prepared()
@@ -1626,8 +1628,6 @@ enum NativeTabPush {
     }
 }
 
-/// Holds off auto-lock while `enabled`. Reapplied on activation so nothing
-/// that touched the app-wide flag in between can leave it out of step.
 /// Applies a modifier that depends on whether the player is shown, observing
 /// the flag here rather than in `IOSMainWindow.body` (see its `player`).
 private struct PlayerChromeGate<Gated: ViewModifier>: ViewModifier {
@@ -1691,24 +1691,117 @@ private struct PlayerChromeTopOverlay: ViewModifier {
     }
 }
 
+/// Holds off auto-lock only while the setting is on, the player is shown
+/// and this scene is active. This modifier never touches the app-wide
+/// idle-timer flag itself; it reports what it wants to
+/// `ScreenAwakeCoordinator`, the flag's single owner.
+///
+/// Reporting is level-triggered: every input change re-reports the value
+/// recomputed from all current inputs. The previous version wrote the
+/// flag from `onChange(of: awake)` alone, so a single missed delivery —
+/// scene-phase updates are not guaranteed to reach a view while its scene
+/// is backgrounding, and this process stays alive for background audio —
+/// left `isIdleTimerDisabled` stuck on app-wide, and no later change
+/// could clear it because the derived `awake` never flipped again
+/// (closing the player or returning to a non-player page kept it
+/// `false` → `false`). Now any later input change, appearance or
+/// foreground return re-reports and the coordinator re-applies.
 private struct ScreenAwake: ViewModifier {
     let enabled: Bool
+    let nowPlayingVisible: Bool
     @Environment(\.scenePhase) private var scenePhase
+    /// One entry per window, so several scenes (iPad) cannot clear each
+    /// other's request, and a disappearing window removes only its own.
+    @State private var ownerID = UUID()
 
-    /// Recomputed from every input on each change, so leaving the player,
-    /// flipping the setting, or backgrounding the app always restores the
-    /// idle timer instead of leaving it disabled app-wide.
-    private var awake: Bool { enabled && scenePhase == .active }
+    private var awake: Bool { enabled && nowPlayingVisible && scenePhase == .active }
 
     func body(content: Content) -> some View {
         content
-            .onAppear { apply(awake) }
-            .onDisappear { apply(false) }
-            .onChange(of: awake) { apply($0) }
+            .onAppear { report() }
+            .onDisappear { withdraw() }
+            .onChange(of: enabled) { _ in report() }
+            .onChange(of: nowPlayingVisible) { _ in report() }
+            .onChange(of: scenePhase) { _ in report() }
+            // Foreground return re-reports from current inputs even if a
+            // change landed while the scene was backgrounded and its
+            // `onChange` was never delivered.
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIApplication.didBecomeActiveNotification)) { _ in report() }
     }
 
-    private func apply(_ awake: Bool) {
-        UIApplication.shared.isIdleTimerDisabled = awake
+    private func report() {
+        let ownerID = ownerID
+        let awake = awake
+        MainActor.assumeIsolated {
+            ScreenAwakeCoordinator.shared.update(ownerID, wantsAwake: awake)
+        }
+    }
+
+    private func withdraw() {
+        let ownerID = ownerID
+        MainActor.assumeIsolated {
+            ScreenAwakeCoordinator.shared.remove(ownerID)
+        }
+    }
+}
+
+/// Single owner of `UIApplication.isIdleTimerDisabled`. Windows report
+/// whether they want the screen held awake; the flag is on only while at
+/// least one window wants it and the app itself is active.
+///
+/// The app-active half is driven by UIKit notifications, not SwiftUI's
+/// scene phase, as a belt-and-braces path: resigning active or entering
+/// the background restores the idle timer immediately, even if no view
+/// ever receives the scene-phase change. Applying is idempotent, so
+/// duplicate reports and notifications are harmless.
+@MainActor
+private final class ScreenAwakeCoordinator {
+    static let shared = ScreenAwakeCoordinator()
+
+    private var wantsAwakeByOwner: [UUID: Bool] = [:]
+    private var appIsActive: Bool
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        appIsActive = UIApplication.shared.applicationState == .active
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(forName: UIApplication.willResignActiveNotification,
+                               object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setAppActive(false) }
+            },
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                               object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setAppActive(false) }
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                               object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setAppActive(true) }
+            },
+        ]
+    }
+
+    func update(_ owner: UUID, wantsAwake: Bool) {
+        wantsAwakeByOwner[owner] = wantsAwake
+        apply()
+    }
+
+    func remove(_ owner: UUID) {
+        wantsAwakeByOwner[owner] = nil
+        apply()
+    }
+
+    private func setAppActive(_ active: Bool) {
+        appIsActive = active
+        apply()
+    }
+
+    private func apply() {
+        let awake = appIsActive && wantsAwakeByOwner.values.contains(true)
+        if UIApplication.shared.isIdleTimerDisabled != awake {
+            UIApplication.shared.isIdleTimerDisabled = awake
+        }
     }
 }
 

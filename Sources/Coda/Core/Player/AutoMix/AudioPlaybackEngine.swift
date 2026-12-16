@@ -73,6 +73,10 @@ final class AudioPlaybackEngine {
         get { activeDeck.httpDataSink }
         set { activeDeck.httpDataSink = newValue }
     }
+    var cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? {
+        get { activeDeck.cachedChunkReader }
+        set { activeDeck.cachedChunkReader = newValue }
+    }
     var sampleSink: ((AVAudioPCMBuffer) -> Void)? {
         get { activeDeck.sampleSink }
         set { activeDeck.sampleSink = newValue }
@@ -81,7 +85,13 @@ final class AudioPlaybackEngine {
     var rate: Float {
         get { activeDeck.rate }
         set {
-            if newValue == 0 { pause() } else { wantsPlayback = true; activeDeck.rate = newValue }
+            if newValue == 0 {
+                pause()
+            } else {
+                wantsPlayback = true
+                activeDeck.rate = newValue
+                if controller.hasPreparedTransition { startClock() }
+            }
         }
     }
 
@@ -97,8 +107,8 @@ final class AudioPlaybackEngine {
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
               startTimeout: TimeInterval? = nil) async -> Bool {
         controller.cancel(wantsPlayback: false)
+        stopClock()
         wantsPlayback = autoplay
-        startClock()
         return await activeDeck.load(source, identifier: identifier, startAt: startAt, autoplay: autoplay,
                                      bufferDuration: bufferDuration, startTimeout: startTimeout)
     }
@@ -107,12 +117,17 @@ final class AudioPlaybackEngine {
         wantsPlayback = true
         activeDeck.play()
         controller.resumeIncomingIfNeeded()
-        startClock()
+        if controller.hasPreparedTransition { startClock() }
     }
 
     func pause() {
         wantsPlayback = false
         controller.pauseAll()
+        stopClock()
+    }
+
+    func setSpectrumTapEnabled(_ enabled: Bool) {
+        for deck in decks { deck.setSpectrumTapEnabled(enabled) }
     }
 
     func seek(to seconds: TimeInterval) {
@@ -134,28 +149,51 @@ final class AudioPlaybackEngine {
 
     func prepareAutoMix(_ source: PlaybackSource, identifier: Int, plan: AutoMixTransitionPlan,
                         httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
+                        cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
                         sampleSink: ((AVAudioPCMBuffer) -> Void)?) async {
         await controller.prepare(source, identifier: identifier, plan: plan,
-                                 httpDataSink: httpDataSink, sampleSink: sampleSink)
+                                 httpDataSink: httpDataSink,
+                                 cachedChunkReader: cachedChunkReader,
+                                 sampleSink: sampleSink)
         controller.startIfNeeded(wantsPlayback: wantsPlayback)
+        if controller.hasPreparedTransition { startClock() }
     }
 
-    func cancelAutoMix() { controller.cancel(wantsPlayback: wantsPlayback) }
+    func cancelAutoMix() {
+        controller.cancel(wantsPlayback: wantsPlayback)
+        stopClock()
+    }
 
     // MARK: Wiring
 
-    /// Polls the hand-over start the way MeloX's engine clock does: the
-    /// transition begins on the first tick past the plan's start time.
+    /// Polls the hand-over start only while a dual-deck prepared transition is
+    /// actually waiting to begin; completely idle during normal playback
+    /// (saving 10Hz main-thread wakeups in the background).
     private func startClock() {
-        guard clockTask == nil else { return }
+        guard clockTask == nil, wantsPlayback, controller.hasPreparedTransition else { return }
         clockTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
-                guard let self else { return }
+                guard let self, self.controller.hasPreparedTransition else {
+                    self?.clockTask = nil
+                    return
+                }
+                let intervalNs: UInt64 = self.controller.isNearPreparedStart
+                    ? 20_000_000
+                    : 100_000_000
+                do { try await Task.sleep(nanoseconds: intervalNs) } catch { return }
+                guard self.controller.hasPreparedTransition else {
+                    self.clockTask = nil
+                    return
+                }
                 guard self.activeDeck.state == .playing else { continue }
                 self.controller.startIfNeeded(wantsPlayback: self.wantsPlayback)
             }
         }
+    }
+
+    private func stopClock() {
+        clockTask?.cancel()
+        clockTask = nil
     }
 
     private func isActive(_ deck: AudioPlaybackDeck) -> Bool { deck === activeDeck }

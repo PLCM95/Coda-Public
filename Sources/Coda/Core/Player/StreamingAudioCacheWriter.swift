@@ -36,11 +36,12 @@ final class StreamingAudioCacheWriter {
                     Task { @MainActor in
                         do {
                             let completed = try result.get()
-                            guard SettingsManager.shared.enableAudioCache,
-                                  let ext = fileExtension(url: url, contentType: completed.contentType) else {
+                            guard SettingsManager.shared.enableAudioCache else {
                                 try? await cache.discard(session)
                                 return
                             }
+                            let ext = fileExtension(url: url, contentType: completed.contentType,
+                                                    partialFileURL: session.partialFileURL)
                             switch try await cache.commitAndRetain(session, byteCount: completed.byteCount,
                                 contentType: completed.contentType, fileExtension: ext) {
                             case .retained(let entry, let lease):
@@ -50,9 +51,9 @@ final class StreamingAudioCacheWriter {
                                 } else {
                                     try? await cache.release(lease)
                                 }
-                                await QueuePrefetcher.keepPlaybackData(track: track)
                                 await DownloadManager.shared.refreshCachedTracks()
                                 onCompleted?()
+                                await QueuePrefetcher.keepPlaybackData(track: track)
                             case .deferredDiscard, .rejectedForCurrentLimit:
                                 try? await cache.discard(session)
                             }
@@ -73,11 +74,19 @@ final class StreamingAudioCacheWriter {
         }
     }
 
-    private static func fileExtension(url: URL, contentType: String?) -> String? {
+    private static func fileExtension(url: URL, contentType: String?, partialFileURL: URL) -> String {
         if CachingAudioResourceLoader.resourceContentType(for: url.pathExtension) != nil {
             return url.pathExtension.lowercased()
         }
-        return CachingAudioResourceLoader.fileExtension(for: URL(fileURLWithPath: "/audio"), contentType: contentType)
+        if let fromContentType = CachingAudioResourceLoader.fileExtension(
+            for: URL(fileURLWithPath: "/audio"), contentType: contentType) {
+            return fromContentType
+        }
+        if let header = try? WholeFileDownload.audioHeader(of: partialFileURL),
+           let sniffed = WholeFileDownload.fileExtension(header: header) {
+            return sniffed
+        }
+        return "audio"
     }
 
     nonisolated func receive(_ chunk: HTTPAudioDataChunk) { file.receive(chunk) }

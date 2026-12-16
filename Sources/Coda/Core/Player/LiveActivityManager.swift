@@ -67,7 +67,6 @@ final class LiveActivityManager: ObservableObject {
 
     private weak var player: PlayerService?
     private var cancellables: Set<AnyCancellable> = []
-    private var heartbeatTask: Task<Void, Never>?
     /// Ends the activity 3 s after a pause unless playback resumes —
     /// absorbs buffering/track-transition flicker of `isPlaying`.
     private var pauseEndTask: Task<Void, Never>?
@@ -221,22 +220,6 @@ final class LiveActivityManager: ObservableObject {
                 }
             }
         }
-        // Heartbeat: while playing, renew the rolling 60 s stale date
-        // every 30 s. If the app is killed without a termination
-        // callback, the leftover activity expires within a minute
-        // instead of lingering until the track would have ended.
-        // Never renews while paused — pause ends the activity.
-        heartbeatTask?.cancel()
-        heartbeatTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    guard let self, self.isPlaying else { return }
-                    self.refresh()
-                }
-            }
-        }
         refresh()
         #endif
     }
@@ -309,7 +292,7 @@ final class LiveActivityManager: ObservableObject {
         do {
             try controller.apply(state, trackID: track.id,
                                  artworkURL: track.album.picUrl?.resizedImageURL(240),
-                                 staleDate: now.addingTimeInterval(60))
+                                 staleDate: staleDate(from: now, duration: duration, position: position))
             statusText = "运行中"
         } catch PlaybackActivityController.ApplyError.activitiesDisabled {
             statusText = "系统已关闭实时活动"
@@ -369,6 +352,19 @@ final class LiveActivityManager: ObservableObject {
             return nil
         }
         return AudioQualityOption(quality: quality, title: "").badgeText
+    }
+
+    /// The track's end plus a minute of grace, capped at the system's
+    /// eight-hour activity limit. Only called while playing; pause ends
+    /// the activity instead of parking it with a stale date. The stale
+    /// date only marks the activity stale — it does not remove it — so
+    /// there is no periodic renewal: removal is the state machine's job
+    /// (pause debounce, disable, synchronous end on termination). An
+    /// unknown duration yields a near stale date, which the duration
+    /// change refresh then extends.
+    private func staleDate(from now: Date, duration: TimeInterval, position: TimeInterval) -> Date {
+        let remaining = duration > 0 ? max(duration - position, 0) : 0
+        return now.addingTimeInterval(min(remaining + 60, 8 * 3600))
     }
 
     @available(iOS 16.1, *)

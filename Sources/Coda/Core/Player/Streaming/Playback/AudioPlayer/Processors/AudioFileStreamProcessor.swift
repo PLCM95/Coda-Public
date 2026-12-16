@@ -149,12 +149,9 @@ final class AudioFileStreamProcessor {
     /// - parameter toFormat: An `AudioStreamBasicDescription` indicating the local format in which the fromFormat will be converted to.
     func createAudioConverter(from fromFormat: AudioStreamBasicDescription, to toFormat: AudioStreamBasicDescription) {
         var inputFormat = fromFormat
-        if let converter = audioConverter {
-            if memcmp(&inputFormat, &self.inputFormat, MemoryLayout<AudioStreamBasicDescription>.size) == 0 {
-                AudioConverterReset(converter)
-                return
-            }
-        }
+        // Always rebuild the converter for each new stream so residual decoder
+        // state or mismatched AAC magic cookies from the previous track
+        // cannot produce a click/pop on the first decoded packets.
         disposeAudioConverter()
 
         var classDesc = AudioClassDescription()
@@ -426,9 +423,7 @@ final class AudioFileStreamProcessor {
         )
         convertInfo.audioBuffer.mData = UnsafeMutableRawPointer(mutating: inInputData)
         convertInfo.audioBuffer.mDataByteSize = inNumberBytes
-        if let playingAudioStreamFormat = playerContext.audioPlayingEntry?.audioStreamFormat {
-            convertInfo.audioBuffer.mNumberChannels = playingAudioStreamFormat.mChannelsPerFrame
-        }
+        convertInfo.audioBuffer.mNumberChannels = entry.audioStreamFormat.mChannelsPerFrame
 
         updateProcessedPackets(
             inPacketDescriptions: inPacketDescriptions,

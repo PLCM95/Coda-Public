@@ -27,7 +27,7 @@ enum LyricHighlightRevealProgress {
             timing: timing,
             duration: duration
         )
-        let regularProgress = smootherStep(rawProgress)
+        let regularProgress = 0.42 * rawProgress + 0.58 * (1 - pow(1 - rawProgress, 2.2))
         guard duration > Metrics.attackDuration + finishDuration else {
             return regularProgress
         }
@@ -90,10 +90,10 @@ enum LyricHighlightRevealProgress {
 
 private extension LyricHighlightRevealProgress {
     enum Metrics {
-        static let attackDuration: TimeInterval = 0.3
+        static let attackDuration: TimeInterval = 0.26
         static let releaseDuration: TimeInterval = 0.16
-        static let attackContribution = 0.82
-        static let continuousContribution = 0.08
-        static let releaseContribution = 0.1
+        static let attackContribution = 0.84
+        static let continuousContribution = 0.07
+        static let releaseContribution = 0.09
     }
 }

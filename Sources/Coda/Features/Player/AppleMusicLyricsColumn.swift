@@ -166,7 +166,7 @@ struct AppleMusicLyricsColumn: View {
                         }
                         Color.clear.frame(height: viewport.size.height * (1 - anchor.y))
                     }
-                    .padding(.horizontal, flushPanelEdges ? 0 : 28)
+                    .padding(.horizontal, flushPanelEdges ? 24 : 28)
                     .coordinateSpace(name: "appleMusicLyricContent")
                     .background {
                         GeometryReader { content in
@@ -205,6 +205,7 @@ struct AppleMusicLyricsColumn: View {
                 .mask {
                     lyricsViewportMask(height: viewport.size.height)
                 }
+                .padding(.horizontal, flushPanelEdges ? -24 : 0)
                 .task(id: movement?.id) {
                     #if os(macOS)
                     await runDesktopMovement(proxy: proxy, height: viewport.size.height)
@@ -967,7 +968,7 @@ private struct AppleMusicLyricRow: View, Equatable {
             // A transparent shadow still costs an offscreen pass per visible row.
             // Karaoke glyphs carry their own glow; blurring the whole row again
             // on every wipe frame drops frames.
-            .shadow(color: .white.opacity(glows ? 0.14 : 0), radius: glows ? 12 : 0)
+            .shadow(color: .white.opacity(glows ? 0.26 : 0), radius: glows ? 16 : 0)
             .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
                        value: opacity)
             .blur(radius: blur)

@@ -1010,10 +1010,12 @@ final class CachingAudioResourceLoader: NSObject {
             .first?.lowercased()
         switch normalizedContentType {
         case "audio/mpeg", "audio/mp3": return "mp3"
-        case "audio/mp4", "audio/x-m4a": return "m4a"
-        case "audio/aac": return "aac"
+        case "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/mp4a-latm": return "m4a"
+        case "audio/aac", "audio/x-aac": return "aac"
         case "audio/flac", "audio/x-flac": return "flac"
-        case "audio/ogg": return "ogg"
+        case "audio/ogg", "audio/opus": return "ogg"
+        case "audio/wav", "audio/x-wav": return "wav"
+        case "audio/webm": return "webm"
         default: return nil
         }
     }

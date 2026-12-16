@@ -24,6 +24,14 @@ final class AudioPlayerRenderProcessor: NSObject {
     private var gainStepPerFrame: Float = 0.0
     private var fadeCompletion: (() -> Void)?
 
+    // Seam de-click state (audio render thread only): cancels any instantaneous
+    // sample discontinuity at a track boundary within the render stream.
+    private var seamDeclickTotalFrames: Int = 0
+    private var seamDeclickRemaining: Int = 0
+    private var seamDeclickOffset: [Float] = []
+    private var seamPendingCapture = false
+    private var seamLastSampleA: [Float] = []
+
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
          outputAudioFormat: AudioStreamBasicDescription)
@@ -213,12 +221,25 @@ final class AudioPlayerRenderProcessor: NSObject {
         let lastFramePlayed = currentPlayingEntry.framesState.played == currentPlayingEntry.framesState.lastFrameQueued
 
         currentPlayingEntry.lock.unlock()
+        var armedSeamThisCallback = false
         if signal || lastFramePlayed {
             playerContext.entriesLock.lock()
             let entry = playerContext.audioPlayingEntry
             playerContext.entriesLock.unlock()
             if lastFramePlayed, playingEntry === entry {
+                let boundaryFrame = framesPlayedForCurrent
                 audioFinishedPlaying?(playingEntry)
+
+                // Check if playback immediately advanced to a next entry in this engine.
+                playerContext.entriesLock.lock()
+                let advancedEntry = playerContext.audioPlayingEntry
+                playerContext.entriesLock.unlock()
+                if let advancedEntry, advancedEntry !== playingEntry {
+                    armSeamDeclick(buffer: bufferList.mBuffers,
+                                   boundaryFrame: boundaryFrame,
+                                   totalFrames: Int(totalFramesCopied))
+                    armedSeamThisCallback = true
+                }
 
                 while extraFramesPlayedNotAssigned > 0 {
                     playerContext.entriesLock.lock()
@@ -254,10 +275,99 @@ final class AudioPlayerRenderProcessor: NSObject {
             }
         }
 
+        if !armedSeamThisCallback {
+            applySeamDeclickIfNeeded(buffer: bufferList.mBuffers, totalFrames: Int(totalFramesCopied))
+        }
+
         rendererContext.inputAudioBufferList[0].mBuffers.mDataByteSize = bufferList.mBuffers.mDataByteSize
         rendererContext.inputAudioBufferList[0].mBuffers.mNumberChannels = outputAudioFormat.mChannelsPerFrame
 
         return UnsafePointer(rendererContext.inputAudioBufferList)
+    }
+
+    private func armSeamDeclick(buffer: AudioBuffer, boundaryFrame: Int, totalFrames: Int) {
+        guard outputAudioFormat.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              outputAudioFormat.mBitsPerChannel == 32,
+              let rawData = buffer.mData else { return }
+        let channels = max(Int(outputAudioFormat.mChannelsPerFrame), 1)
+        let samples = rawData.assumingMemoryBound(to: Float.self)
+        let rampFrames = max(32, Int((outputAudioFormat.mSampleRate * 0.0025).rounded()))
+
+        if seamLastSampleA.count != channels { seamLastSampleA = Array(repeating: 0, count: channels) }
+        if seamDeclickOffset.count != channels { seamDeclickOffset = Array(repeating: 0, count: channels) }
+
+        if boundaryFrame > 0 && boundaryFrame <= totalFrames {
+            for ch in 0..<channels {
+                seamLastSampleA[ch] = samples[(boundaryFrame - 1) * channels + ch]
+            }
+        } else {
+            for ch in 0..<channels { seamLastSampleA[ch] = 0 }
+        }
+
+        if boundaryFrame < totalFrames {
+            // Next track's frame 0 is already inside this buffer at `boundaryFrame`.
+            var maxDiff: Float = 0
+            for ch in 0..<channels {
+                let diff = seamLastSampleA[ch] - samples[boundaryFrame * channels + ch]
+                seamDeclickOffset[ch] = diff
+                maxDiff = max(maxDiff, abs(diff))
+            }
+            if maxDiff > 0.015 {
+                seamDeclickTotalFrames = rampFrames
+                seamDeclickRemaining = rampFrames
+                applySeamDeclickRange(samples: samples, channels: channels,
+                                      startFrame: boundaryFrame, endFrame: totalFrames)
+            }
+            seamPendingCapture = false
+        } else {
+            // Track A ended right on the buffer boundary; capture Track B's frame 0 on next callback.
+            seamDeclickTotalFrames = rampFrames
+            seamPendingCapture = true
+        }
+    }
+
+    private func applySeamDeclickIfNeeded(buffer: AudioBuffer, totalFrames: Int) {
+        guard totalFrames > 0, (seamPendingCapture || seamDeclickRemaining > 0),
+              outputAudioFormat.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              outputAudioFormat.mBitsPerChannel == 32,
+              let rawData = buffer.mData else { return }
+        let channels = max(Int(outputAudioFormat.mChannelsPerFrame), 1)
+        let samples = rawData.assumingMemoryBound(to: Float.self)
+
+        if seamPendingCapture {
+            seamPendingCapture = false
+            if seamDeclickOffset.count != channels { seamDeclickOffset = Array(repeating: 0, count: channels) }
+            var maxDiff: Float = 0
+            for ch in 0..<channels {
+                let diff = (ch < seamLastSampleA.count ? seamLastSampleA[ch] : 0) - samples[ch]
+                seamDeclickOffset[ch] = diff
+                maxDiff = max(maxDiff, abs(diff))
+            }
+            if maxDiff > 0.015 {
+                seamDeclickRemaining = seamDeclickTotalFrames
+            }
+        }
+        if seamDeclickRemaining > 0 {
+            applySeamDeclickRange(samples: samples, channels: channels, startFrame: 0, endFrame: totalFrames)
+        }
+    }
+
+    private func applySeamDeclickRange(samples: UnsafeMutablePointer<Float>, channels: Int,
+                                       startFrame: Int, endFrame: Int) {
+        guard seamDeclickTotalFrames > 0, seamDeclickRemaining > 0 else { return }
+        let count = min(seamDeclickRemaining, max(endFrame - startFrame, 0))
+        let total = Float(seamDeclickTotalFrames)
+        for i in 0..<count {
+            let progress = Float(seamDeclickTotalFrames - seamDeclickRemaining + 1) / total
+            let t = 1.0 - progress
+            // Smoothstep decay from 1.0 -> 0.0 over ~2.5ms
+            let weight = t * t * (3.0 - 2.0 * t)
+            let frameBase = (startFrame + i) * channels
+            for ch in 0..<channels {
+                samples[frameBase + ch] += seamDeclickOffset[ch] * weight
+            }
+            seamDeclickRemaining -= 1
+        }
     }
 
     func setGain(_ gain: Float, rampDuration: TimeInterval = 0, completion: (() -> Void)? = nil) {
@@ -315,8 +425,10 @@ final class AudioPlayerRenderProcessor: NSObject {
                     step = 0
                 }
             }
+            // Smoothstep S-curve avoids derivative corners at ramp start/end.
+            let shaped = gain * gain * (3.0 - 2.0 * gain)
             for ch in 0..<channels {
-                samples[frame * channels + ch] *= gain
+                samples[frame * channels + ch] *= shaped
             }
         }
 

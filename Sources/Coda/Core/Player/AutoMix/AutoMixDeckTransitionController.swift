@@ -110,6 +110,7 @@ final class AutoMixDeckTransitionController {
         identifier: Int,
         plan: AutoMixTransitionPlan,
         httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
+        cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
         sampleSink: ((AVAudioPCMBuffer) -> Void)?
     ) async {
         guard plan.duration > 0 else { return }
@@ -121,6 +122,7 @@ final class AutoMixDeckTransitionController {
         deckGains[deckIndex] = 0
         applyOutputVolumes()
         deck.httpDataSink = httpDataSink
+        deck.cachedChunkReader = cachedChunkReader
         deck.sampleSink = sampleSink
         let ready = await deck.load(
             source.url, identifier: identifier, startAt: plan.incomingStartTime,
@@ -223,6 +225,14 @@ final class AutoMixDeckTransitionController {
                     progress: progress
                 )
         )
+    }
+
+    /// True during the final 1.5s before a prepared transition so the engine clock
+    /// can tighten its polling interval for an accurate hand-over start.
+    var isNearPreparedStart: Bool {
+        guard activeTransition == nil, let preparedTransition,
+              let current = activeDeck.currentPlaybackTime else { return false }
+        return preparedTransition.plan.outgoingStartTime - current <= 1.5
     }
 
     func startIfNeeded(wantsPlayback: Bool) {
