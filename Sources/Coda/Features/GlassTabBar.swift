@@ -738,6 +738,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private let titleClip = UIView()
         private let titleLabel = UILabel()
         private let duplicateLabel = UILabel()
+        private let subtitleLabel = UILabel()
         private let marqueeStrip = UIView()
         private var imageTask: Task<Void, Never>?
         private var loadedURL: URL?
@@ -766,8 +767,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             marqueeStrip.backgroundColor = .clear
             titleClip.addSubview(marqueeStrip)
 
-            let baseFont = UIFont.preferredFont(forTextStyle: .footnote)
-            let semiboldFont = UIFont.systemFont(ofSize: baseFont.pointSize, weight: .semibold)
+            let semiboldFont = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
             for label in [titleLabel, duplicateLabel] {
                 label.font = semiboldFont
                 label.textColor = .label
@@ -776,6 +776,12 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 marqueeStrip.addSubview(label)
             }
             duplicateLabel.isHidden = true
+
+            subtitleLabel.font = UIFont.systemFont(ofSize: 10)
+            subtitleLabel.textColor = UIColor.label.withAlphaComponent(0.62)
+            subtitleLabel.numberOfLines = 1
+            subtitleLabel.lineBreakMode = .byTruncatingTail
+            addSubview(subtitleLabel)
         }
 
         required init?(coder: NSCoder) { fatalError() }
@@ -786,7 +792,9 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             imageView.frame = CGRect(x: 0, y: (bounds.height - size) / 2, width: size, height: size)
             let textX = size + 8
             let textW = max(0, bounds.width - textX)
-            titleClip.frame = CGRect(x: textX, y: 0, width: textW, height: bounds.height)
+            let textTop = max(0, (bounds.height - 28) / 2)
+            titleClip.frame = CGRect(x: textX, y: textTop, width: textW, height: 16)
+            subtitleLabel.frame = CGRect(x: textX, y: textTop + 16, width: textW, height: 12)
             let clipWidthChanged = abs(textW - lastLaidOutClipWidth) > 0.5
             lastLaidOutClipWidth = textW
             layoutMarqueeContent()
@@ -797,8 +805,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         func configure(track: MiniPlayerTrackSnapshot, artworkSize: CGFloat) {
             currentArtworkSize = artworkSize
-            titleLabel.text = track.lyricText ?? track.name
-            duplicateLabel.text = track.lyricText ?? track.name
+            applyText(track)
             setNeedsLayout()
             layoutIfNeeded()
             scheduleMarqueeIfNeeded()
@@ -823,12 +830,17 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             imageTask?.cancel()
             loadedURL = other.loadedURL
             imageView.image = other.imageView.image
-            titleLabel.text = track.lyricText ?? track.name
-            duplicateLabel.text = track.lyricText ?? track.name
+            applyText(track)
             isMarqueePaused = false
             setNeedsLayout()
             layoutIfNeeded()
             scheduleMarqueeIfNeeded()
+        }
+
+        private func applyText(_ track: MiniPlayerTrackSnapshot) {
+            titleLabel.text = track.lyricText ?? track.name
+            duplicateLabel.text = track.lyricText ?? track.name
+            subtitleLabel.text = track.lyricText == nil ? track.artistNames : "\(track.name) - \(track.artistNames)"
         }
 
         func pauseMarquee() {
