@@ -10,6 +10,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var onSeekCompleted: (() -> Void)?
     var onEnded: (() -> Void)?
     var onFailure: ((Error) -> Void)?
+    var onBufferEvent: ((AudioBufferEvent) -> Void)?
 
     private(set) var state: AudioPlaybackState = .idle
     private(set) var itemIdentifier: Int?
@@ -108,11 +109,15 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         let player = AudioPlayer(
             configuration: AudioPlayerConfiguration(
                 bufferSizeInSeconds: max(bufferDuration, 8),
-                secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
+                secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1,
+                secondsRequiredToStartPlayingAfterBufferUnderrun: 0.25),
             outputFormat: format, httpDataSink: httpDataSink, cachedChunkReader: cachedChunkReader)
         self.player = player
         channelCount = format?.channelCount ?? 2
         player.volume = outputVolume
+        player.onBufferEvent = { [weak self] event in
+            DispatchQueue.main.async { self?.onBufferEvent?(event) }
+        }
         player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
         autoMixEqualizer.attach(to: player)

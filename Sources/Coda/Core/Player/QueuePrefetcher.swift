@@ -64,7 +64,11 @@ final class QueuePrefetcher {
     private var windowStopped = false
     /// Buffering holds the window: no new song is started, but nothing is
     /// thrown away either, so a seek or a song change does not restart it.
+    /// Two stages: `resolveHeld` gates asking the sources for an address,
+    /// `held` gates the download itself, so an address can be ready the
+    /// moment the current song is buffered far enough to share bandwidth.
     private var held = false
+    private var resolveHeld = false
     private var resolutions: [ResolutionKey: Resolution] = [:]
     private(set) var completedTrackIDs: [Int] = []
 
@@ -91,7 +95,7 @@ final class QueuePrefetcher {
          cacheLimitMB: @escaping () async -> Int = { await SettingsManager.shared.effectiveAudioCacheSizeMB() },
          isDownloaded: @escaping @MainActor (Int) -> Bool = { DownloadManager.shared.isDownloaded(trackID: $0) },
          resolver: @escaping Resolver = QueuePrefetcher.resolveSongURL,
-         download: @escaping Downloader = { try await URLSession.shared.download(for: $0) },
+         download: @escaping Downloader = QueuePrefetcher.downloadLowPriority,
          completion: @escaping (Track) async -> Void = QueuePrefetcher.keepPlaybackData) {
         self.cache = cache
         self.limits = limits
@@ -102,25 +106,71 @@ final class QueuePrefetcher {
         self.completion = completion
     }
 
+    /// Prefetch yields to playback: a background-service-type session and a
+    /// low task priority, so the playing stream wins the bandwidth. The
+    /// completion-handler form is used to get the task handle for priority;
+    /// its temporary file is moved out before the handler returns.
+    private static let lowPrioritySession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.networkServiceType = .background
+        return URLSession(configuration: configuration)
+    }()
+
+    static func downloadLowPriority(_ request: URLRequest) async throws -> (URL, URLResponse) {
+        let taskBox = PrefetchTaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = lowPrioritySession.downloadTask(with: request) { url, response, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let url, let response else {
+                        continuation.resume(throwing: URLError(.badServerResponse))
+                        return
+                    }
+                    let kept = FileManager.default.temporaryDirectory
+                        .appendingPathComponent(UUID().uuidString)
+                    do {
+                        try FileManager.default.moveItem(at: url, to: kept)
+                        continuation.resume(returning: (kept, response))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+                task.priority = 0.1
+                taskBox.task = task
+                if Task.isCancelled { task.cancel() } else { task.resume() }
+            }
+        } onCancel: {
+            taskBox.task?.cancel()
+        }
+    }
+
     /// Fill the cache ahead of time when the network permits (unmetered by default,
     /// or cellular when explicitly enabled by the user) and Low Power Mode is off.
     nonisolated static func permits(network: DownloadNetworkState, lowPower: Bool, allowsExpensive: Bool = false) -> Bool {
         network.connected && (allowsExpensive || !network.expensive) && !network.constrained && !lowPower
     }
 
-    /// - Parameter held: playback is buffering. The window keeps its place
-    ///   and the song in hand, and goes on once it is released.
-    func update(_ next: QueuePrefetchRequest?, held: Bool = false) {
+    /// - Parameters:
+    ///   - held: the download gate is closed (buffering, current song not
+    ///     buffered far enough, or low water). The window keeps its place
+    ///     and the song in hand, and goes on once it is released.
+    ///   - resolveHeld: the resolve gate is closed; not even addresses are
+    ///     asked for yet.
+    func update(_ next: QueuePrefetchRequest?, held: Bool = false, resolveHeld: Bool = false) {
         // Pending explicit downloads are handled by the background session.
         let pending = next?.pendingDownloadTrackIDs ?? []
         let pendingChanged = pending != pendingDownloadTrackIDs
         pendingDownloadTrackIDs = pending
-        let released = self.held && !held
+        let released = (self.held && !held) || (self.resolveHeld && !resolveHeld)
         self.held = held
+        self.resolveHeld = resolveHeld
         if next == request {
             // An active worker rechecks eligibility after its current song.
             // An idle window resumes with its original byte/track accounting.
-            if pendingChanged || released, let next, worker == nil, !windowStopped, !held { startWorker(next) }
+            if pendingChanged || released, let next, worker == nil, !windowStopped, !resolveHeld { startWorker(next) }
             return
         }
         cancel()
@@ -131,7 +181,7 @@ final class QueuePrefetcher {
         windowStopped = false
         guard let next else { return }
         forgetResolutions(keeping: Set(next.tracks.map(\.id)), quality: next.quality)
-        guard !held else { return }
+        guard !resolveHeld else { return }
         startWorker(next)
     }
 
@@ -204,19 +254,22 @@ final class QueuePrefetcher {
         let tracks = effectiveLimits.window(request.tracks)
         while let track = tracks.first(where: { !visitedTrackIDs.contains($0.id) && !pendingDownloadTrackIDs.contains($0.id) }) {
             guard isCurrent(ticket) else { return }
-            // Held: the next song waits for the release (`update`).
-            guard !held else { return }
-            visitedTrackIDs.insert(track.id)
-            if isDownloaded(track.id) { continue }
+            if isDownloaded(track.id) { visitedTrackIDs.insert(track.id); continue }
             do {
                 if let cached = try await cache.entry(for: track.id, goal: Self.goal(request.quality)) {
                     guard isCurrent(ticket) else { return }
                     guard cached.metadata.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
+                    visitedTrackIDs.insert(track.id)
                     windowBytes += cached.metadata.byteCount
                     continue
                 }
                 guard isCurrent(ticket) else { return }
-                guard let source = try await resolve(track, quality: request.quality) else { continue }
+                // Resolve gate: wait for the release (`update`); the song is
+                // not visited yet, so the resumed worker picks it up again.
+                guard !resolveHeld else { return }
+                guard let source = try await resolve(track, quality: request.quality) else {
+                    visitedTrackIDs.insert(track.id); continue
+                }
                 guard isCurrent(ticket) else { return }
                 // A better copy is already cached: nothing to fetch.
                 guard try await cache.keeps(trackID: track.id, served: source.servedQuality) else { continue }
@@ -228,6 +281,11 @@ final class QueuePrefetcher {
                 // has no room for ends the window.
                 guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else { continue }
                 guard source.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
+                // Download gate: the address is cached for a few minutes, so
+                // waiting here costs nothing when the gate opens.
+                guard !held else { return }
+                visitedTrackIDs.insert(track.id)
+                PlaybackDiagnostics.note("prefetch download start track=\(track.id)")
                 let stored: Int64?
                 do {
                     stored = try await store(source, track: track, quality: request.quality, limitMB: limitMB,
@@ -239,12 +297,17 @@ final class QueuePrefetcher {
                     throw error
                 }
                 guard isCurrent(ticket) else { return }
-                guard let stored else { continue }
+                guard let stored else {
+                    PlaybackDiagnostics.note("prefetch download stop track=\(track.id) not kept")
+                    continue
+                }
+                PlaybackDiagnostics.note("prefetch download complete track=\(track.id) bytes=\(stored)")
                 windowBytes += stored
                 await completion(track)
                 if isCurrent(ticket) { completedTrackIDs.append(track.id) }
             } catch {
                 guard isCurrent(ticket) else { return }
+                PlaybackDiagnostics.note("prefetch download stop track=\(track.id) \(PlaybackFailure.describe(error))")
                 // Network trouble ends this window rather than retrying on a
                 // playback timer; an unavailable song only consumes its slot.
                 if error is URLError { windowStopped = true; return }
@@ -395,4 +458,9 @@ final class QueuePrefetcher {
         await OfflineMetadataStore.shared.keepPlaybackData(track: track, scope: DownloadManager.scope)
         await DownloadManager.shared.refreshCachedTracks()
     }
+}
+
+/// Hands the download task to the cancellation handler.
+private final class PrefetchTaskBox: @unchecked Sendable {
+    var task: URLSessionDownloadTask?
 }

@@ -17,7 +17,7 @@ public struct AudioPlayerConfiguration: Equatable {
     let gracePeriodAfterSeekInSeconds: Double
     /// Number of seconds of audio required to before playback resumes after a buffer underrun
     /// - note: Must be larger that `bufferSizeInSeconds`
-    let secondsRequiredToStartPlayingAfterBufferUnderrun: Int
+    let secondsRequiredToStartPlayingAfterBufferUnderrun: Double
 
     /// Enables the internal logs
     let enableLogs: Bool
@@ -26,7 +26,7 @@ public struct AudioPlayerConfiguration: Equatable {
                                                            bufferSizeInSeconds: 10,
                                                            secondsRequiredToStartPlaying: 1,
                                                            gracePeriodAfterSeekInSeconds: 0.5,
-                                                           secondsRequiredToStartPlayingAfterBufferUnderrun: 7,
+                                                           secondsRequiredToStartPlayingAfterBufferUnderrun: 0.25,
                                                            enableLogs: false)
     /// Initializes the configuration for the `AudioPlayer`
     ///
@@ -43,7 +43,7 @@ public struct AudioPlayerConfiguration: Equatable {
                 bufferSizeInSeconds: Double = 10,
                 secondsRequiredToStartPlaying: Double = 1,
                 gracePeriodAfterSeekInSeconds: Double = 0.5,
-                secondsRequiredToStartPlayingAfterBufferUnderrun: Int = 1,
+                secondsRequiredToStartPlayingAfterBufferUnderrun: Double = 0.25,
                 enableLogs: Bool = false)
     {
         self.flushQueueOnSeek = flushQueueOnSeek

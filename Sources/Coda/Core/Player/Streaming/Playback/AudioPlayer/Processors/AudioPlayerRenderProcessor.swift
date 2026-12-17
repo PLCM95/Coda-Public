@@ -7,7 +7,17 @@
 
 import AVFoundation
 
+/// Buffer-health events for diagnostics and prefetch gating. Delivered on
+/// the render thread; receivers must hop queues themselves.
+enum AudioBufferEvent {
+    case rebufferBegan(level: Int, requiredSeconds: Double, bufferedSeconds: Double, count: Int)
+    case rebufferEnded(durationSeconds: Double, count: Int)
+    case lowWater(bufferedSeconds: Double)
+    case waterRecovered(bufferedSeconds: Double)
+}
+
 final class AudioPlayerRenderProcessor: NSObject {
+    var onBufferEvent: ((AudioBufferEvent) -> Void)?
     /// The AVAudioEngine's `AVAudioEngineManualRenderingBlock` render block from manual rendering
     var renderBlock: AVAudioEngineManualRenderingBlock?
 
@@ -32,6 +42,25 @@ final class AudioPlayerRenderProcessor: NSObject {
     private var seamPendingCapture = false
     private var seamLastSampleA: [Float] = []
 
+    // Underrun soft-latch state (audio render thread only). A single short
+    // slice is zero-filled in place; only a sustained shortfall (>= 50 ms of
+    // missing audio) latches into .rebuffering, so a momentary network hiccup
+    // is not amplified into a full rebuffer silence.
+    private var underrunFramesAccumulated: UInt32 = 0
+    private var needsUnderrunFadeIn = false
+    // Dynamic rebuffer threshold: first underrun resumes after the configured
+    // base (0.25 s); repeats within 60 s back off 0.5 -> 1 -> 2 s; two quiet
+    // minutes reset to the base.
+    private var rebufferLevel = 0
+    private var rebufferCount = 0
+    private var renderedFrameClock: UInt64 = 0
+    private var lastRebufferEntryClock: UInt64?
+    private var rebufferEntryClock: UInt64 = 0
+    private var currentRequiredFramesAfterRebuffering: Double
+    // Low-water reporting for prefetch gating, throttled to 250 ms.
+    private var lowWaterActive = false
+    private var lastLowWaterReportClock: UInt64 = 0
+
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
          outputAudioFormat: AudioStreamBasicDescription)
@@ -39,6 +68,7 @@ final class AudioPlayerRenderProcessor: NSObject {
         self.playerContext = playerContext
         self.rendererContext = rendererContext
         self.outputAudioFormat = outputAudioFormat
+        self.currentRequiredFramesAfterRebuffering = rendererContext.framesRequiredAfterRebuffering
     }
 
     func attachCallback(on player: AVAudioUnit, audioFormat: AVAudioFormat) {
@@ -80,7 +110,7 @@ final class AudioPlayerRenderProcessor: NSObject {
         let used = bufferContext.frameUsedCount
         let start = bufferContext.frameStartIndex
         let end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
-        let signal = rendererContext.waiting.value && used < bufferContext.totalFrameCount / 2
+        let signal = rendererContext.waiting.value && used < bufferContext.totalFrameCount * 3 / 4
 
         if let playingEntry = playingEntry {
             playingEntry.lock.lock()
@@ -98,7 +128,7 @@ final class AudioPlayerRenderProcessor: NSObject {
                     waitForBuffer = true
                 }
             } else if state == .rebuffering {
-                var requiredFramesToStart = rendererContext.framesRequiredAfterRebuffering
+                var requiredFramesToStart = currentRequiredFramesAfterRebuffering
                 if framesState.lastFrameQueued >= 0 {
                     requiredFramesToStart = min(requiredFramesToStart, Double(framesState.lastFrameQueued - framesState.queued))
                 }
@@ -116,6 +146,28 @@ final class AudioPlayerRenderProcessor: NSObject {
             }
         }
         rendererContext.lock.unlock()
+
+        renderedFrameClock &+= UInt64(inNumberFrames)
+        let sampleRate = max(outputAudioFormat.mSampleRate, 1)
+        if playingEntry != nil, state == .playing || state == .rebuffering {
+            let bufferedSeconds = Double(used) / sampleRate
+            if bufferedSeconds < 2 {
+                if renderedFrameClock &- lastLowWaterReportClock >= UInt64(sampleRate / 4) {
+                    lastLowWaterReportClock = renderedFrameClock
+                    lowWaterActive = true
+                    onBufferEvent?(.lowWater(bufferedSeconds: bufferedSeconds))
+                }
+            } else if lowWaterActive {
+                lowWaterActive = false
+                onBufferEvent?(.waterRecovered(bufferedSeconds: bufferedSeconds))
+            }
+            if state == .rebuffering, !waitForBuffer, used > 0 {
+                needsUnderrunFadeIn = true
+                onBufferEvent?(.rebufferEnded(
+                    durationSeconds: Double(renderedFrameClock &- rebufferEntryClock) / sampleRate,
+                    count: rebufferCount))
+            }
+        }
 
         var totalFramesCopied: UInt32 = 0
         if used > 0 && !waitForBuffer && playingEntry != nil && state.contains(.running) && state != .paused {
@@ -193,12 +245,28 @@ final class AudioPlayerRenderProcessor: NSObject {
             }
             bufferList.mBuffers.mDataByteSize = inNumberFrames * frameSizeInBytes
 
-            if !(playingEntry == nil || state == .waitingForDataAfterSeek || state == .waitingForData || state == .rebuffering) {
-                if playerContext.internalState != .rebuffering {
-                    playerContext.setInternalState(to: .rebuffering, when: { state -> Bool in
-                        state.contains(.running) && state != .paused
-                    })
+            if totalFramesCopied > 0 {
+                if needsUnderrunFadeIn {
+                    applyUnderrunEdgeFade(buffer: bufferList.mBuffers,
+                                          totalFrames: Int(totalFramesCopied), fadeIn: true)
                 }
+                applyUnderrunEdgeFade(buffer: bufferList.mBuffers,
+                                      totalFrames: Int(totalFramesCopied), fadeIn: false)
+                needsUnderrunFadeIn = true
+            }
+            if !(playingEntry == nil || state == .waitingForDataAfterSeek || state == .waitingForData || state == .rebuffering) {
+                underrunFramesAccumulated &+= delta
+                if Double(underrunFramesAccumulated) >= sampleRate * 0.05,
+                   playerContext.internalState != .rebuffering {
+                    enterRebuffering(sampleRate: sampleRate, bufferedSeconds: Double(used) / sampleRate)
+                }
+            }
+        } else {
+            underrunFramesAccumulated = 0
+            if needsUnderrunFadeIn, totalFramesCopied > 0 {
+                applyUnderrunEdgeFade(buffer: bufferList.mBuffers,
+                                      totalFrames: Int(totalFramesCopied), fadeIn: true)
+                needsUnderrunFadeIn = false
             }
         }
 
@@ -283,6 +351,45 @@ final class AudioPlayerRenderProcessor: NSObject {
         rendererContext.inputAudioBufferList[0].mBuffers.mNumberChannels = outputAudioFormat.mChannelsPerFrame
 
         return UnsafePointer(rendererContext.inputAudioBufferList)
+    }
+
+    /// Latches into .rebuffering with the dynamic resume threshold.
+    private func enterRebuffering(sampleRate: Double, bufferedSeconds: Double) {
+        if let last = lastRebufferEntryClock {
+            let elapsed = Double(renderedFrameClock &- last) / sampleRate
+            if elapsed >= 120 { rebufferLevel = 0 }
+            else if elapsed < 60 { rebufferLevel = min(rebufferLevel + 1, 3) }
+        }
+        let baseSeconds = rendererContext.framesRequiredAfterRebuffering / sampleRate
+        let requiredSeconds = max(baseSeconds, [0.25, 0.5, 1.0, 2.0][rebufferLevel])
+        currentRequiredFramesAfterRebuffering = requiredSeconds * sampleRate
+        lastRebufferEntryClock = renderedFrameClock
+        rebufferEntryClock = renderedFrameClock
+        rebufferCount += 1
+        underrunFramesAccumulated = 0
+        playerContext.setInternalState(to: .rebuffering, when: { state -> Bool in
+            state.contains(.running) && state != .paused
+        })
+        onBufferEvent?(.rebufferBegan(level: rebufferLevel, requiredSeconds: requiredSeconds,
+                                      bufferedSeconds: bufferedSeconds, count: rebufferCount))
+    }
+
+    /// 5 ms ramp at an underrun edge so the zero-fill boundary does not click.
+    private func applyUnderrunEdgeFade(buffer: AudioBuffer, totalFrames: Int, fadeIn: Bool) {
+        guard totalFrames > 0,
+              outputAudioFormat.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              outputAudioFormat.mBitsPerChannel == 32,
+              let rawData = buffer.mData else { return }
+        let channels = max(Int(outputAudioFormat.mChannelsPerFrame), 1)
+        let samples = rawData.assumingMemoryBound(to: Float.self)
+        let rampFrames = min(totalFrames, max(1, Int(outputAudioFormat.mSampleRate * 0.005)))
+        let startFrame = fadeIn ? 0 : totalFrames - rampFrames
+        for i in 0..<rampFrames {
+            let progress = Float(i + 1) / Float(rampFrames)
+            let gain = fadeIn ? progress : 1 - progress
+            let frameBase = (startFrame + i) * channels
+            for ch in 0..<channels { samples[frameBase + ch] *= gain }
+        }
     }
 
     private func armSeamDeclick(buffer: AudioBuffer, boundaryFrame: Int, totalFrames: Int) {

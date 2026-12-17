@@ -9,6 +9,12 @@ import CoreAudio
 open class AudioPlayer {
     public weak var delegate: AudioPlayerDelegate?
 
+    /// Rebuffer / low-water events from the render processor (render thread).
+    public var onBufferEvent: ((AudioBufferEvent) -> Void)? {
+        get { playerRenderProcessor.onBufferEvent }
+        set { playerRenderProcessor.onBufferEvent = newValue }
+    }
+
     public var muted: Bool {
         get { playerContext.muted.value }
         set { playerContext.muted.write { $0 = newValue } }

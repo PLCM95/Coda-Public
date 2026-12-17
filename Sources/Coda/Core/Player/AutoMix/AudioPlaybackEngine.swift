@@ -26,6 +26,7 @@ final class AudioPlaybackEngine {
     var onSeekCompleted: (() -> Void)?
     var onEnded: (() -> Void)?
     var onFailure: ((Error) -> Void)?
+    var onBufferEvent: ((AudioBufferEvent) -> Void)?
 
     // MARK: AutoMix callbacks
 
@@ -203,6 +204,10 @@ final class AudioPlaybackEngine {
             deck.onStateChanged = { [weak self, weak deck] in
                 guard let self, let deck, self.isActive(deck) else { return }
                 self.onStateChanged?()
+            }
+            deck.onBufferEvent = { [weak self, weak deck] event in
+                guard let self, let deck, self.isActive(deck) else { return }
+                self.onBufferEvent?(event)
             }
             deck.onSeekCompleted = { [weak self, weak deck] in
                 guard let self, let deck, self.isActive(deck) else { return }

@@ -403,6 +403,16 @@ final class PlayerService: ObservableObject {
     private let queuePrefetcher = QueuePrefetcher()
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
+    // Prefetch gate state (fix18): prefetch must not steal bandwidth from
+    // the playing song. Resolve opens at 50% cached, download at 80% cached
+    // or 45 s of lead over the playhead; local/cached songs open both.
+    private var prefetchLowWaterClosed = false
+    private var prefetchGateTrackID: Int?
+    private var prefetchSeekGeneration = 0
+    private var prefetchFallback: (trackID: Int, seekGeneration: Int, since: TimeInterval)?
+    private var prefetchFallbackTask: Task<Void, Never>?
+    private var prefetchGateLogState: String?
+    private var lastLowWaterLogAt: TimeInterval = 0
 
     private enum ResolvedURLLoadResult {
         case loaded
@@ -511,6 +521,7 @@ final class PlayerService: ObservableObject {
         networkObservation = DownloadManager.shared.$network.removeDuplicates().sink { [weak self] network in
             self?.networkState = network
         }
+        engine.onBufferEvent = { [weak self] event in self?.handleBufferEvent(event) }
         observePrefetchInputs()
         setUpAutoMix()
         // The cache keeps its default limit until something writes to it, and
@@ -863,6 +874,8 @@ final class PlayerService: ObservableObject {
         }
         seekCompletion?()
         cancelAutoMix()
+        prefetchSeekGeneration += 1
+        scheduleUpdatePrefetch()
         pendingSeek = (target, itemID)
         seekCompletion = completion
         engine.seek(to: target)
@@ -2941,6 +2954,9 @@ final class PlayerService: ObservableObject {
             $fmUpcoming.map { _ in }.eraseToAnyPublisher(), $isFMMode.map { _ in }.eraseToAnyPublisher(),
             $repeatMode.map { _ in }.eraseToAnyPublisher(), $isPlaying.map { _ in }.eraseToAnyPublisher(),
             $isBuffering.map { _ in }.eraseToAnyPublisher(),
+            $currentTrackCacheProgress.map { _ in }.eraseToAnyPublisher(),
+            $localAudioPlaybackKind.map { _ in }.eraseToAnyPublisher(),
+            $duration.map { _ in }.eraseToAnyPublisher(),
         ]
         let environment: [AnyPublisher<Void, Never>] = [
             DownloadManager.shared.$network.map { _ in }.eraseToAnyPublisher(),
@@ -2986,12 +3002,98 @@ final class PlayerService: ObservableObject {
         let upcoming = PrefetchLimits(tracks: prefetchCount).window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let pending = Set(DownloadManager.shared.pendingJobs.map(\.track.id))
+        let gate = prefetchGate(current: current)
         queuePrefetcher.update(.init(currentTrackID: current.id, tracks: upcoming,
                                      quality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
                                      pendingDownloadTrackIDs: pending,
                                      maxTracks: prefetchCount,
                                      allowsExpensiveNetwork: networkState.expensive && allowsExpensive),
-                              held: isBuffering)
+                              held: gate.downloadHeld, resolveHeld: gate.resolveHeld)
+    }
+
+    /// The two-stage prefetch gate for the current song. Encrypted or trial
+    /// streams report no cache progress; for those, 20 s of stable playback
+    /// without buffering opens the gate as a fallback.
+    private func prefetchGate(current: Track) -> (downloadHeld: Bool, resolveHeld: Bool) {
+        if prefetchGateTrackID != current.id {
+            prefetchGateTrackID = current.id
+            prefetchLowWaterClosed = false
+            prefetchFallback = nil
+            prefetchGateLogState = nil
+        }
+        let progress = currentTrackCacheProgress
+        let isLocal = localAudioPlaybackKind != nil
+        var fallbackOpen = false
+        if progress == nil, !isLocal {
+            if isPlaying, !isBuffering {
+                let now = ProcessInfo.processInfo.systemUptime
+                if let fallback = prefetchFallback,
+                   fallback.trackID == current.id,
+                   fallback.seekGeneration == prefetchSeekGeneration {
+                    fallbackOpen = now - fallback.since >= 20
+                } else {
+                    prefetchFallback = (current.id, prefetchSeekGeneration, now)
+                    let trackID = current.id
+                    let seekGeneration = prefetchSeekGeneration
+                    prefetchFallbackTask?.cancel()
+                    prefetchFallbackTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(20.5))
+                        guard let self, !Task.isCancelled,
+                              self.prefetchFallback?.trackID == trackID,
+                              self.prefetchFallback?.seekGeneration == seekGeneration else { return }
+                        self.scheduleUpdatePrefetch()
+                    }
+                }
+            } else {
+                prefetchFallback = nil
+            }
+        } else {
+            prefetchFallback = nil
+        }
+        let leadSeconds: Double = if let progress, duration > 0 {
+            (progress - min(max(livePlaybackTime / duration, 0), 1)) * duration
+        } else { -1 }
+        let resolveOpen = isLocal || fallbackOpen || (progress ?? 0) >= 0.5
+        let downloadOpen = isLocal || fallbackOpen || (progress ?? 0) >= 0.8 || leadSeconds >= 45
+        let resolveHeld = isBuffering || prefetchLowWaterClosed || !resolveOpen
+        let downloadHeld = isBuffering || prefetchLowWaterClosed || !downloadOpen
+        let logState = "resolve=\(!resolveHeld) download=\(!downloadHeld)"
+        if logState != prefetchGateLogState {
+            prefetchGateLogState = logState
+            PlaybackDiagnostics.note("prefetch gate \(logState) track=\(current.id) "
+                + "progress=\(progress.map { String(format: "%.2f", $0) } ?? "none") "
+                + "lead=\(Int(leadSeconds))s local=\(isLocal) fallback=\(fallbackOpen) "
+                + "lowWater=\(prefetchLowWaterClosed) buffering=\(isBuffering)")
+        }
+        return (downloadHeld, resolveHeld)
+    }
+
+    /// Rebuffer / low-water events from the render processor: diagnostics,
+    /// and low water closes the prefetch gate until the ring recovers.
+    private func handleBufferEvent(_ event: AudioBufferEvent) {
+        switch event {
+        case let .rebufferBegan(level, required, buffered, count):
+            PlaybackDiagnostics.note("rebuffer began level=\(level) required=\(required)s "
+                + "buffered=\(String(format: "%.2f", buffered))s count=\(count) track=\(currentTrack?.id ?? 0)")
+        case let .rebufferEnded(durationSeconds, count):
+            PlaybackDiagnostics.note("rebuffer ended after=\(String(format: "%.2f", durationSeconds))s count=\(count)")
+        case let .lowWater(buffered):
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastLowWaterLogAt >= 10 {
+                lastLowWaterLogAt = now
+                PlaybackDiagnostics.note("low water buffered=\(String(format: "%.2f", buffered))s prefetch gate closed")
+            }
+            if !prefetchLowWaterClosed {
+                prefetchLowWaterClosed = true
+                scheduleUpdatePrefetch()
+            }
+        case let .waterRecovered(buffered):
+            PlaybackDiagnostics.note("water recovered buffered=\(String(format: "%.2f", buffered))s")
+            if prefetchLowWaterClosed {
+                prefetchLowWaterClosed = false
+                scheduleUpdatePrefetch()
+            }
+        }
     }
 
     /// A downloaded copy of the track. Online it must match the chosen quality
