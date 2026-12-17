@@ -74,11 +74,12 @@ struct AppleMusicLyricsColumn: View {
     /// scrolling, a newer entry) so its deferred settle passes stand down.
     @State private var entrySyncGeneration = 0
 
-    /// Apple Music keeps the current line at about 36% of the *visible*
-    /// lyrics region. The column extends under the playback controls, so
-    /// the fraction applies to the height above that overlay, and rows
-    /// align by their centre so wrapped lines sit at the same place.
-    private let anchorFraction: CGFloat = 0.36
+    /// Current line sits at about 50% of the *visible* lyrics region
+    /// (roughly three lines above, two below). The column extends under
+    /// the playback controls, so the fraction applies to the height above
+    /// that overlay, and rows align by their centre so wrapped lines sit
+    /// at the same place.
+    private let anchorFraction: CGFloat = 0.50
     @State private var currentViewportHeight: CGFloat = 0
 
     private var bottomOverlayHeight: CGFloat {
