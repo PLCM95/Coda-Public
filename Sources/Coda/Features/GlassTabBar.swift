@@ -924,7 +924,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             self.allowsMarquee = allowsMarquee
             self.titleLine = MarqueeLineView(
                 allowsMarquee: allowsMarquee,
-                font: UIFont.systemFont(ofSize: 13.5, weight: .semibold),
+                font: UIFont.systemFont(ofSize: 12.5, weight: .semibold),
                 textColor: .label
             )
             self.subtitleLine = MarqueeLineView(
