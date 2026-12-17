@@ -234,7 +234,7 @@ struct NowPlayingQualityControl: View {
             }
             .fixedSize(horizontal: true, vertical: false)
             .contentShape(Capsule())
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rowSpace)) } action: { frame in
+            .compatOnGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rowSpace)) } action: { frame in
                 visibleFrame?.wrappedValue = frame
             }
             .frame(maxWidth: .infinity, minHeight: 24)

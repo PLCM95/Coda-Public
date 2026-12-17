@@ -6,6 +6,10 @@
 import Foundation
 
 public struct AudioPlayerConfiguration: Equatable {
+    /// Resume threshold after a buffer underrun, before the render
+    /// processor's dynamic backoff raises it on repeats.
+    public static let defaultSecondsRequiredAfterBufferUnderrun = 0.25
+
     /// All pending items will be flushed when seeking a track if this is set to `true`
     let flushQueueOnSeek: Bool
     /// The size of the decompressed buffer.
@@ -26,7 +30,7 @@ public struct AudioPlayerConfiguration: Equatable {
                                                            bufferSizeInSeconds: 10,
                                                            secondsRequiredToStartPlaying: 1,
                                                            gracePeriodAfterSeekInSeconds: 0.5,
-                                                           secondsRequiredToStartPlayingAfterBufferUnderrun: 0.25,
+                                                           secondsRequiredToStartPlayingAfterBufferUnderrun: defaultSecondsRequiredAfterBufferUnderrun,
                                                            enableLogs: false)
     /// Initializes the configuration for the `AudioPlayer`
     ///
@@ -43,7 +47,7 @@ public struct AudioPlayerConfiguration: Equatable {
                 bufferSizeInSeconds: Double = 10,
                 secondsRequiredToStartPlaying: Double = 1,
                 gracePeriodAfterSeekInSeconds: Double = 0.5,
-                secondsRequiredToStartPlayingAfterBufferUnderrun: Double = 0.25,
+                secondsRequiredToStartPlayingAfterBufferUnderrun: Double = defaultSecondsRequiredAfterBufferUnderrun,
                 enableLogs: Bool = false)
     {
         self.flushQueueOnSeek = flushQueueOnSeek

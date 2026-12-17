@@ -182,7 +182,32 @@ final class ExploreCatalog: ObservableObject {
         return AccountStore.shared.hasAuthCookie ? [] : [AccountStore.shared.provider]
     }
 
-    var categories: [ExploreCategory] { ExploreCategory.all(of: Self.providers) }
+    /// Classifying every platform's shelves is the expensive part, and the
+    /// page asks several times per body pass (dimensions, active tab,
+    /// category lookup). Cache on the shelves themselves, so a platform
+    /// whose categories arrive late (or change without a revision bump)
+    /// still invalidates.
+    private struct ShelfKey: Equatable {
+        let provider: MusicProvider
+        let title: String
+        let feed: ExploreFeed
+        let tier: Int
+    }
+    private var cached: (revision: Int, shelves: [ShelfKey], categories: [ExploreCategory])?
+
+    var categories: [ExploreCategory] {
+        let providers = Self.providers
+        let shelves = providers.flatMap { provider in
+            ((provider.platform as? any PlatformExplore)?.exploreShelves ?? [])
+                .map { ShelfKey(provider: provider, title: $0.title, feed: $0.feed, tier: $0.tier.rawValue) }
+        }
+        if let cached, cached.revision == revision, cached.shelves == shelves {
+            return cached.categories
+        }
+        let built = ExploreCategory.all(of: providers)
+        cached = (revision, shelves, built)
+        return built
+    }
 
     func categories(in dimension: ExploreDimension) -> [ExploreCategory] {
         categories.filter { $0.dimension == dimension }

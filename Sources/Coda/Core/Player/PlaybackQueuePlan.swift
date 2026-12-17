@@ -246,17 +246,33 @@ enum PlaybackAdvancePlan {
         return queueCount - 1
     }
 
-    /// Keeps recent songs out of the next Qishui batch while allowing the
-    /// stream to recommend an older song again after a long session.
-    static func qishuiExclusions(queue: [Track], playNext: [Track], current: Track?) -> [Track] {
-        Array(queue.suffix(200)) + playNext + [current].compactMap { $0 }
+    /// How many already-played songs a Qishui batch must not repeat. Older
+    /// songs may be recommended again after a long session.
+    static let qishuiRecentWindow = 200
+
+    /// The one protected window for a Qishui batch, in actual play order:
+    /// the last `qishuiRecentWindow` played songs, everything still queued
+    /// after the current one, the play-next list, and the current song. The
+    /// same set is sent to the server as exclusions and used to dedupe the
+    /// returned batch — when the two disagreed (200/50 excluded, whole
+    /// queue deduped), a long session had every returned song dropped as a
+    /// duplicate and was misread as "no new songs". At load time only a few
+    /// songs remain, so the upcoming part is small.
+    static func qishuiProtected(queue: [Track], currentIndex: Int,
+                                playNext: [Track], current: Track?) -> [Track] {
+        let playedEnd = min(max(currentIndex + 1, 0), queue.count)
+        let recent = queue.prefix(playedEnd).suffix(qishuiRecentWindow)
+        let upcoming = queue.dropFirst(playedEnd)
+        var seen = Set<Int>()
+        return (Array(recent) + Array(upcoming) + playNext + [current].compactMap { $0 })
+            .filter { seen.insert($0.id).inserted }
     }
 
-    /// The part of a fresh Qishui batch that may be appended: songs already
-    /// in the queue (or queued to play next) and repeats inside the batch
-    /// itself are dropped, so a fallback session cannot replay the queue.
-    static func qishuiAppendable(_ batch: [Track], queue: [Track], playNext: [Track]) -> [Track] {
-        var seen = Set(queue.map(\.id)).union(playNext.map(\.id))
+    /// The part of a fresh Qishui batch that may be appended: protected
+    /// songs and repeats inside the batch itself are dropped. Songs played
+    /// longer ago than the protected window may come back.
+    static func qishuiAppendable(_ batch: [Track], protected: [Track]) -> [Track] {
+        var seen = Set(protected.map(\.id))
         return batch.filter { seen.insert($0.id).inserted }
     }
 }

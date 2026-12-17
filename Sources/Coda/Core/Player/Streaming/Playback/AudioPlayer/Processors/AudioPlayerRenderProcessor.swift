@@ -6,18 +6,64 @@
 //
 
 import AVFoundation
+import Foundation
 
-/// Buffer-health events for diagnostics and prefetch gating. Delivered on
-/// the render thread; receivers must hop queues themselves.
-enum AudioBufferEvent {
+/// Buffer-health events for diagnostics and prefetch gating. The render
+/// processor emits the bare kind on the render thread; the deck stamps it
+/// with the load it belongs to (see `AudioBufferEvent`) before hopping to
+/// the main queue, so a late event from the previous song can be told apart
+/// from the current song's.
+enum AudioBufferEventKind {
     case rebufferBegan(level: Int, requiredSeconds: Double, bufferedSeconds: Double, count: Int)
     case rebufferEnded(durationSeconds: Double, count: Int)
     case lowWater(bufferedSeconds: Double)
     case waterRecovered(bufferedSeconds: Double)
 }
 
+/// A buffer-health event stamped with the deck load (and track) that
+/// produced it. `loadID` changes on every load, including a same-track
+/// restart or quality switch, so stale events never act on a new song.
+struct AudioBufferEvent {
+    let kind: AudioBufferEventKind
+    let loadID: UUID
+    let trackID: Int?
+}
+
 final class AudioPlayerRenderProcessor: NSObject {
-    var onBufferEvent: ((AudioBufferEvent) -> Void)?
+    var onBufferEvent: ((AudioBufferEventKind) -> Void)?
+
+    // Buffer-health tuning (render thread; plain constants, no allocation).
+    /// Sustained shortfall that latches into .rebuffering.
+    private static let underrunLatchSeconds = 0.05
+    /// Ring level that closes the prefetch gate, and the higher level that
+    /// reopens it: the gap is hysteresis so the gate does not flap (and log)
+    /// while the ring hovers at one threshold.
+    private static let lowWaterCloseSeconds = 2.0
+    private static let lowWaterRecoverSeconds = 4.0
+    /// How often a continuing low-water state is re-reported.
+    private static let lowWaterReportIntervalSeconds = 0.25
+    /// In the last seconds of a song the ring drains by design (EOF): that
+    /// is not low water and must not close the gate for the next song.
+    private static let eofTailExemptSeconds = 2.0
+    /// A repeat underrun sooner than this escalates the resume threshold;
+    /// one after a longer quiet stretch decays it a level, and a full
+    /// `rebufferResetSeconds` of quiet resets it to the base.
+    private static let rebufferEscalateWindowSeconds = 60.0
+    private static let rebufferResetSeconds = 120.0
+    private static let rebufferMaxLevel = 3
+    /// Ramp at an underrun edge so the zero-fill boundary does not click.
+    private static let underrunFadeSeconds = 0.005
+
+    /// Resume threshold per backoff level. A switch, not an array literal:
+    /// this runs on the render thread and must not allocate.
+    private static func rebufferRequiredSeconds(level: Int) -> Double {
+        switch level {
+        case 0: return 0.25
+        case 1: return 0.5
+        case 2: return 1.0
+        default: return 2.0
+        }
+    }
     /// The AVAudioEngine's `AVAudioEngineManualRenderingBlock` render block from manual rendering
     var renderBlock: AVAudioEngineManualRenderingBlock?
 
@@ -49,17 +95,23 @@ final class AudioPlayerRenderProcessor: NSObject {
     private var underrunFramesAccumulated: UInt32 = 0
     private var needsUnderrunFadeIn = false
     // Dynamic rebuffer threshold: first underrun resumes after the configured
-    // base (0.25 s); repeats within 60 s back off 0.5 -> 1 -> 2 s; two quiet
-    // minutes reset to the base.
+    // base (0.25 s); a repeat within 60 s backs off 0.5 -> 1 -> 2 s, one
+    // 60-120 s later decays a level, and two quiet minutes reset to the base.
+    // Level and count survive a song change (they describe the network);
+    // `rebufferActive` does not.
     private var rebufferLevel = 0
     private var rebufferCount = 0
+    private var rebufferActive = false
     private var renderedFrameClock: UInt64 = 0
     private var lastRebufferEntryClock: UInt64?
     private var rebufferEntryClock: UInt64 = 0
     private var currentRequiredFramesAfterRebuffering: Double
-    // Low-water reporting for prefetch gating, throttled to 250 ms.
+    // Low-water reporting for prefetch gating, re-reported while it lasts.
     private var lowWaterActive = false
     private var lastLowWaterReportClock: UInt64 = 0
+    /// The entry the per-song state above belongs to; a change (next song,
+    /// repeat restart) clears the shortfall and low-water state with it.
+    private var lastPlayingEntryID: ObjectIdentifier?
 
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
@@ -100,6 +152,14 @@ final class AudioPlayerRenderProcessor: NSObject {
         playerContext.entriesLock.unlock()
         let isMuted = playerContext.muted.value
         let state = playerContext.internalState
+        let playingEntryID = playingEntry.map(ObjectIdentifier.init)
+        if playingEntryID != lastPlayingEntryID {
+            lastPlayingEntryID = playingEntryID
+            underrunFramesAccumulated = 0
+            lowWaterActive = false
+            rebufferActive = false
+            needsUnderrunFadeIn = false
+        }
 
         rendererContext.lock.lock()
         var waitForBuffer = false
@@ -112,33 +172,41 @@ final class AudioPlayerRenderProcessor: NSObject {
         let end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
         let signal = rendererContext.waiting.value && used < bufferContext.totalFrameCount * 3 / 4
 
+        var framesPlayedSnapshot = 0
+        var framesQueuedSnapshot = 0
+        var lastFrameQueuedSnapshot = -1
         if let playingEntry = playingEntry {
             playingEntry.lock.lock()
             let framesState = playingEntry.framesState
+            framesPlayedSnapshot = framesState.played
+            framesQueuedSnapshot = framesState.queued
+            lastFrameQueuedSnapshot = framesState.lastFrameQueued
             playingEntry.lock.unlock()
 
             if state == .waitingForData {
                 var requiredFramesToStart = rendererContext.framesRequiredToStartPlaying
-                if framesState.lastFrameQueued >= 0 {
-                    requiredFramesToStart = min(requiredFramesToStart, Double(playingEntry.framesState.lastFrameQueued))
+                if lastFrameQueuedSnapshot >= 0 {
+                    requiredFramesToStart = min(requiredFramesToStart, Double(lastFrameQueuedSnapshot))
                 }
 
-                if readingEntry === playingEntry, framesState.queued < Int(requiredFramesToStart)
+                if readingEntry === playingEntry, framesQueuedSnapshot < Int(requiredFramesToStart)
                 {
                     waitForBuffer = true
                 }
             } else if state == .rebuffering {
                 var requiredFramesToStart = currentRequiredFramesAfterRebuffering
-                if framesState.lastFrameQueued >= 0 {
-                    requiredFramesToStart = min(requiredFramesToStart, Double(framesState.lastFrameQueued - framesState.queued))
+                if lastFrameQueuedSnapshot >= 0 {
+                    requiredFramesToStart = min(requiredFramesToStart,
+                                                Double(lastFrameQueuedSnapshot - framesQueuedSnapshot))
                 }
                 if used < Int(requiredFramesToStart) {
                     waitForBuffer = true
                 }
             } else if state == .waitingForDataAfterSeek {
                 var requiredFramesToStart = 1024
-                if framesState.lastFrameQueued >= 0 {
-                    requiredFramesToStart = min(requiredFramesToStart, framesState.lastFrameQueued - framesState.queued)
+                if lastFrameQueuedSnapshot >= 0 {
+                    requiredFramesToStart = min(requiredFramesToStart,
+                                                lastFrameQueuedSnapshot - framesQueuedSnapshot)
                 }
                 if used < requiredFramesToStart {
                     waitForBuffer = true
@@ -149,19 +217,43 @@ final class AudioPlayerRenderProcessor: NSObject {
 
         renderedFrameClock &+= UInt64(inNumberFrames)
         let sampleRate = max(outputAudioFormat.mSampleRate, 1)
+        // EOF tail: every frame is already queued and only the last seconds
+        // remain, so a draining ring is the song ending, not starvation.
+        let remainingSeconds = lastFrameQueuedSnapshot >= 0
+            ? Double(max(lastFrameQueuedSnapshot - framesPlayedSnapshot, 0)) / sampleRate
+            : Double.infinity
+        let isEOFTail = remainingSeconds <= Self.eofTailExemptSeconds
+        if state == .waitingForDataAfterSeek || state == .waitingForData {
+            // A seek (or a fresh load) starts with a clean shortfall count:
+            // what was missing before it says nothing about after it.
+            underrunFramesAccumulated = 0
+            lowWaterActive = false
+            rebufferActive = false
+        } else if state == .paused {
+            underrunFramesAccumulated = 0
+        }
         if playingEntry != nil, state == .playing || state == .rebuffering {
             let bufferedSeconds = Double(used) / sampleRate
-            if bufferedSeconds < 2 {
-                if renderedFrameClock &- lastLowWaterReportClock >= UInt64(sampleRate / 4) {
+            if isEOFTail {
+                if lowWaterActive {
+                    lowWaterActive = false
+                    onBufferEvent?(.waterRecovered(bufferedSeconds: bufferedSeconds))
+                }
+            } else if bufferedSeconds < Self.lowWaterCloseSeconds {
+                if renderedFrameClock &- lastLowWaterReportClock
+                    >= UInt64(sampleRate * Self.lowWaterReportIntervalSeconds) {
                     lastLowWaterReportClock = renderedFrameClock
                     lowWaterActive = true
                     onBufferEvent?(.lowWater(bufferedSeconds: bufferedSeconds))
                 }
-            } else if lowWaterActive {
+            } else if bufferedSeconds >= Self.lowWaterRecoverSeconds, lowWaterActive {
                 lowWaterActive = false
                 onBufferEvent?(.waterRecovered(bufferedSeconds: bufferedSeconds))
             }
-            if state == .rebuffering, !waitForBuffer, used > 0 {
+            // Between the close and recover levels nothing is reported: the
+            // gate keeps whichever state it already had (hysteresis).
+            if state == .rebuffering, rebufferActive, !waitForBuffer, used > 0 {
+                rebufferActive = false
                 needsUnderrunFadeIn = true
                 onBufferEvent?(.rebufferEnded(
                     durationSeconds: Double(renderedFrameClock &- rebufferEntryClock) / sampleRate,
@@ -254,12 +346,17 @@ final class AudioPlayerRenderProcessor: NSObject {
                                       totalFrames: Int(totalFramesCopied), fadeIn: false)
                 needsUnderrunFadeIn = true
             }
-            if !(playingEntry == nil || state == .waitingForDataAfterSeek || state == .waitingForData || state == .rebuffering) {
+            // Only a shortfall while actually playing counts. Paused, seek,
+            // waiting and EOF-tail silence are not underruns and must not
+            // feed the backoff counters.
+            if playingEntry != nil, state == .playing, !isEOFTail {
                 underrunFramesAccumulated &+= delta
-                if Double(underrunFramesAccumulated) >= sampleRate * 0.05,
+                if Double(underrunFramesAccumulated) >= sampleRate * Self.underrunLatchSeconds,
                    playerContext.internalState != .rebuffering {
                     enterRebuffering(sampleRate: sampleRate, bufferedSeconds: Double(used) / sampleRate)
                 }
+            } else {
+                underrunFramesAccumulated = 0
             }
         } else {
             underrunFramesAccumulated = 0
@@ -353,28 +450,38 @@ final class AudioPlayerRenderProcessor: NSObject {
         return UnsafePointer(rendererContext.inputAudioBufferList)
     }
 
-    /// Latches into .rebuffering with the dynamic resume threshold.
+    /// Latches into .rebuffering with the dynamic resume threshold. The
+    /// state is validated and claimed before any counter moves: a pause,
+    /// seek or EOF that raced this callback must not pollute the backoff
+    /// level, the count, or the diagnostics with a rebuffer that never ran.
     private func enterRebuffering(sampleRate: Double, bufferedSeconds: Double) {
+        underrunFramesAccumulated = 0
+        guard playerContext.internalState == .playing else { return }
+        var newLevel = rebufferLevel
         if let last = lastRebufferEntryClock {
             let elapsed = Double(renderedFrameClock &- last) / sampleRate
-            if elapsed >= 120 { rebufferLevel = 0 }
-            else if elapsed < 60 { rebufferLevel = min(rebufferLevel + 1, 3) }
+            if elapsed >= Self.rebufferResetSeconds { newLevel = 0 }
+            else if elapsed < Self.rebufferEscalateWindowSeconds {
+                newLevel = min(newLevel + 1, Self.rebufferMaxLevel)
+            } else {
+                newLevel = max(newLevel - 1, 0)
+            }
         }
         let baseSeconds = rendererContext.framesRequiredAfterRebuffering / sampleRate
-        let requiredSeconds = max(baseSeconds, [0.25, 0.5, 1.0, 2.0][rebufferLevel])
+        let requiredSeconds = max(baseSeconds, Self.rebufferRequiredSeconds(level: newLevel))
+        playerContext.setInternalState(to: .rebuffering, when: { $0 == .playing })
+        guard playerContext.internalState == .rebuffering else { return }
+        rebufferLevel = newLevel
         currentRequiredFramesAfterRebuffering = requiredSeconds * sampleRate
         lastRebufferEntryClock = renderedFrameClock
         rebufferEntryClock = renderedFrameClock
         rebufferCount += 1
-        underrunFramesAccumulated = 0
-        playerContext.setInternalState(to: .rebuffering, when: { state -> Bool in
-            state.contains(.running) && state != .paused
-        })
+        rebufferActive = true
         onBufferEvent?(.rebufferBegan(level: rebufferLevel, requiredSeconds: requiredSeconds,
                                       bufferedSeconds: bufferedSeconds, count: rebufferCount))
     }
 
-    /// 5 ms ramp at an underrun edge so the zero-fill boundary does not click.
+    /// Short ramp at an underrun edge so the zero-fill boundary does not click.
     private func applyUnderrunEdgeFade(buffer: AudioBuffer, totalFrames: Int, fadeIn: Bool) {
         guard totalFrames > 0,
               outputAudioFormat.mFormatFlags & kAudioFormatFlagIsFloat != 0,
@@ -382,7 +489,7 @@ final class AudioPlayerRenderProcessor: NSObject {
               let rawData = buffer.mData else { return }
         let channels = max(Int(outputAudioFormat.mChannelsPerFrame), 1)
         let samples = rawData.assumingMemoryBound(to: Float.self)
-        let rampFrames = min(totalFrames, max(1, Int(outputAudioFormat.mSampleRate * 0.005)))
+        let rampFrames = min(totalFrames, max(1, Int(outputAudioFormat.mSampleRate * Self.underrunFadeSeconds)))
         let startFrame = fadeIn ? 0 : totalFrames - rampFrames
         for i in 0..<rampFrames {
             let progress = Float(i + 1) / Float(rampFrames)

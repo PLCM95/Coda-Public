@@ -785,6 +785,7 @@ struct TrackRow: View {
                 Label("查看歌手", systemImage: "music.mic")
             }
         }
+        #if os(macOS)
         Divider()
         Button {
             Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
@@ -792,6 +793,7 @@ struct TrackRow: View {
         } label: {
             Label("复制链接", systemImage: "link")
         }
+        #endif
     }
 }
 

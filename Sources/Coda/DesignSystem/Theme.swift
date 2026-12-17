@@ -240,6 +240,27 @@ extension View {
         if #available(iOS 17.0, macOS 14.0, *) { scrollClipDisabled() } else { self }
     }
 
+    /// `onGeometryChange` is iOS 18 / macOS 15; the deployment targets are
+    /// iOS 16 / macOS 15, so older iOS reads the same value from a
+    /// background `GeometryReader` (which fills the view's frame, so
+    /// named/global frames match) and reports it on appear and on change.
+    @ViewBuilder
+    func compatOnGeometryChange<T: Equatable>(for type: T.Type,
+                                              of transform: @escaping (GeometryProxy) -> T,
+                                              action: @escaping (T) -> Void) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            onGeometryChange(for: type, of: transform, action: action)
+        } else {
+            background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { action(transform(proxy)) }
+                        .onChange(of: transform(proxy)) { action($0) }
+                }
+            }
+        }
+    }
+
     /// Hides the toolbar background; `toolbarBackgroundVisibility` is
     /// macOS 15+/iOS 18+, so iOS 17 falls back to `toolbarBackground`.
     @ViewBuilder

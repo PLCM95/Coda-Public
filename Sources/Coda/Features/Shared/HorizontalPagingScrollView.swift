@@ -83,7 +83,7 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
                 if needsPaging {
                     Color.clear
                         .frame(width: 1, height: 1)
-                        .onGeometryChange(for: Bool.self) { geometry in
+                        .compatOnGeometryChange(for: Bool.self) { geometry in
                             let frame = geometry.frame(in: .named(coordinateSpace))
                             return viewport.width > 0 && frame.minX <= viewport.maxX + 80
                                 && frame.maxX >= viewport.minX
@@ -125,7 +125,7 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
 }
 
 /// Attaches viewport geometry tracking only while a shelf still has local or remote pages left,
-/// avoiding per-frame `onGeometryChange` evaluations during vertical scrolling on static shelves.
+/// avoiding per-frame geometry evaluations during vertical scrolling on static shelves.
 private struct HorizontalPagingObserver: ViewModifier {
     let enabled: Bool
     let coordinateSpace: UUID
@@ -136,7 +136,7 @@ private struct HorizontalPagingObserver: ViewModifier {
         if enabled {
             content
                 .coordinateSpace(name: coordinateSpace)
-                .onGeometryChange(for: CGRect.self) { geometry in
+                .compatOnGeometryChange(for: CGRect.self) { geometry in
                     CGRect(origin: .zero, size: geometry.size)
                 } action: { viewport = $0 }
         } else {

@@ -48,9 +48,7 @@ struct ExploreShelves: View {
     private var shelfCardWidth: CGFloat {
         #if os(iOS)
         guard isCompactPhone else { return HomeLayout.coverSize }
-        guard sectionWidth > 0 else { return 136 }
-        let usable = sectionWidth - phoneLayout.contentInset - Theme.Spacing.component * 2
-        return max(124, floor(usable / 2.5))
+        return Theme.Layout.compactShelfCardWidth(in: sectionWidth, inset: phoneLayout.contentInset)
         #else
         return HomeLayout.coverSize
         #endif
@@ -91,7 +89,7 @@ struct ExploreShelves: View {
             .id(activeDimension)
         }
         #if os(iOS)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
+        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
         #endif
         .task(id: ExploreCatalog.providers) { await catalog.load() }
     }

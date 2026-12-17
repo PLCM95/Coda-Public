@@ -10,7 +10,8 @@ open class AudioPlayer {
     public weak var delegate: AudioPlayerDelegate?
 
     /// Rebuffer / low-water events from the render processor (render thread).
-    public var onBufferEvent: ((AudioBufferEvent) -> Void)? {
+    /// Internal: the event kind is an internal type, so this cannot be public.
+    var onBufferEvent: ((AudioBufferEventKind) -> Void)? {
         get { playerRenderProcessor.onBufferEvent }
         set { playerRenderProcessor.onBufferEvent = newValue }
     }

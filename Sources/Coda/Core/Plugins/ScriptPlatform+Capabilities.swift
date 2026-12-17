@@ -600,7 +600,7 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
     }
 
     func continueQishuiFeed(_ state: QishuiFeedState, excluding ids: Set<String>,
-                            played: [QishuiPlayedMedia]) async throws -> QishuiFeedPage {
+                            played: [QishuiPlayedMedia], timeout: TimeInterval) async throws -> QishuiFeedPage {
         var request: [String: JSONValue] = [
             "state": [
                 "startedAt": .number(Double(state.startedAt)),
@@ -627,7 +627,7 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
                 "triggerInfo": .string(radio.triggerInfo),
             ]
         }
-        let value = try await call("coda.home@1", "getSceneFeed", .object(request))
+        let value = try await call("coda.home@1", "getSceneFeed", .object(request), timeout: timeout)
         var next = state
         if let nextState = value["state"] {
             if let count = nextState["requestCount"]?.int { next.requestCount = count }

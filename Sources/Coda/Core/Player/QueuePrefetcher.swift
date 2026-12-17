@@ -58,6 +58,20 @@ final class QueuePrefetcher {
     private var request: QueuePrefetchRequest?
     private var generation = 0
     private var worker: Task<Void, Never>?
+    /// Identifies the current worker across a gate-cancel restart, where the
+    /// generation (and request) deliberately stay the same.
+    private var workerSequence = 0
+    private var activeWorkerID: Int?
+    /// The gate reopened while a gate-cancelled worker was still unwinding;
+    /// start its replacement only once it has actually exited, so the same
+    /// song is never downloaded twice at once.
+    private var resumeAfterWorkerExit = false
+    /// The worker a gate close cancelled, while it is still unwinding.
+    private var gateCancelledWorkerID: Int?
+    /// The network transfer in flight, if any. Only this phase yields when
+    /// the download gate closes: resolving an address is cheap and a
+    /// finished download being decrypted uses no bandwidth.
+    private var downloading: (workerID: Int, trackID: Int)?
     private var pendingDownloadTrackIDs: Set<Int> = []
     private var windowBytes: Int64 = 0
     private var visitedTrackIDs: Set<Int> = []
@@ -116,6 +130,9 @@ final class QueuePrefetcher {
         return URLSession(configuration: configuration)
     }()
 
+    /// URLSession task priority for prefetch transfers (0...1): playback wins.
+    private static let downloadTaskPriority: Float = 0.1
+
     static func downloadLowPriority(_ request: URLRequest) async throws -> (URL, URLResponse) {
         let taskBox = PrefetchTaskBox()
         return try await withTaskCancellationHandler {
@@ -138,12 +155,11 @@ final class QueuePrefetcher {
                         continuation.resume(throwing: error)
                     }
                 }
-                task.priority = 0.1
-                taskBox.task = task
-                if Task.isCancelled { task.cancel() } else { task.resume() }
+                task.priority = Self.downloadTaskPriority
+                if taskBox.install(task), !Task.isCancelled { task.resume() } else { task.cancel() }
             }
         } onCancel: {
-            taskBox.task?.cancel()
+            taskBox.cancel()
         }
     }
 
@@ -155,22 +171,42 @@ final class QueuePrefetcher {
 
     /// - Parameters:
     ///   - held: the download gate is closed (buffering, current song not
-    ///     buffered far enough, or low water). The window keeps its place
-    ///     and the song in hand, and goes on once it is released.
+    ///     buffered far enough, or low water). Closing it also cancels a
+    ///     transfer already in flight, so prefetch yields the bandwidth at
+    ///     once instead of finishing the song it started; the window keeps
+    ///     its place and accounting, and the interrupted song is fetched
+    ///     again when the gate reopens. Cancelling (rather than suspending
+    ///     the URLSession task) is the steadier yield: a suspended task
+    ///     holds its connection, may be failed by the server during a long
+    ///     hold, and would need the task handle plumbed through the
+    ///     downloader seam; the cost is re-downloading the partial song,
+    ///     whose address is still cached from the first attempt.
     ///   - resolveHeld: the resolve gate is closed; not even addresses are
-    ///     asked for yet.
-    func update(_ next: QueuePrefetchRequest?, held: Bool = false, resolveHeld: Bool = false) {
+    ///     asked for yet. Nil (the default) follows `held`, so a plain
+    ///     buffering hold stops resolving too; pass it explicitly to let
+    ///     addresses be resolved while downloads wait.
+    func update(_ next: QueuePrefetchRequest?, held: Bool = false, resolveHeld: Bool? = nil) {
+        let resolveHeld = resolveHeld ?? held
         // Pending explicit downloads are handled by the background session.
         let pending = next?.pendingDownloadTrackIDs ?? []
         let pendingChanged = pending != pendingDownloadTrackIDs
         pendingDownloadTrackIDs = pending
         let released = (self.held && !held) || (self.resolveHeld && !resolveHeld)
+        let downloadGateClosed = !self.held && held
         self.held = held
         self.resolveHeld = resolveHeld
         if next == request {
+            if downloadGateClosed { cancelDownloadForGate() }
             // An active worker rechecks eligibility after its current song.
             // An idle window resumes with its original byte/track accounting.
-            if pendingChanged || released, let next, worker == nil, !windowStopped, !resolveHeld { startWorker(next) }
+            // A worker still unwinding from a gate cancel is replaced by
+            // `workerDidExit` once it is gone, never overlapped.
+            if pendingChanged || released, let next, !windowStopped, !resolveHeld {
+                if worker == nil { startWorker(next) }
+                else if released, gateCancelledWorkerID == activeWorkerID {
+                    resumeAfterWorkerExit = true
+                }
+            }
             return
         }
         cancel()
@@ -190,15 +226,47 @@ final class QueuePrefetcher {
         request = nil
         worker?.cancel()
         worker = nil
+        activeWorkerID = nil
+        resumeAfterWorkerExit = false
+        gateCancelledWorkerID = nil
+        downloading = nil
+    }
+
+    /// The download gate just closed on the same window: stop the transfer
+    /// in flight and un-visit its song so reopening fetches it again. The
+    /// request, byte accounting and completed songs all stay; the resolved
+    /// address stays cached, so the retry does not ask the sources again.
+    private func cancelDownloadForGate() {
+        resumeAfterWorkerExit = false
+        guard let downloading, let worker else { return }
+        gateCancelledWorkerID = downloading.workerID
+        visitedTrackIDs.remove(downloading.trackID)
+        PlaybackDiagnostics.note("prefetch download yield track=\(downloading.trackID) gate closed")
+        worker.cancel()
     }
 
     private func startWorker(_ request: QueuePrefetchRequest) {
         let ticket = generation
+        workerSequence += 1
+        let workerID = workerSequence
+        activeWorkerID = workerID
         worker = Task { [weak self] in
-            guard let self, self.isCurrent(ticket) else { return }
-            await self.run(request, ticket: ticket)
-            if self.isCurrent(ticket) { self.worker = nil }
+            guard let self else { return }
+            await self.run(request, ticket: ticket, workerID: workerID)
+            self.workerDidExit(workerID)
         }
+    }
+
+    private func workerDidExit(_ workerID: Int) {
+        guard activeWorkerID == workerID else { return }
+        activeWorkerID = nil
+        worker = nil
+        if gateCancelledWorkerID == workerID { gateCancelledWorkerID = nil }
+        if downloading?.workerID == workerID { downloading = nil }
+        guard resumeAfterWorkerExit else { return }
+        resumeAfterWorkerExit = false
+        guard let request, !held, !resolveHeld, !windowStopped else { return }
+        startWorker(request)
     }
 
     private func isCurrent(_ ticket: Int) -> Bool { ticket == generation && !Task.isCancelled }
@@ -227,7 +295,11 @@ final class QueuePrefetcher {
             }
             return source
         } catch {
-            if case .running(let running)? = resolutions[key], running == task { resolutions[key] = nil }
+            // A cancelled worker leaves the shared answer running for its
+            // replacement; only a failed answer itself is forgotten.
+            if case .running(let running)? = resolutions[key], running == task, !Task.isCancelled {
+                resolutions[key] = nil
+            }
             throw error
         }
     }
@@ -246,7 +318,7 @@ final class QueuePrefetcher {
         }
     }
 
-    private func run(_ request: QueuePrefetchRequest, ticket: Int) async {
+    private func run(_ request: QueuePrefetchRequest, ticket: Int, workerID: Int) async {
         var effectiveLimits = limits
         if let maxTracks = request.maxTracks {
             effectiveLimits.tracks = max(0, maxTracks)
@@ -271,15 +343,24 @@ final class QueuePrefetcher {
                     visitedTrackIDs.insert(track.id); continue
                 }
                 guard isCurrent(ticket) else { return }
-                // A better copy is already cached: nothing to fetch.
-                guard try await cache.keeps(trackID: track.id, served: source.servedQuality) else { continue }
+                // A better copy is already cached: nothing to fetch. Every
+                // skip below marks the song visited, or the loop would pick
+                // the same song again at once, forever.
+                guard try await cache.keeps(trackID: track.id, served: source.servedQuality) else {
+                    visitedTrackIDs.insert(track.id); continue
+                }
                 guard isCurrent(ticket) else { return }
-                guard !pendingDownloadTrackIDs.contains(track.id) else { visitedTrackIDs.remove(track.id); continue }
+                // Became an explicit download meanwhile: leave it unvisited
+                // (the loop predicate excludes pending songs, so this still
+                // makes progress) and pick it up if that download is dropped.
+                guard !pendingDownloadTrackIDs.contains(track.id) else { continue }
                 let limitMB = await cacheLimitMB()
                 guard isCurrent(ticket) else { return }
                 // A song the cache could never hold is skipped; one the window
                 // has no room for ends the window.
-                guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else { continue }
+                guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else {
+                    visitedTrackIDs.insert(track.id); continue
+                }
                 guard source.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
                 // Download gate: the address is cached for a few minutes, so
                 // waiting here costs nothing when the gate opens.
@@ -289,7 +370,8 @@ final class QueuePrefetcher {
                 let stored: Int64?
                 do {
                     stored = try await store(source, track: track, quality: request.quality, limitMB: limitMB,
-                                             allowsExpensiveNetwork: request.allowsExpensiveNetwork, ticket: ticket)
+                                             allowsExpensiveNetwork: request.allowsExpensiveNetwork,
+                                             ticket: ticket, workerID: workerID)
                 } catch {
                     if !(error is CancellationError), (error as? URLError)?.code != .cancelled {
                         forgetResolution(of: track.id, quality: request.quality)
@@ -306,7 +388,13 @@ final class QueuePrefetcher {
                 await completion(track)
                 if isCurrent(ticket) { completedTrackIDs.append(track.id) }
             } catch {
+                // A gate-cancelled (or replaced) worker returns here with its
+                // song already un-visited by `cancelDownloadForGate`, so the
+                // reopened gate fetches it again. Any other failure consumes
+                // the song's slot: leaving it unvisited would reselect it
+                // immediately and spin on the same error and log line.
                 guard isCurrent(ticket) else { return }
+                visitedTrackIDs.insert(track.id)
                 PlaybackDiagnostics.note("prefetch download stop track=\(track.id) \(PlaybackFailure.describe(error))")
                 // Network trouble ends this window rather than retrying on a
                 // playback timer; an unavailable song only consumes its slot.
@@ -319,7 +407,7 @@ final class QueuePrefetcher {
     /// the cache would not keep it: too large for the limit, cleared meanwhile,
     /// or of a type it cannot name.
     private func store(_ source: QueuePrefetchSource, track: Track, quality: String, limitMB: Int,
-                       allowsExpensiveNetwork: Bool, ticket: Int) async throws -> Int64? {
+                       allowsExpensiveNetwork: Bool, ticket: Int, workerID: Int) async throws -> Int64? {
         let fileManager = FileManager.default
         let temporary: URL
         let contentType: String?
@@ -342,7 +430,16 @@ final class QueuePrefetcher {
                     urlRequest.setValue(value, forHTTPHeaderField: field)
                 }
             }
-            let (downloaded, response) = try await downloadWithFailover(urlRequest, ticket: ticket)
+            downloading = (workerID: workerID, trackID: track.id)
+            let downloaded: URL
+            let response: URLResponse
+            do {
+                (downloaded, response) = try await downloadWithFailover(urlRequest, ticket: ticket)
+            } catch {
+                if downloading?.workerID == workerID { downloading = nil }
+                throw error
+            }
+            if downloading?.workerID == workerID { downloading = nil }
             let http = response as? HTTPURLResponse
             guard let http, (200..<300).contains(http.statusCode) else {
                 try? fileManager.removeItem(at: downloaded)
@@ -460,7 +557,29 @@ final class QueuePrefetcher {
     }
 }
 
-/// Hands the download task to the cancellation handler.
+/// Hands the download task to the cancellation handler, which may run on
+/// any thread while the task is being installed. The lock serializes the
+/// two, and a cancellation that wins the race is remembered so the task is
+/// cancelled instead of resumed when it is installed a moment later.
 private final class PrefetchTaskBox: @unchecked Sendable {
-    var task: URLSessionDownloadTask?
+    private let lock = NSLock()
+    private var task: URLSessionDownloadTask?
+    private var cancelled = false
+
+    /// Returns false when cancellation already arrived; the caller must
+    /// cancel the task rather than resume it.
+    func install(_ task: URLSessionDownloadTask) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if cancelled { return false }
+        self.task = task
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
+    }
 }

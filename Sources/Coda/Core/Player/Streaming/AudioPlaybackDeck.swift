@@ -110,12 +110,18 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             configuration: AudioPlayerConfiguration(
                 bufferSizeInSeconds: max(bufferDuration, 8),
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1,
-                secondsRequiredToStartPlayingAfterBufferUnderrun: 0.25),
+                secondsRequiredToStartPlayingAfterBufferUnderrun:
+                    AudioPlayerConfiguration.defaultSecondsRequiredAfterBufferUnderrun),
             outputFormat: format, httpDataSink: httpDataSink, cachedChunkReader: cachedChunkReader)
         self.player = player
         channelCount = format?.channelCount ?? 2
         player.volume = outputVolume
-        player.onBufferEvent = { [weak self] event in
+        // Stamp each event with this load (and track) at emission time, on
+        // the render thread, from captured values only: by the time it lands
+        // on the main queue the deck may already carry the next song, and
+        // the stamp is what lets the receiver drop the stale event.
+        player.onBufferEvent = { [weak self] kind in
+            let event = AudioBufferEvent(kind: kind, loadID: id, trackID: identifier)
             DispatchQueue.main.async { self?.onBufferEvent?(event) }
         }
         player.setRenderGain(0, rampDuration: 0)
@@ -208,6 +214,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         finishedPosition = nil
         currentEntryID = nil
         player?.delegate = nil
+        player?.onBufferEvent = nil
         player?.fadeOutAndStop()
         player = nil
         initialSeek = nil

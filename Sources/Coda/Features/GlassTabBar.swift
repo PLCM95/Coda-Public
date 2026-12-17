@@ -750,6 +750,17 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             }
         }
 
+        /// What the running (or pending) scroll was started for. A refresh
+        /// with the same text at the same width leaves it alone, so the
+        /// lyric line changing every few seconds never restarts the
+        /// subtitle's scroll, and vice versa.
+        private struct MarqueeSignature: Equatable {
+            let text: String
+            let width: Int
+        }
+        private var scheduledSignature: MarqueeSignature?
+        private var pendingStart: DispatchWorkItem?
+
         init(allowsMarquee: Bool, font: UIFont, textColor: UIColor) {
             self.allowsMarquee = allowsMarquee
             super.init(frame: .zero)
@@ -906,22 +917,53 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             maskAnim.isRemovedOnCompletion = false
             maskLayer.add(maskAnim, forKey: "marquee.mask")
         }
+
+        /// Schedules this line alone: its own 3s pause plus its own scroll
+        /// time, so a long line always gets to finish a pass instead of
+        /// being cut by the other line's cycle or reset. Unchanged text at
+        /// an unchanged width is a no-op.
+        func refreshMarquee(paused: Bool) {
+            guard allowsMarquee, !paused, overflows else {
+                haltMarquee()
+                return
+            }
+            let signature = MarqueeSignature(text: text, width: Int((bounds.width * 2).rounded()))
+            guard signature != scheduledSignature else { return }
+            haltMarquee()
+            scheduledSignature = signature
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.scheduledSignature == signature else { return }
+                self.pendingStart = nil
+                self.layoutIfNeeded()
+                guard self.overflows else {
+                    self.scheduledSignature = nil
+                    return
+                }
+                self.startAnimation(pauseDuration: 3.0, totalDuration: 3.0 + self.scrollDuration)
+            }
+            pendingStart = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        }
+
+        func haltMarquee() {
+            pendingStart?.cancel()
+            pendingStart = nil
+            scheduledSignature = nil
+            stopAnimation()
+        }
     }
 
     private final class SlotView: UIView {
-        private let allowsMarquee: Bool
         private let imageView = UIImageView()
         private let titleLine: MarqueeLineView
         private let subtitleLine: MarqueeLineView
         private var imageTask: Task<Void, Never>?
         private var loadedURL: URL?
         private var currentArtworkSize: CGFloat = 30
-        private var marqueeWorkItem: DispatchWorkItem?
         private var isMarqueePaused = false
         private var lastLaidOutTextWidth: CGFloat = 0
 
         init(allowsMarquee: Bool) {
-            self.allowsMarquee = allowsMarquee
             self.titleLine = MarqueeLineView(
                 allowsMarquee: allowsMarquee,
                 font: UIFont.systemFont(ofSize: 12.5, weight: .semibold),
@@ -971,7 +1013,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             let widthChanged = abs(textW - lastLaidOutTextWidth) > 0.5
             lastLaidOutTextWidth = textW
             if widthChanged {
-                scheduleMarqueeIfNeeded()
+                refreshMarquees()
             }
         }
 
@@ -980,7 +1022,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             applyText(track)
             setNeedsLayout()
             layoutIfNeeded()
-            scheduleMarqueeIfNeeded()
+            refreshMarquees()
 
             let url = track.picUrl?.resizedImageURL(128)
             if url != loadedURL {
@@ -1006,7 +1048,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             isMarqueePaused = false
             setNeedsLayout()
             layoutIfNeeded()
-            scheduleMarqueeIfNeeded()
+            refreshMarquees()
         }
 
         /// Our fix16 semantics on upstream's two-line marquee: the title line
@@ -1022,40 +1064,21 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         func pauseMarquee() {
             isMarqueePaused = true
-            marqueeWorkItem?.cancel()
-            titleLine.stopAnimation()
-            subtitleLine.stopAnimation()
+            titleLine.haltMarquee()
+            subtitleLine.haltMarquee()
         }
 
         func resumeMarquee() {
             isMarqueePaused = false
-            scheduleMarqueeIfNeeded()
+            refreshMarquees()
         }
 
-        private func scheduleMarqueeIfNeeded() {
-            marqueeWorkItem?.cancel()
-            marqueeWorkItem = nil
-            titleLine.stopAnimation()
-            subtitleLine.stopAnimation()
-            guard allowsMarquee, !isMarqueePaused else { return }
-
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.isMarqueePaused else { return }
-                self.titleLine.layoutIfNeeded()
-                self.subtitleLine.layoutIfNeeded()
-                let titleDuration = self.titleLine.scrollDuration
-                let subtitleDuration = self.subtitleLine.isHidden ? 0 : self.subtitleLine.scrollDuration
-                let maxScroll = max(titleDuration, subtitleDuration)
-                guard maxScroll > 0 else { return }
-                let pauseDuration = 3.0
-                let totalDuration = pauseDuration + maxScroll
-                self.titleLine.startAnimation(pauseDuration: pauseDuration, totalDuration: totalDuration)
-                if !self.subtitleLine.isHidden {
-                    self.subtitleLine.startAnimation(pauseDuration: pauseDuration, totalDuration: totalDuration)
-                }
-            }
-            marqueeWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        /// Each line decides for itself whether anything it scrolls has
+        /// changed; a new lyric line restarts only the title line, leaving
+        /// an unchanged subtitle mid-scroll.
+        private func refreshMarquees() {
+            titleLine.refreshMarquee(paused: isMarqueePaused)
+            subtitleLine.refreshMarquee(paused: isMarqueePaused || subtitleLine.isHidden)
         }
     }
 

@@ -77,7 +77,12 @@ final class CoverFlowPlayback: ObservableObject {
     }
 
     private func playLikedSongs() async throws {
-        if let cached = PhoneFlowCenter.shared.songs[.likedSongs], !cached.tracks.isEmpty {
+        // The liked page publishes whatever its platform filter shows: a
+        // single platform arrives with that playlist as its source, while
+        // every platform together has none. Only the latter is this card's
+        // queue; a filtered cache would play just that platform.
+        if let cached = PhoneFlowCenter.shared.songs[.likedSongs], cached.source == .none,
+           !cached.tracks.isEmpty {
             PlayerService.shared.play(tracks: cached.tracks, source: .none)
             RecentCollectionHistory.shared.recordLikedSongs(trackCount: cached.tracks.count)
             return

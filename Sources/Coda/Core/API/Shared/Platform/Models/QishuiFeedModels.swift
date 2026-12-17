@@ -73,18 +73,31 @@ struct QishuiPlayedMedia {
 @MainActor
 protocol PlatformQishuiFeed: MusicPlatform {
     func listeningScenes() async throws -> [QishuiListeningScene]
+    /// `timeout` bounds the plugin call itself, well under the host's
+    /// general 20 s: a hung feed must not hold the queue hostage.
     func continueQishuiFeed(_ state: QishuiFeedState, excluding ids: Set<String>,
-                            played: [QishuiPlayedMedia]) async throws -> QishuiFeedPage
+                            played: [QishuiPlayedMedia], timeout: TimeInterval) async throws -> QishuiFeedPage
 }
 
+/// Transport for one feed request at a time, plus the played history each
+/// request reports. The loader (`QishuiFeedLoader`) owns all policy —
+/// retries, fallback, waiting, cooldown; this only runs a call, bounds it
+/// by a deadline, and delivers its result exactly once.
 @MainActor
 final class QishuiQueueContinuation {
     private var task: Task<Void, Never>?
+    private var deadlineTask: Task<Void, Never>?
+    /// Identifies the live request; a superseded or timed-out worker that
+    /// finishes late finds a different token and stays silent.
+    private var token: UUID?
     private var history: [QishuiPlayedMedia] = []
 
     func cancel() {
+        token = nil
         task?.cancel()
         task = nil
+        deadlineTask?.cancel()
+        deadlineTask = nil
     }
 
     func reset() {
@@ -99,35 +112,55 @@ final class QishuiQueueContinuation {
         if history.count > 20 { history.removeLast() }
     }
 
+    /// Runs one feed request, superseding any still in flight (the loader's
+    /// generation check makes the old result stale). `timeout` is a hard
+    /// deadline for the whole call — plugin round-trip and catalog decode —
+    /// after which the worker is cancelled and failure is delivered, so a
+    /// retry can start at once instead of waiting out the plugin host.
     func load(_ state: QishuiFeedState, excluding tracks: [Track], played: [QishuiPlayedMedia]? = nil,
+              timeout: TimeInterval,
               completion: @escaping (Result<(tracks: [Track], state: QishuiFeedState), Error>) -> Void) {
         guard let feed = MusicProvider.qishui.platform as? any PlatformQishuiFeed else {
             completion(.failure(MusicProviderError.unsupported))
             return
         }
-        guard task == nil else { return }
+        cancel()
         let ids = Set(tracks.compactMap { track -> String? in
             guard let song = track.platformSong, song.source == .qishui else { return nil }
             return song.qishui?.trackID ?? song.platformHandle
         })
         let played = played ?? history
+        let token = UUID()
+        self.token = token
+        // Clear before completing: the completion may immediately start the
+        // next batch (retry, fallback, prefetch).
+        let deliver: @MainActor (Result<(tracks: [Track], state: QishuiFeedState), Error>) -> Void = { [weak self] result in
+            guard let self, self.token == token else { return }
+            self.token = nil
+            self.task = nil
+            self.deadlineTask?.cancel()
+            self.deadlineTask = nil
+            completion(result)
+        }
         task = Task {
             do {
                 let page = try await MusicProviderContext.scope(.qishui) {
-                    try await feed.continueQishuiFeed(state, excluding: ids, played: played)
+                    try await feed.continueQishuiFeed(state, excluding: ids, played: played,
+                                                      timeout: timeout)
                 }
                 try Task.checkCancellation()
                 let tracks = try PlatformCatalogStore.shared.tracks(page.songs)
-                // Clear before completing: the completion may immediately
-                // start the next batch (retry, fallback, prefetch), and the
-                // guard above would silently drop that load.
-                task = nil
-                completion(.success((tracks, page.state)))
+                deliver(.success((tracks, page.state)))
             } catch {
                 guard !Task.isCancelled else { return }
-                task = nil
-                completion(.failure(error))
+                deliver(.failure(error))
             }
+        }
+        deadlineTask = Task {
+            try? await Task.sleep(for: .seconds(timeout))
+            guard !Task.isCancelled, self.token == token else { return }
+            self.task?.cancel()
+            deliver(.failure(URLError(.timedOut)))
         }
     }
 }

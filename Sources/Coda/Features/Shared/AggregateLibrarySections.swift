@@ -779,9 +779,7 @@ struct AggregateLibrarySections: View {
     private var shelfCardWidth: CGFloat {
         #if os(iOS)
         guard horizontalSizeClass == .compact else { return Theme.Layout.cardSize }
-        guard sectionWidth > 0 else { return 136 }
-        let usable = sectionWidth - inset - Theme.Spacing.component * 2
-        return max(124, floor(usable / 2.5))
+        return Theme.Layout.compactShelfCardWidth(in: sectionWidth, inset: inset)
         #else
         return Theme.Layout.cardSize
         #endif
@@ -866,7 +864,7 @@ struct AggregateLibrarySections: View {
             #endif
         }
         #if os(iOS)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
+        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
         #endif
     }
 
@@ -962,7 +960,7 @@ struct AggregateLibrarySections: View {
             }
         }
         #if os(iOS)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
+        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
         #endif
     }
 
