@@ -65,12 +65,13 @@ struct PlaylistCoverCard: View {
     var cornerRadius: CGFloat = Theme.Radius.cover
     var badge: MusicProvider?
     var badgeLabel: String?
+    var showsPlayCount = true
     var onPlay: (() -> Void)?
 
     var body: some View {
         CoverCardBody(coverURL: playlist.coverURL?.resizedImageURL(384),
                       playlistID: playlist.id, title: playlist.name, subtitle: subtitle,
-                      playCount: playlist.playCount, size: size, cornerRadius: cornerRadius,
+                      playCount: showsPlayCount ? playlist.playCount : 0, size: size, cornerRadius: cornerRadius,
                       reservesTitleSpace: true, badge: badge, badgeLabel: badgeLabel, onPlay: onPlay)
     }
 }
@@ -93,19 +94,41 @@ struct Shelf<Content: View>: View {
     var cardWidth: CGFloat = Theme.Layout.cardSize
     @ViewBuilder var content: (Int) -> Content
     @ScaledMetric(relativeTo: .body) private var textScale: CGFloat = 1
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var shelfWidth: CGFloat = 0
+    #endif
+
+    private var usesCompactCoverWidth: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact && cardWidth == Theme.Layout.cardSize
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
+        #if os(iOS)
+        let compactWidth = usesCompactCoverWidth ? Theme.Layout.compactShelfCardWidth(in: shelfWidth) : nil
+        #else
+        let compactWidth: CGFloat? = nil
+        #endif
         VStack(alignment: .leading, spacing: Theme.Spacing.component) {
             SectionHeader(title: title, action: seeAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
             HorizontalPagingScrollView(itemCount: itemCount, resetKey: resetKey,
                                        spacing: spacing, loading: loading) { visibleCount in
                 cards(visibleCount)
+                    .environment(\.shelfCardWidth, compactWidth)
             } placeholder: {
-                HorizontalCardLoadingColumn(width: cardWidth, cornerRadius: cornerRadius)
+                HorizontalCardLoadingColumn(width: compactWidth ?? cardWidth,
+                                            cornerRadius: compactWidth != nil ? Theme.Radius.shelfCover : cornerRadius)
             }
             .compatScrollClipDisabled()
         }
+        #if os(iOS)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
+        #endif
     }
 
     @ViewBuilder

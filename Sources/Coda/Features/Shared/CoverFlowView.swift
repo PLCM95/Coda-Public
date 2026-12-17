@@ -502,7 +502,21 @@ private struct CoverFlowCover: View, Equatable {
     @ViewBuilder
     private func face(image: PlatformImage?) -> some View {
         Group {
-            if let image {
+            if item.target == .likedSongs {
+                ZStack {
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.96, green: 0.28, blue: 0.40),
+                            Color(red: 0.78, green: 0.12, blue: 0.26)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: side * 0.36, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.92))
+                }
+            } else if let image {
                 Image(platformImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)

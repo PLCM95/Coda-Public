@@ -1810,7 +1810,15 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         } else if !validArtists.isEmpty {
             Menu {
                 ForEach(validArtists) { artist in
-                    Button(artist.name) { onOpenDestination?(.artist(artist.id)) }
+                    Button {
+                        onOpenDestination?(.artist(artist.id))
+                    } label: {
+                        #if os(iOS)
+                        Label(artist.name, systemImage: "music.mic")
+                        #else
+                        Text(artist.name)
+                        #endif
+                    }
                 }
             } label: { Label("查看歌手", systemImage: "music.mic") }
         }
@@ -1833,16 +1841,16 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             }
         }
         TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
+        #if os(macOS)
         Divider()
         Button {
             Platform.copyToPasteboard(string: track.musicShareURL?.absoluteString ?? "")
             ToastCenter.shared.show(String(localized: "链接已复制"))
-            #if os(macOS)
             showsMorePopover = false
-            #endif
         } label: {
             Label("复制链接", systemImage: "link")
         }
+        #endif
 
         Divider()
         LyricsSourceMenu()

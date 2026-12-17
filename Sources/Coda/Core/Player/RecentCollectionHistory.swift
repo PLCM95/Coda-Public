@@ -8,6 +8,7 @@ struct RecentCollectionItem: Identifiable, Codable, Hashable {
     enum Kind: String, Codable, Hashable {
         case playlist
         case album
+        case likedSongs
     }
 
     let kind: Kind
@@ -16,18 +17,21 @@ struct RecentCollectionItem: Identifiable, Codable, Hashable {
     var coverURL: String?
     let provider: MusicProvider
     let playedAt: Date
+    var trackCount: Int? = nil
 
     var id: String { "\(kind.rawValue):\(itemID)" }
     var destination: Destination {
         switch kind {
         case .playlist: return .playlist(itemID)
         case .album: return .album(itemID)
+        case .likedSongs: return .likedSongs
         }
     }
     var kindLabel: String {
         switch kind {
         case .playlist: return String(localized: "歌单")
         case .album: return String(localized: "专辑")
+        case .likedSongs: return String(localized: "全部平台")
         }
     }
 }
@@ -91,6 +95,30 @@ final class RecentCollectionHistory: ObservableObject {
         }
     }
 
+    /// Records playback from the aggregated 「我喜欢的音乐」 page.
+    func recordLikedSongs(trackCount: Int) {
+        let item = RecentCollectionItem(
+            kind: .likedSongs,
+            itemID: 0,
+            name: String(localized: "我喜欢的音乐"),
+            coverURL: nil,
+            provider: AccountStore.shared.provider,
+            playedAt: .now,
+            trackCount: trackCount > 0 ? trackCount : items.first(where: { $0.kind == .likedSongs })?.trackCount
+        )
+        items = Array(([item] + items.filter { $0.kind != .likedSongs }).prefix(Self.limit))
+        save()
+    }
+
+    /// Keeps the aggregated liked songs track count fresh when the page finishes loading.
+    func updateLikedSongsCount(_ count: Int) {
+        guard count > 0,
+              let idx = items.firstIndex(where: { $0.kind == .likedSongs }),
+              items[idx].trackCount != count else { return }
+        items[idx].trackCount = count
+        save()
+    }
+
     /// Records the collection's own cover (from its detail page or library model)
     /// so song-row taps never fall back to an individual track's album cover.
     func rememberCover(kind: RecentCollectionItem.Kind, id: Int, coverURL: String?) {
@@ -110,7 +138,7 @@ final class RecentCollectionHistory: ObservableObject {
 
     /// Repairs any previously saved entries whose cover was polluted by a track's album art.
     func refreshCoversIfNeeded() {
-        for item in items where !verifiedIDs.contains(item.id) {
+        for item in items where item.kind != .likedSongs && !verifiedIDs.contains(item.id) {
             if let local = lookupAuthoritativeCover(kind: item.kind, id: item.itemID, provider: item.provider) {
                 rememberCover(kind: item.kind, id: item.itemID, coverURL: local)
             } else {
@@ -139,10 +167,13 @@ final class RecentCollectionHistory: ObservableObject {
                 if let cover = group.shown.picUrl, !cover.isEmpty { return cover }
             }
             return nil
+        case .likedSongs:
+            return nil
         }
     }
 
     private func verifyCover(for item: RecentCollectionItem) {
+        guard item.kind != .likedSongs else { return }
         guard !verifiedIDs.contains(item.id), !verifyingIDs.contains(item.id) else { return }
         if DownloadManager.shared.network.isKnown && !DownloadManager.shared.network.connected { return }
         verifyingIDs.insert(item.id)
@@ -157,6 +188,8 @@ final class RecentCollectionHistory: ObservableObject {
                     return try? await MusicLibrary.playlistCover(id: item.itemID)
                 case .album:
                     return (try? await MusicLibrary.album(id: item.itemID))?.album.picUrl
+                case .likedSongs:
+                    return nil
                 }
             }
             guard let self, let fetched, !fetched.isEmpty else { return }

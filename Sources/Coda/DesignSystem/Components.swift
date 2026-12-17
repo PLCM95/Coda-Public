@@ -113,12 +113,21 @@ extension View {
 struct SectionHeader: View {
     let title: LocalizedStringKey
     var subtitle: String?
+    #if os(iOS)
+    var isCollapsed: Bool = false
+    var onToggleCollapse: (() -> Void)? = nil
+    #endif
     var action: (() -> Void)?
 
     @State private var isHovering = false
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.small) {
+        #if os(iOS)
+        let alignment: VerticalAlignment = onToggleCollapse != nil ? .center : .firstTextBaseline
+        #else
+        let alignment: VerticalAlignment = .firstTextBaseline
+        #endif
+        HStack(alignment: alignment, spacing: Theme.Spacing.small) {
             if let action {
                 Button(action: action) {
                     HStack(spacing: Theme.Spacing.tight) {
@@ -138,12 +147,36 @@ struct SectionHeader: View {
                 Text(title)
                     .font(Theme.Typography.sectionTitle.weight(.semibold))
             }
+            #if os(iOS)
+            Spacer()
+            HStack(spacing: 0) {
+                if let subtitle {
+                    Text(subtitle)
+                        .font(Theme.Typography.secondary.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if let onToggleCollapse {
+                    Button(action: onToggleCollapse) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isCollapsed ? 0 : 180))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pressable)
+                    .padding(.trailing, -8)
+                    .accessibilityLabel(isCollapsed ? String(localized: "展开") : String(localized: "收起"))
+                }
+            }
+            #else
             if let subtitle {
                 Text(subtitle)
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            #endif
         }
         // Usually sits right above a horizontal shelf; see aboveHorizontalScroller.
         .aboveHorizontalScroller()

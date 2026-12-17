@@ -156,7 +156,22 @@ final class PlayerService: ObservableObject {
     @Published private(set) var source: PlaySource = .none
     private let qishuiContinuation = QishuiQueueContinuation()
     private var qishuiFeedDrained = false
+    /// Blocking feed load only (scene start, or the queue ran dry and
+    /// playback waits for the next batch). A background prefetch while songs
+    /// remain does not set this, so it neither shows a spinner nor turns
+    /// the play/pause button into a cancel.
     @Published private var isLoadingQishuiFeed = false
+    /// A continuation load (background prefetch or drained refill, including
+    /// its retry delays) is in flight; only one runs at a time.
+    private var qishuiLoadActive = false
+    /// Bumped on every cancel; callbacks from an older generation are stale
+    /// (track change, seek, scene switch, pause) and must not append.
+    private var qishuiLoadGeneration = 0
+    private var qishuiRetryTask: Task<Void, Never>?
+    /// Playback reached the end of the queue while a batch was in flight and
+    /// waits for it instead of stopping; the value is whether that advance
+    /// was user-initiated.
+    private var qishuiWaitingUserInitiated: Bool?
     @Published private(set) var pendingQishuiScene: QishuiListeningScene?
     @Published private var fmLoadID: UUID?
 
@@ -662,8 +677,10 @@ final class PlayerService: ObservableObject {
         } else {
             currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         }
+        // Reset before starting: startPlaying may already trigger a Qishui
+        // prefetch for a short first batch, which a later reset would kill.
+        resetQishuiFeed()
         startPlaying(activeQueue[currentIndex])
-        qishuiContinuation.reset()
     }
 
     func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
@@ -701,10 +718,30 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// Invalidates any in-flight continuation load: track change, seek,
+    /// scene switch and pause all funnel through here, and the generation
+    /// bump makes a late callback (or a pending retry) a no-op.
     private func cancelQishuiFeedLoad() {
+        if qishuiLoadActive || pendingQishuiScene != nil {
+            PlaybackDiagnostics.note("qishui feed cancel active=\(qishuiLoadActive) "
+                + "waiting=\(qishuiWaitingUserInitiated != nil) scene=\(pendingQishuiScene != nil)")
+        }
+        qishuiLoadGeneration += 1
+        qishuiRetryTask?.cancel()
+        qishuiRetryTask = nil
         qishuiContinuation.cancel()
+        qishuiLoadActive = false
+        qishuiWaitingUserInitiated = nil
         pendingQishuiScene = nil
         isLoadingQishuiFeed = false
+    }
+
+    /// Cancels the load and forgets the played-history the continuation
+    /// reports with each batch; for a queue that is being replaced.
+    private func resetQishuiFeed() {
+        cancelQishuiFeedLoad()
+        qishuiContinuation.reset()
+        qishuiFeedDrained = false
     }
 
     func playTrack(_ track: Track) {
@@ -723,6 +760,7 @@ final class PlayerService: ObservableObject {
             advanceToNext(userInitiated: true)
         } else {
             ToastCenter.shared.show(String(localized: "已添加到下一首播放"))
+            checkQishuiPrefetch()
         }
     }
 
@@ -752,7 +790,7 @@ final class PlayerService: ObservableObject {
             return
         }
         guard let track = currentTrack else { return }
-        if !isPlaying, qishuiFeedDrained, source.qishuiFeed?.hasMore == true {
+        if !isPlaying, qishuiFeedDrained, source.qishuiFeed != nil {
             advanceToNext(userInitiated: true)
             return
         }
@@ -770,6 +808,9 @@ final class PlayerService: ObservableObject {
             isPlaying = engine.state == .playing || engine.state == .loading
             if isPlaying { scrobbleStartIfNeeded() }
         }
+        // Resuming near the end of a Qishui queue restarts the prefetch a
+        // pause cancelled.
+        checkQishuiPrefetch()
         NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
     }
 
@@ -1496,12 +1537,14 @@ final class PlayerService: ObservableObject {
         } else {
             currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
         }
+        checkQishuiPrefetch()
     }
 
     func cycleRepeatMode() {
         guard !isFMMode else { return }
         repeatMode = repeatMode.next
         RunLog.info(.playback, "循环模式：\(repeatMode.rawValue)")
+        checkQishuiPrefetch()
     }
 
     /// Jump to a track in the upcoming list (queue panel click).
@@ -1520,6 +1563,7 @@ final class PlayerService: ObservableObject {
     func removeFromUpcoming(_ track: Track) {
         if let idx = playNextList.firstIndex(where: { $0.id == track.id }) {
             playNextList.remove(at: idx)
+            checkQishuiPrefetch()
             return
         }
         if let idx = queue.firstIndex(where: { $0.id == track.id }), idx != currentIndex || shuffleEnabled {
@@ -1528,6 +1572,7 @@ final class PlayerService: ObservableObject {
         if let idx = shuffledQueue.firstIndex(where: { $0.id == track.id }) {
             shuffledQueue.remove(at: idx)
         }
+        checkQishuiPrefetch()
     }
 
     /// Queue rows carry their occurrence, so a repeated song selects the row
@@ -1554,6 +1599,7 @@ final class PlayerService: ObservableObject {
         case .queue(let offset): removeQueueRow(at: offset, trackID: selected.track.id)
         case .fm: return
         }
+        checkQishuiPrefetch()
     }
 
     /// Match the displayed snapshot so a drag cannot edit a different row if
@@ -1616,8 +1662,7 @@ final class PlayerService: ObservableObject {
             if switchesScene { fmUpcoming = [] }
             qqFMSceneID = qqScene?.id
         }
-        qishuiContinuation.reset()
-        qishuiFeedDrained = false
+        resetQishuiFeed()
         recordRecent(.fm)
         isFMMode = true
         shuffleEnabled = false
@@ -1680,7 +1725,9 @@ final class PlayerService: ObservableObject {
             hasPlayNext: !playNextList.isEmpty, isFM: isFMMode,
             offlineHasCandidates: usesOfflineQueue && !nextCandidates().isEmpty,
             repeatMode: repeatMode, qishuiFeed: source.qishuiFeed,
-            isLoadingQishuiFeed: isLoadingQishuiFeed)
+            // A background prefetch counts too: reaching the end while it is
+            // in flight waits for that batch instead of stopping.
+            isLoadingQishuiFeed: isLoadingQishuiFeed || qishuiLoadActive)
         switch step {
         case .offline:
             pendingAutoAdvance = !userInitiated
@@ -1712,39 +1759,196 @@ final class PlayerService: ObservableObject {
                 isPlaying = false
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
             }
-        case .waitForQishui, .idle:
+        case .waitForQishui:
+            // The queue ran dry with a batch already in flight: wait for it
+            // (its completion advances) rather than stopping here.
+            qishuiWaitingUserInitiated = userInitiated
+            isLoadingQishuiFeed = true
+            qishuiFeedDrained = !userInitiated || !isPlaying
+            PlaybackDiagnostics.note("qishui feed wait userInitiated=\(userInitiated) playing=\(isPlaying)")
+        case .idle:
             break
         }
     }
 
+    /// Songs still to play after the current one, play-next entries included.
+    private var qishuiRemainingCount: Int {
+        playNextList.count + max(0, activeQueue.count - currentIndex - 1)
+    }
+
+    /// Early continuation: once three or fewer songs remain, fetch the next
+    /// Qishui batch in the background and append it without interrupting
+    /// playback. Called after track changes, queue edits and resumes; the
+    /// guards make it a no-op outside a playing Qishui queue.
+    private func checkQishuiPrefetch() {
+        guard isPlaying, !isFMMode, pendingQishuiScene == nil, !qishuiLoadActive,
+              !usesOfflineQueue, repeatMode != .one, currentTrack != nil, currentIndex >= 0,
+              let feed = source.qishuiFeed else { return }
+        let remaining = qishuiRemainingCount
+        guard remaining <= 3 else { return }
+        PlaybackDiagnostics.note("qishui feed prefetch remaining=\(remaining) hasMore=\(feed.hasMore) "
+            + "requestCount=\(feed.requestCount)")
+        beginQishuiLoad(state: feed, waitingUserInitiated: nil)
+    }
+
+    /// The queue ran dry with nothing in flight: the original blocking path,
+    /// kept as the fallback when no prefetch got there first.
     private func loadMoreQishui(_ state: QishuiFeedState, userInitiated: Bool) {
+        if qishuiLoadActive {
+            beginQishuiLoad(state: state, waitingUserInitiated: userInitiated)
+            return
+        }
         pause()
-        qishuiFeedDrained = true
-        isLoadingQishuiFeed = true
+        beginQishuiLoad(state: state, waitingUserInitiated: userInitiated)
+    }
+
+    /// Starts one continuation load, or upgrades the in-flight background
+    /// prefetch to a blocking wait when playback reached the queue's end.
+    /// `waitingUserInitiated` is nil for a background prefetch.
+    private func beginQishuiLoad(state: QishuiFeedState, waitingUserInitiated: Bool?) {
+        if qishuiLoadActive {
+            if let waitingUserInitiated {
+                qishuiWaitingUserInitiated = waitingUserInitiated
+                isLoadingQishuiFeed = true
+                qishuiFeedDrained = !waitingUserInitiated || !isPlaying
+                PlaybackDiagnostics.note("qishui feed wait userInitiated=\(waitingUserInitiated) playing=\(isPlaying)")
+            }
+            return
+        }
+        qishuiLoadGeneration += 1
+        let generation = qishuiLoadGeneration
+        qishuiLoadActive = true
+        qishuiWaitingUserInitiated = waitingUserInitiated
+        if let waitingUserInitiated {
+            isLoadingQishuiFeed = true
+            qishuiFeedDrained = !waitingUserInitiated || !isPlaying
+        }
         qishuiContinuation.record(currentTrack, position: progress)
-        let excluded = PlaybackAdvancePlan.qishuiExclusions(
-            queue: queue, playNext: playNextList, current: currentTrack)
+        if state.hasMore {
+            attemptQishuiLoad(state: state, generation: generation, retriesUsed: 0, isFallback: false)
+        } else {
+            // The session says it is exhausted; do not stop, open a fresh
+            // one right away.
+            PlaybackDiagnostics.note("qishui feed hasMore=false requestCount=\(state.requestCount) -> fallback session")
+            attemptQishuiLoad(state: qishuiFallbackState(from: state), generation: generation,
+                              retriesUsed: 0, isFallback: true)
+        }
+    }
+
+    /// A fresh feed session for the same scene/radio, used when the current
+    /// session fails repeatedly or reports no more songs.
+    private func qishuiFallbackState(from state: QishuiFeedState) -> QishuiFeedState {
+        QishuiFeedState(kind: state.kind, startedAt: Int64(Date().timeIntervalSince1970),
+                        requestCount: 0, cursor: "", hasMore: true)
+    }
+
+    /// What a fallback session must not recommend again: the last 50 songs
+    /// played, everything still queued, and the current song.
+    private func qishuiFallbackExclusions() -> [Track] {
+        let playedCount = min(max(currentIndex + 1, 0), activeQueue.count)
+        let recent = Array(activeQueue.prefix(playedCount).suffix(50))
+        let upcoming = currentIndex + 1 < activeQueue.count
+            ? Array(activeQueue.suffix(from: currentIndex + 1)) : []
+        return recent + upcoming + playNextList + [currentTrack].compactMap { $0 }
+    }
+
+    private func attemptQishuiLoad(state: QishuiFeedState, generation: Int,
+                                   retriesUsed: Int, isFallback: Bool) {
+        let excluded = isFallback
+            ? qishuiFallbackExclusions()
+            : PlaybackAdvancePlan.qishuiExclusions(queue: queue, playNext: playNextList, current: currentTrack)
+        PlaybackDiagnostics.note("qishui feed attempt fallback=\(isFallback) retries=\(retriesUsed) "
+            + "requestCount=\(state.requestCount) hasMore=\(state.hasMore) excluded=\(excluded.count) "
+            + "waiting=\(qishuiWaitingUserInitiated != nil)")
         qishuiContinuation.load(state, excluding: excluded) { [weak self] result in
-            guard let self else { return }
-            self.isLoadingQishuiFeed = false
-            let message: String
+            guard let self, generation == self.qishuiLoadGeneration, self.qishuiLoadActive else { return }
             switch result {
             case .success(let batch):
+                // Keep the newest cursor/requestCount even for an empty
+                // batch, so a later attempt continues from there.
                 self.source = self.source.withQishuiFeed(batch.state)
-                let tracks = batch.tracks
-                if !tracks.isEmpty {
-                    self.queue.append(contentsOf: tracks)
-                    if self.shuffleEnabled { self.shuffledQueue.append(contentsOf: tracks) }
-                    self.advanceToNext(userInitiated: userInitiated)
+                let appendable = PlaybackAdvancePlan.qishuiAppendable(
+                    batch.tracks, queue: self.queue, playNext: self.playNextList)
+                PlaybackDiagnostics.note("qishui feed batch count=\(batch.tracks.count) appended=\(appendable.count) "
+                    + "hasMore=\(batch.state.hasMore) requestCount=\(state.requestCount)->\(batch.state.requestCount) "
+                    + "cursorChanged=\(batch.state.cursor != state.cursor) retries=\(retriesUsed) fallback=\(isFallback)")
+                guard !appendable.isEmpty else {
+                    // An empty (or all-duplicate) batch from an exhausted
+                    // session goes straight to the fallback; otherwise it
+                    // retries like a failure.
+                    self.qishuiLoadFailed(state: batch.state,
+                                          message: String(localized: "汽水暂时没有新的推荐歌曲"),
+                                          generation: generation, retriesUsed: retriesUsed,
+                                          isFallback: isFallback, allowRetry: batch.state.hasMore)
                     return
                 }
-                message = String(localized: "汽水暂时没有新的推荐歌曲")
+                self.queue.append(contentsOf: appendable)
+                if self.shuffleEnabled { self.shuffledQueue.append(contentsOf: appendable) }
+                let waiting = self.qishuiWaitingUserInitiated
+                self.endQishuiLoad()
+                self.persistState()
+                if let waiting {
+                    self.advanceToNext(userInitiated: waiting)
+                } else {
+                    self.checkQishuiPrefetch()
+                }
             case .failure(let error):
-                message = error.localizedDescription
+                PlaybackDiagnostics.note("qishui feed failed error=\(error.localizedDescription) "
+                    + "requestCount=\(state.requestCount) hasMore=\(state.hasMore) "
+                    + "retries=\(retriesUsed) fallback=\(isFallback)")
+                self.qishuiLoadFailed(state: state, message: error.localizedDescription,
+                                      generation: generation, retriesUsed: retriesUsed,
+                                      isFallback: isFallback, allowRetry: true)
             }
-            self.persistState()
-            ToastCenter.shared.show(message)
         }
+    }
+
+    /// One attempt failed or came back empty: retry up to three times
+    /// (1s/2s/4s apart), then open a fresh session, then give up. A
+    /// background give-up stays silent and is retried on the next track
+    /// change; only a queue that is actually waiting reports and stops.
+    private func qishuiLoadFailed(state: QishuiFeedState, message: String, generation: Int,
+                                  retriesUsed: Int, isFallback: Bool, allowRetry: Bool) {
+        if allowRetry, retriesUsed < 3 {
+            let delay = [1, 2, 4][retriesUsed]
+            PlaybackDiagnostics.note("qishui feed retry \(retriesUsed + 1)/3 in \(delay)s fallback=\(isFallback)")
+            qishuiRetryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self, !Task.isCancelled, generation == self.qishuiLoadGeneration,
+                      self.qishuiLoadActive else { return }
+                self.attemptQishuiLoad(state: state, generation: generation,
+                                       retriesUsed: retriesUsed + 1, isFallback: isFallback)
+            }
+            return
+        }
+        if !isFallback {
+            PlaybackDiagnostics.note("qishui feed exhausted retries=\(retriesUsed) -> fallback session")
+            attemptQishuiLoad(state: qishuiFallbackState(from: state), generation: generation,
+                              retriesUsed: 0, isFallback: true)
+            return
+        }
+        let waiting = qishuiWaitingUserInitiated
+        // Drained only when playback really is stuck at the end; a failed
+        // user-initiated skip while the last song still plays must not make
+        // a later resume skip the rest of it.
+        qishuiFeedDrained = waiting.map { !$0 || !isPlaying } ?? false
+        endQishuiLoad()
+        persistState()
+        PlaybackDiagnostics.note("qishui feed gave up waiting=\(waiting != nil) message=\(message)")
+        guard let waiting else { return }
+        if !waiting {
+            isPlaying = false
+            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        }
+        ToastCenter.shared.show(message)
+    }
+
+    private func endQishuiLoad() {
+        qishuiRetryTask?.cancel()
+        qishuiRetryTask = nil
+        qishuiLoadActive = false
+        qishuiWaitingUserInitiated = nil
+        isLoadingQishuiFeed = false
     }
 
     private func handleItemEnded() {
@@ -1884,6 +2088,9 @@ final class PlayerService: ObservableObject {
         Task {
             await loadLyrics(for: track, generation: generation)
         }
+        // The cancel at the top invalidated any in-flight Qishui batch for
+        // the previous song; re-check for this one.
+        checkQishuiPrefetch()
     }
 
     /// Downloads first, then the song cache, then every enabled source at
@@ -2881,6 +3088,9 @@ final class PlayerService: ObservableObject {
         trackResolution?.task.cancel()
         trackResolution = nil
         fmLoadID = nil
+        // A track change like any other: invalidate the in-flight batch,
+        // then re-check below once this song is current.
+        cancelQishuiFeedLoad()
         qishuiFeedDrained = false
         PlatformCatalogStore.shared.restore(track)
         offlineScan?.cancel()
@@ -2931,6 +3141,7 @@ final class PlayerService: ObservableObject {
         persistState()
         Task { await loadLyrics(for: track, generation: generation) }
         scheduleUpdatePrefetch()
+        checkQishuiPrefetch()
     }
 
     // MARK: - Offline playback
@@ -3405,8 +3616,7 @@ final class PlayerService: ObservableObject {
         currentTrack = session.currentTrack
         playbackAccountID = session.accountID
         playNextList = session.playNext
-        qishuiContinuation.reset()
-        qishuiFeedDrained = false
+        resetQishuiFeed()
         source = PlatformCatalogStore.shared.restoredPlaySource(session.source)
         if let mode = RepeatMode(rawValue: session.repeatMode) { repeatMode = mode }
         isFMMode = session.isFM
@@ -3438,8 +3648,7 @@ final class PlayerService: ObservableObject {
 
     func resetForMusicAccountChange() {
         suspendForAccountChange()
-        qishuiContinuation.reset()
-        qishuiFeedDrained = false
+        resetQishuiFeed()
         queue = []; shuffledQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
         recentContexts = []; source = .none; fmUpcoming = []

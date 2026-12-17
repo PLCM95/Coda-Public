@@ -102,7 +102,7 @@ struct GlassTabBar: View {
 
             ZStack(alignment: .leading) {
                 selectionPill
-                    .frame(width: cellW - 8, height: contentHeight)
+                    .frame(width: cellW, height: contentHeight)
                     .position(x: pillX, y: geo.size.height / 2)
                     .animation(isDragging ? nil : settle, value: selection)
                     .animation(settle, value: isDragging)
@@ -214,7 +214,7 @@ struct TabSelectionPill: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Capsule(style: .continuous)
+        Capsule()
             .fill(colorScheme == .dark
                   ? Color.white.opacity(0.10)
                   : Color.black.opacity(0.075))
@@ -273,7 +273,8 @@ struct IOSMiniPlayerBar: View {
         }
     }
 
-    // Cover, type, control sizes and spacing follow MeloX's iOS mini player.
+    // Cover, type, control sizes and spacing: expanded keeps MeloX's iOS bar;
+    // collapsed inline (`⭕️播放栏⭕️`) mirrors Apple Music's full-height inline pill.
     private var content: some View {
         HStack(spacing: presentation.isInline ? 8 : 6) {
             MiniPlayerSwipeCarousel(
@@ -309,8 +310,8 @@ struct IOSMiniPlayerBar: View {
             }
         }
         .padding(.leading, presentation.isInline ? 15 : 16)
-        .padding(.trailing, presentation.isInline ? 8 : 20)
-        .padding(.vertical, presentation.isInline ? 3 : 6)
+        .padding(.trailing, presentation.isInline ? 10 : 20)
+        .padding(.vertical, presentation.isInline ? 5 : 6)
         .frame(maxWidth: .infinity, maxHeight: presentation.drawsBackground ? .infinity : nil)
         .animation(nil, value: presentation.isInline)
     }
@@ -353,12 +354,11 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var artworkSize: CGFloat {
-        presentation.isInline ? 24 : 32
+        presentation.isInline ? 30 : 32
     }
 
-    /// 32pt hit area with a 17pt symbol so controls sit comfortably inside the capsule radius.
-    private let controlSize: CGFloat = 32
-    private let controlIconSize: CGFloat = 17
+    private var controlSize: CGFloat { presentation.isInline ? 34 : 32 }
+    private var controlIconSize: CGFloat { presentation.isInline ? 18 : 17 }
 
     private var nowPlayingAccessibilityLabel: String {
         let title = player.currentTrack?.name ?? String(localized: "正在播放")
@@ -459,7 +459,7 @@ private struct MiniPlayerSwipeCarousel: View {
                 onSwipeUp: onSwipeUp
             )
             .frame(maxWidth: .infinity)
-            .frame(height: max(artworkSize, 28))
+            .frame(height: max(artworkSize, 34))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityLabel)
             .accessibilityHint("点按打开正在播放，左右滑动切歌")
@@ -732,56 +732,218 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
     }
 
+    private final class MarqueeLineView: UIView {
+        private let allowsMarquee: Bool
+        private let strip = UIView()
+        private let primaryLabel = UILabel()
+        private let duplicateLabel = UILabel()
+        private let maskLayer = CAGradientLayer()
+        private let gap: CGFloat = 32
+        private let speed: CGFloat = 28
+
+        var text: String = "" {
+            didSet {
+                guard text != oldValue else { return }
+                primaryLabel.text = text
+                duplicateLabel.text = text
+                setNeedsLayout()
+            }
+        }
+
+        init(allowsMarquee: Bool, font: UIFont, textColor: UIColor) {
+            self.allowsMarquee = allowsMarquee
+            super.init(frame: .zero)
+            backgroundColor = .clear
+            clipsToBounds = true
+
+            strip.backgroundColor = .clear
+            addSubview(strip)
+
+            for label in [primaryLabel, duplicateLabel] {
+                label.font = font
+                label.textColor = textColor
+                label.numberOfLines = 1
+                label.lineBreakMode = .byClipping
+                strip.addSubview(label)
+            }
+            duplicateLabel.isHidden = true
+
+            maskLayer.startPoint = CGPoint(x: 0, y: 0.5)
+            maskLayer.endPoint = CGPoint(x: 1, y: 0.5)
+            maskLayer.colors = [
+                UIColor.clear.cgColor,
+                UIColor.white.cgColor,
+                UIColor.white.cgColor,
+                UIColor.clear.cgColor,
+            ]
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        var measuredWidth: CGFloat {
+            ceil(primaryLabel.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: max(bounds.height, 16))).width)
+        }
+
+        var overflows: Bool {
+            allowsMarquee && bounds.width > 1 && measuredWidth > bounds.width + 1
+        }
+
+        var scrollDuration: Double {
+            guard overflows else { return 0 }
+            return Double(measuredWidth + gap) / Double(speed)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let clipW = bounds.width
+            let h = bounds.height
+            let textW = measuredWidth
+            let doesOverflow = allowsMarquee && clipW > 1 && textW > clipW + 1
+            primaryLabel.frame = CGRect(x: 0, y: 0, width: max(textW, clipW), height: h)
+            duplicateLabel.isHidden = !doesOverflow
+            if doesOverflow {
+                duplicateLabel.frame = CGRect(x: textW + gap, y: 0, width: textW, height: h)
+                strip.frame = CGRect(x: 0, y: 0, width: textW * 2 + gap, height: h)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                maskLayer.frame = bounds
+                CATransaction.commit()
+                if layer.mask !== maskLayer { layer.mask = maskLayer }
+            } else {
+                strip.frame = CGRect(x: 0, y: 0, width: clipW, height: h)
+                strip.layer.removeAnimation(forKey: "marquee.scroll")
+                maskLayer.removeAnimation(forKey: "marquee.mask")
+                if layer.mask != nil { layer.mask = nil }
+            }
+        }
+
+        func stopAnimation() {
+            strip.layer.removeAnimation(forKey: "marquee.scroll")
+            maskLayer.removeAnimation(forKey: "marquee.mask")
+            if overflows {
+                let trailingStop = Double(max(0.08, 1 - min(0.14, 14 / max(bounds.width, 1))))
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                maskLayer.locations = [0, 0, NSNumber(value: trailingStop), 1]
+                CATransaction.commit()
+            }
+        }
+
+        func startAnimation(pauseDuration: Double, totalDuration: Double) {
+            strip.layer.removeAnimation(forKey: "marquee.scroll")
+            maskLayer.removeAnimation(forKey: "marquee.mask")
+            guard overflows, totalDuration > 0 else { return }
+
+            let rowScrollDuration = scrollDuration
+            guard rowScrollDuration > 0 else { return }
+            let distance = measuredWidth + gap
+            let pauseEnd = min(0.99, max(0.0, pauseDuration / totalDuration))
+            let scrollEnd = min(1.0, max(pauseEnd + 0.001, (pauseDuration + rowScrollDuration) / totalDuration))
+            let waitsAtEnd = scrollEnd < 0.999
+
+            let scroll = CAKeyframeAnimation(keyPath: "transform.translation.x")
+            if waitsAtEnd {
+                scroll.values = [0, 0, -distance, -distance]
+                scroll.keyTimes = [0, NSNumber(value: pauseEnd), NSNumber(value: scrollEnd), 1]
+                scroll.timingFunctions = [
+                    CAMediaTimingFunction(name: .linear),
+                    CAMediaTimingFunction(name: .linear),
+                    CAMediaTimingFunction(name: .linear),
+                ]
+            } else {
+                scroll.values = [0, 0, -distance]
+                scroll.keyTimes = [0, NSNumber(value: pauseEnd), 1]
+                scroll.timingFunctions = [
+                    CAMediaTimingFunction(name: .linear),
+                    CAMediaTimingFunction(name: .linear),
+                ]
+            }
+            scroll.duration = totalDuration
+            scroll.repeatCount = .infinity
+            scroll.isRemovedOnCompletion = false
+            strip.layer.add(scroll, forKey: "marquee.scroll")
+
+            let leadingFade = Double(min(0.10, 10 / max(bounds.width, 1)))
+            let trailingStop = Double(max(0.08, 1 - min(0.14, 14 / max(bounds.width, 1))))
+            let ramp = min(0.18 / totalDuration, (scrollEnd - pauseEnd) * 0.2)
+            let restLocations: [NSNumber] = [0, 0, NSNumber(value: trailingStop), 1]
+            let activeLocations: [NSNumber] = [0, NSNumber(value: leadingFade), NSNumber(value: trailingStop), 1]
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            maskLayer.frame = bounds
+            maskLayer.locations = restLocations
+            CATransaction.commit()
+            if layer.mask !== maskLayer { layer.mask = maskLayer }
+
+            let maskAnim = CAKeyframeAnimation(keyPath: "locations")
+            if waitsAtEnd {
+                maskAnim.values = [
+                    restLocations, restLocations, activeLocations, activeLocations, restLocations, restLocations,
+                ]
+                maskAnim.keyTimes = [
+                    0,
+                    NSNumber(value: pauseEnd),
+                    NSNumber(value: min(scrollEnd, pauseEnd + ramp)),
+                    NSNumber(value: max(pauseEnd, scrollEnd - ramp)),
+                    NSNumber(value: scrollEnd),
+                    1,
+                ]
+            } else {
+                maskAnim.values = [
+                    restLocations, restLocations, activeLocations, activeLocations, restLocations,
+                ]
+                maskAnim.keyTimes = [
+                    0,
+                    NSNumber(value: pauseEnd),
+                    NSNumber(value: min(1.0, pauseEnd + ramp)),
+                    NSNumber(value: max(pauseEnd, 1.0 - ramp)),
+                    1,
+                ]
+            }
+            maskAnim.duration = totalDuration
+            maskAnim.repeatCount = .infinity
+            maskAnim.isRemovedOnCompletion = false
+            maskLayer.add(maskAnim, forKey: "marquee.mask")
+        }
+    }
+
     private final class SlotView: UIView {
         private let allowsMarquee: Bool
         private let imageView = UIImageView()
-        private let titleClip = UIView()
-        private let titleLabel = UILabel()
-        private let duplicateLabel = UILabel()
-        private let subtitleLabel = UILabel()
-        private let marqueeStrip = UIView()
+        private let titleLine: MarqueeLineView
+        private let subtitleLine: MarqueeLineView
         private var imageTask: Task<Void, Never>?
         private var loadedURL: URL?
-        private var currentArtworkSize: CGFloat = 24
+        private var currentArtworkSize: CGFloat = 30
         private var marqueeWorkItem: DispatchWorkItem?
         private var isMarqueePaused = false
-        private var lastLaidOutClipWidth: CGFloat = 0
-        private let marqueeGap: CGFloat = 32
+        private var lastLaidOutTextWidth: CGFloat = 0
 
         init(allowsMarquee: Bool) {
             self.allowsMarquee = allowsMarquee
+            self.titleLine = MarqueeLineView(
+                allowsMarquee: allowsMarquee,
+                font: UIFont.systemFont(ofSize: 13.5, weight: .semibold),
+                textColor: .label
+            )
+            self.subtitleLine = MarqueeLineView(
+                allowsMarquee: allowsMarquee,
+                font: UIFont.systemFont(ofSize: 10, weight: .regular),
+                textColor: UIColor.label.withAlphaComponent(0.62)
+            )
             super.init(frame: .zero)
             backgroundColor = .clear
 
             imageView.contentMode = .scaleAspectFill
             imageView.clipsToBounds = true
-            imageView.layer.cornerRadius = 5
+            imageView.layer.cornerRadius = 6
             imageView.layer.cornerCurve = .continuous
             imageView.backgroundColor = UIColor.label.withAlphaComponent(0.08)
             addSubview(imageView)
 
-            titleClip.backgroundColor = .clear
-            titleClip.clipsToBounds = true
-            addSubview(titleClip)
-
-            marqueeStrip.backgroundColor = .clear
-            titleClip.addSubview(marqueeStrip)
-
-            let semiboldFont = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
-            for label in [titleLabel, duplicateLabel] {
-                label.font = semiboldFont
-                label.textColor = .label
-                label.numberOfLines = 1
-                label.lineBreakMode = .byClipping
-                marqueeStrip.addSubview(label)
-            }
-            duplicateLabel.isHidden = true
-
-            subtitleLabel.font = UIFont.systemFont(ofSize: 10)
-            subtitleLabel.textColor = UIColor.label.withAlphaComponent(0.62)
-            subtitleLabel.numberOfLines = 1
-            subtitleLabel.lineBreakMode = .byTruncatingTail
-            addSubview(subtitleLabel)
+            addSubview(titleLine)
+            addSubview(subtitleLine)
         }
 
         required init?(coder: NSCoder) { fatalError() }
@@ -790,15 +952,25 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             super.layoutSubviews()
             let size = currentArtworkSize
             imageView.frame = CGRect(x: 0, y: (bounds.height - size) / 2, width: size, height: size)
-            let textX = size + 8
+            let textX = size + 9
             let textW = max(0, bounds.width - textX)
-            let textTop = max(0, (bounds.height - 28) / 2)
-            titleClip.frame = CGRect(x: textX, y: textTop, width: textW, height: 16)
-            subtitleLabel.frame = CGRect(x: textX, y: textTop + 16, width: textW, height: 12)
-            let clipWidthChanged = abs(textW - lastLaidOutClipWidth) > 0.5
-            lastLaidOutClipWidth = textW
-            layoutMarqueeContent()
-            if clipWidthChanged {
+            let hasSubtitle = !subtitleLine.text.isEmpty
+            if hasSubtitle {
+                let titleH: CGFloat = 17
+                let subtitleH: CGFloat = 12
+                let gapY: CGFloat = 1
+                let totalH = titleH + gapY + subtitleH
+                let topY = (bounds.height - totalH) / 2
+                titleLine.frame = CGRect(x: textX, y: topY, width: textW, height: titleH)
+                subtitleLine.frame = CGRect(x: textX, y: topY + titleH + gapY, width: textW, height: subtitleH)
+                subtitleLine.isHidden = false
+            } else {
+                titleLine.frame = CGRect(x: textX, y: 0, width: textW, height: bounds.height)
+                subtitleLine.isHidden = true
+            }
+            let widthChanged = abs(textW - lastLaidOutTextWidth) > 0.5
+            lastLaidOutTextWidth = textW
+            if widthChanged {
                 scheduleMarqueeIfNeeded()
             }
         }
@@ -837,16 +1009,22 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             scheduleMarqueeIfNeeded()
         }
 
+        /// Our fix16 semantics on upstream's two-line marquee: the title line
+        /// carries the current lyric (track name when there is none) and the
+        /// 10pt subtitle carries "name - artist" with lyrics, artist alone
+        /// without. Prev/next slots have no lyric, so they show name/artist.
+        /// Height budget: title 17 + gap 1 + subtitle 12 = 30, matching the
+        /// 30pt artwork inside the 34pt carousel (upstream: 17+1+14=32).
         private func applyText(_ track: MiniPlayerTrackSnapshot) {
-            titleLabel.text = track.lyricText ?? track.name
-            duplicateLabel.text = track.lyricText ?? track.name
-            subtitleLabel.text = track.lyricText == nil ? track.artistNames : "\(track.name) - \(track.artistNames)"
+            titleLine.text = track.lyricText ?? track.name
+            subtitleLine.text = track.lyricText == nil ? track.artistNames : "\(track.name) - \(track.artistNames)"
         }
 
         func pauseMarquee() {
             isMarqueePaused = true
             marqueeWorkItem?.cancel()
-            marqueeStrip.layer.removeAnimation(forKey: "marquee")
+            titleLine.stopAnimation()
+            subtitleLine.stopAnimation()
         }
 
         func resumeMarquee() {
@@ -854,58 +1032,33 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             scheduleMarqueeIfNeeded()
         }
 
-        private func layoutMarqueeContent() {
-            let clipW = titleClip.bounds.width
-            let h = titleClip.bounds.height
-            let textSize = titleLabel.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: h))
-            let textW = ceil(textSize.width)
-            let overflows = allowsMarquee && clipW > 0 && textW > clipW + 1
-            titleLabel.frame = CGRect(x: 0, y: 0, width: max(textW, clipW), height: h)
-            duplicateLabel.isHidden = !overflows
-            if overflows {
-                duplicateLabel.frame = CGRect(x: textW + marqueeGap, y: 0, width: textW, height: h)
-                marqueeStrip.frame = CGRect(x: 0, y: 0, width: textW * 2 + marqueeGap, height: h)
-            } else {
-                marqueeStrip.frame = CGRect(x: 0, y: 0, width: clipW, height: h)
-                marqueeWorkItem?.cancel()
-                marqueeWorkItem = nil
-                marqueeStrip.layer.removeAnimation(forKey: "marquee")
-            }
-        }
-
         private func scheduleMarqueeIfNeeded() {
             marqueeWorkItem?.cancel()
             marqueeWorkItem = nil
-            marqueeStrip.layer.removeAnimation(forKey: "marquee")
-            let clipW = titleClip.bounds.width
-            guard allowsMarquee, !isMarqueePaused, clipW > 0 else { return }
-            let textW = ceil(titleLabel.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: titleClip.bounds.height)).width)
-            guard textW > clipW + 1 else { return }
-            let distance = textW + marqueeGap
-            let scrollDuration = Double(distance) / 28.0
-            let pauseDuration = 3.0
-            let totalDuration = pauseDuration + scrollDuration
+            titleLine.stopAnimation()
+            subtitleLine.stopAnimation()
+            guard allowsMarquee, !isMarqueePaused else { return }
 
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.isMarqueePaused else { return }
-                let liveClipW = self.titleClip.bounds.width
-                let liveTextW = ceil(self.titleLabel.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: self.titleClip.bounds.height)).width)
-                guard liveClipW > 0, liveTextW > liveClipW + 1 else {
-                    self.marqueeStrip.layer.removeAnimation(forKey: "marquee")
-                    return
+                self.titleLine.layoutIfNeeded()
+                self.subtitleLine.layoutIfNeeded()
+                let titleDuration = self.titleLine.scrollDuration
+                let subtitleDuration = self.subtitleLine.isHidden ? 0 : self.subtitleLine.scrollDuration
+                let maxScroll = max(titleDuration, subtitleDuration)
+                guard maxScroll > 0 else { return }
+                let pauseDuration = 3.0
+                let totalDuration = pauseDuration + maxScroll
+                self.titleLine.startAnimation(pauseDuration: pauseDuration, totalDuration: totalDuration)
+                if !self.subtitleLine.isHidden {
+                    self.subtitleLine.startAnimation(pauseDuration: pauseDuration, totalDuration: totalDuration)
                 }
-                let anim = CAKeyframeAnimation(keyPath: "transform.translation.x")
-                anim.values = [0, 0, -distance]
-                anim.keyTimes = [0, NSNumber(value: pauseDuration / totalDuration), 1]
-                anim.duration = totalDuration
-                anim.repeatCount = .infinity
-                anim.isRemovedOnCompletion = false
-                self.marqueeStrip.layer.add(anim, forKey: "marquee")
             }
             marqueeWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
         }
     }
+
 }
 #endif
 
@@ -972,7 +1125,11 @@ enum LandscapeShortcut: Hashable {
     case library(Destination)
 
     static let leading: [LandscapeShortcut] = [.tab(.home), .tab(.explore), .tab(.library), .tab(.search)]
+    #if os(iOS)
+    static let trailing: [LandscapeShortcut] = [.library(.likedSongs), .library(.cloud), .library(.downloaded), .library(.collections)]
+    #else
     static let trailing: [LandscapeShortcut] = [.library(.cloud), .library(.recents), .library(.downloaded), .library(.collections)]
+    #endif
 
     var icon: String {
         switch self {
@@ -980,6 +1137,7 @@ enum LandscapeShortcut: Hashable {
         case .tab(.explore): return "safari"
         case .tab(.library): return NavigationSymbol.library
         case .tab(.search): return "magnifyingglass"
+        case .library(.likedSongs): return "heart"
         case .library(.cloud): return "icloud"
         case .library(.recents): return "clock"
         case .library(.downloaded): return "arrow.down"
@@ -1000,6 +1158,7 @@ enum LandscapeShortcut: Hashable {
         case .tab(.explore): return String(localized: "探索")
         case .tab(.library): return String(localized: "音乐库")
         case .tab(.search): return String(localized: "搜索")
+        case .library(.likedSongs): return String(localized: "喜欢")
         case .library(.cloud): return String(localized: "云盘")
         case .library(.recents): return String(localized: "最近")
         case .library(.downloaded): return String(localized: "下载")

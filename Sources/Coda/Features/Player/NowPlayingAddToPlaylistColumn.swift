@@ -227,7 +227,7 @@ struct AddToPlaylistContent: View {
         #else
         Menu {
             ForEach(creationPlatforms, id: \.self) { platform in
-                Button(platform.name) { beginCreating(on: platform) }
+                Button { beginCreating(on: platform) } label: { PlatformMenuLabel(provider: platform) }
             }
         } label: { createMenuLabel }
             .disabled(isSaving || creationPlatforms.isEmpty)

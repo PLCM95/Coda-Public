@@ -40,11 +40,18 @@ struct PlatformPageMenu: View {
                 ForEach(providers) { provider in
                     let missing = pages.isMissing(page, on: provider)
                     Button { open(provider) } label: {
+                        #if os(iOS)
+                        PlatformMenuLabel(
+                            provider: provider,
+                            title: missing ? missingTitle(provider) : (provider == page.provider ? "\(provider.name)（当前）" : provider.name)
+                        )
+                        #else
                         if provider == page.provider {
                             Label(provider.name, systemImage: "checkmark")
                         } else {
                             Text(missing ? missingTitle(provider) : provider.name)
                         }
+                        #endif
                     }
                     .disabled(missing)
                 }

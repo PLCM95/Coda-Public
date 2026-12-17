@@ -495,7 +495,6 @@ struct AccountDetailsView: View {
     @Environment(\.openLogin) private var openLogin
     @Environment(\.openDestination) private var openDestination
     private var layout = ProfileDetailLayout()
-    @State private var detailRefresh = PanelRefreshGate()
     @State private var recordsRefresh = PanelRefreshGate()
     @State private var displayedAccount: String?
     @State private var displayedRecordsKey = ""
@@ -506,8 +505,6 @@ struct AccountDetailsView: View {
     @State private var records: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
     @State private var recordError: String?
-    @State private var detail: ProfileStatistics?
-    @State private var detailFailed = false
 
     private let rankingOnly: Bool
 
@@ -516,7 +513,14 @@ struct AccountDetailsView: View {
     var body: some View {
         Group {
             if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
-                ProfileDetailPage(artworkBackdropURL: rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL,
+                #if os(iOS)
+                let backdropURL = rankingOnly
+                    ? account.profile?.avatarUrl
+                    : LibraryAccountEntry.activeAvatarURL(in: libraryEntries, activeProvider: account.provider)
+                #else
+                let backdropURL = rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL
+                #endif
+                ProfileDetailPage(artworkBackdropURL: backdropURL,
                                   usesArtworkBackdrop: true) {
                     if !rankingOnly {
                         libraryHeader
@@ -524,10 +528,17 @@ struct AccountDetailsView: View {
                             .padding(.top, Theme.Spacing.component)
                             .accessibilityIdentifier("accountPageHeader")
                     }
+                    #if os(iOS)
+                    if rankingOnly, account.provider.supports(.playRanking) {
+                        rankingHeader.padding(.horizontal, layout.contentInset)
+                        rankingSongs
+                    }
+                    #else
                     if account.provider.supports(.playRanking) {
                         rankingHeader.padding(.horizontal, layout.contentInset)
                         rankingSongs
                     }
+                    #endif
                     if !rankingOnly {
                         AggregateLibrarySections(sectionSpacing: layout.sectionSpacing)
                     }
@@ -575,22 +586,28 @@ struct AccountDetailsView: View {
         .panelRefresh(key: "account:\(week):\(rankPeriod):\(account.libraryRevision):\(statisticsRevision)") { force in
             if displayedAccount != MusicProviderContext.shared.authenticationKey {
                 displayedAccount = MusicProviderContext.shared.authenticationKey
-                detail = nil; records = []; detailFailed = false
-                detailRefresh.invalidate(); recordsRefresh.invalidate()
+                records = []
+                recordsRefresh.invalidate()
             }
-            // Upstream loads profile + ranking in parallel;
-            // kept as unstructured Tasks per our concurrency refactor.
-            let profileTask = Task { await loadDetail(force: force) }
+            #if os(iOS)
+            if rankingOnly {
+                await loadRecords(force: force)
+            } else {
+                await account.refreshLibrary(force: force)
+                await account.refreshSublists(force: force)
+            }
+            #else
+            // Upstream loads ranking in parallel with the library refresh;
+            // kept as an unstructured Task per our concurrency refactor.
             let rankingTask = Task { await loadRecords(force: force) }
             await withTaskCancellationHandler {
                 await account.refreshLibrary(force: force)
                 await account.refreshSublists(force: force)
-                await profileTask.value
                 await rankingTask.value
             } onCancel: {
-                profileTask.cancel()
                 rankingTask.cancel()
             }
+            #endif
         }
     }
 
@@ -598,6 +615,22 @@ struct AccountDetailsView: View {
 
     /// Every enabled account side by side, in the user's platform order.
     private var libraryHeader: some View {
+        #if os(iOS)
+        LibraryAccountHeader(
+            entries: libraryEntries,
+            hasCollections: aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }),
+            onLogin: openLogin.callAsFunction,
+            onRecents: { openDestination(.recents) },
+            onDownloads: { openDestination(.downloaded) },
+            onCollections: { openDestination(.collections) },
+            extras: iosLibraryExtras,
+            activeProvider: account.provider,
+            onSelectProvider: LibraryAccountEntry.switchPrimaryProvider,
+            onLiked: { openDestination(.likedSongs) },
+            hasLiked: aggregate.providers.contains(where: { $0.descriptor.likedSongsAlwaysAvailable || aggregate.likedPlaylist(of: $0) != nil }),
+            menuExtras: iosLibraryMenuExtras
+        )
+        #else
         LibraryAccountHeader(
             entries: libraryEntries,
             hasCollections: aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }),
@@ -607,8 +640,30 @@ struct AccountDetailsView: View {
             onCollections: { openDestination(.collections) },
             extras: libraryExtras
         )
+        #endif
     }
 
+    #if os(iOS)
+    private var iosLibraryExtras: [LibraryShortcut] {
+        [
+            LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
+                openDestination(.cloud)
+            },
+            LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
+                openDestination(.listeningReport)
+            }
+        ]
+    }
+
+    private var iosLibraryMenuExtras: [LibraryShortcut] {
+        guard aggregate.providers.contains(where: { $0.supports(.playRanking) }) else { return [] }
+        return [
+            LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
+                openDestination(.playRanking)
+            }
+        ]
+    }
+    #else
     private var libraryExtras: [LibraryShortcut] {
         var extras: [LibraryShortcut] = [
             LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
@@ -625,6 +680,7 @@ struct AccountDetailsView: View {
         })
         return extras
     }
+    #endif
 
     private var profileActions: some View {
         let hasProfile = account.profile != nil
@@ -666,31 +722,22 @@ struct AccountDetailsView: View {
 
     private var usesVerticalRanking: Bool {
         #if os(iOS)
-        rankingOnly || UIDevice.current.userInterfaceIdiom == .phone
+        true
         #else
         rankingOnly
-        #endif
-    }
-
-    private func accountModuleAction(_ destination: Destination) -> (() -> Void)? {
-        #if os(iOS)
-        guard UIDevice.current.userInterfaceIdiom == .pad, !rankingOnly else { return nil }
-        return { openDestination(destination) }
-        #else
-        return nil
         #endif
     }
 
     private var rankingHeader: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Spacing.component) {
-                SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
+                SectionHeader(title: "听歌排行")
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
                 rankingPeriodPicker
             }
             VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-                SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
+                SectionHeader(title: "听歌排行")
                 rankingPeriodPicker
             }
         }
@@ -747,29 +794,6 @@ struct AccountDetailsView: View {
             })
             .accessibilityIdentifier("accountRankingScroll")
         }
-    }
-
-    @MainActor
-    private func loadDetail(force: Bool = true) async {
-        guard account.provider.supports(.profileStatistics), let uid = account.authenticatedAccountID else { return }
-        guard let ticket = detailRefresh.begin(key: "\(uid):\(SidebarResources.playbackRevision):\(statisticsRevision)", lifetime: 60, force: force) else { return }
-        var success = false
-        defer { detailRefresh.finish(ticket, success: success) }
-        do {
-            let fetched = try await MusicLibrary.profileStatistics(uid: uid)
-            guard detailRefresh.accepts(ticket), account.authenticatedAccountID == uid else { return }
-            detail = fetched
-            detailFailed = false
-            success = true
-        } catch {
-            guard detailRefresh.accepts(ticket), account.authenticatedAccountID == uid else { return }
-            detailFailed = true
-        }
-    }
-
-    private func playRecords(startAt track: Track? = nil) {
-        PlayerService.shared.play(tracks: records.map(\.song), source: .none,
-                                  startAt: track, context: .recents)
     }
 
     @MainActor

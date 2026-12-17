@@ -319,13 +319,49 @@ struct CoverCardBody: View {
 
     @State private var isHovering = false
     @Environment(\.flexibleCardWidth) private var flexibleWidth
+    @Environment(\.shelfCardWidth) private var shelfCardWidth
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    private var isCompactPhone: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    private var effectiveSize: CGFloat {
+        isCompactPhone ? (shelfCardWidth ?? size) : size
+    }
+
+    private var effectiveCornerRadius: CGFloat {
+        #if os(iOS)
+        isCompactPhone && shelfCardWidth != nil ? Theme.Radius.shelfCover : cornerRadius
+        #else
+        cornerRadius
+        #endif
+    }
+
+    private var effectiveTitleFont: Font {
+        titleFont
+    }
+
+    private var effectiveTitleLineLimit: Int {
+        isCompactPhone ? max(titleLineLimit, 2) : titleLineLimit
+    }
+
+    private var effectiveReservesSpace: Bool {
+        isCompactPhone ? true : reservesTitleSpace
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.small) {
             artwork
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: effectiveCornerRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: effectiveCornerRadius, style: .continuous)
                         .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
                 )
                 .overlay(alignment: .topTrailing) {
@@ -356,23 +392,23 @@ struct CoverCardBody: View {
 
             VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(title)
-                    .font(titleFont)
-                    .lineLimit(titleLineLimit, reservesSpace: reservesTitleSpace)
+                    .font(effectiveTitleFont)
+                    .lineLimit(effectiveTitleLineLimit, reservesSpace: effectiveReservesSpace)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                     .foregroundStyle(.primary)
-                    .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
+                    .modifier(CoverCardWidth(size: flexibleWidth ? nil : effectiveSize))
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(Theme.Typography.caption)
                         .lineLimit(1)
                         .foregroundStyle(.secondary)
-                        .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
+                        .modifier(CoverCardWidth(size: flexibleWidth ? nil : effectiveSize))
                 }
             }
         }
-        .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
+        .modifier(CoverCardWidth(size: flexibleWidth ? nil : effectiveSize))
         .contentShape(Rectangle())
         #if os(macOS)
         .modifier(ConditionalHover(enabled: onPlay != nil) { isHovering = $0 })
@@ -389,7 +425,7 @@ struct CoverCardBody: View {
                 }
         } else {
             PlaylistArtwork(coverURL: coverURL, playlistID: playlistID, animated: false)
-                .frame(width: size, height: size)
+                .frame(width: effectiveSize, height: effectiveSize)
         }
     }
 }
@@ -434,15 +470,66 @@ struct HomeToplistsSection: View {
         chartRowHeight + HomeToplistPreview.headerGap + chartRowHeight * 10 + 9
     }
 
+    /// Up to 4 charts per platform, arranged as horizontally scrollable platform columns on iOS.
+    #if os(iOS)
+    private struct PlatformToplistColumn: Identifiable {
+        let id: String
+        let provider: MusicProvider?
+        let charts: [ToplistItem]
+    }
+
+    private var platformChartColumns: [PlatformToplistColumn] {
+        var order: [MusicProvider] = []
+        var grouped: [MusicProvider: [ToplistItem]] = [:]
+        var unattributed: [ToplistItem] = []
+
+        for chart in model.toplists {
+            if let provider = model.toplistProviders[chart.id] {
+                if grouped[provider] == nil { order.append(provider) }
+                if (grouped[provider]?.count ?? 0) < 4 {
+                    grouped[provider, default: []].append(chart)
+                }
+            } else if unattributed.count < 4 {
+                unattributed.append(chart)
+            }
+        }
+
+        if !order.isEmpty {
+            return order.compactMap { provider in
+                guard let charts = grouped[provider], !charts.isEmpty else { return nil }
+                return PlatformToplistColumn(id: provider.rawValue, provider: provider, charts: charts)
+            }
+        }
+        guard !unattributed.isEmpty else { return [] }
+        return [PlatformToplistColumn(id: "default", provider: nil, charts: unattributed)]
+    }
+
+    private var compactShelfHeight: CGFloat {
+        let maxRows = platformChartColumns.map(\.charts.count).max() ?? 0
+        guard maxRows > 0 else { return 0 }
+        return CGFloat(maxRows) * SearchToplistCompactRow.coverSize
+            + CGFloat(max(0, maxRows - 1)) * 16
+    }
+    #endif
+
     var body: some View {
-        VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+        #if os(iOS)
+        let headerGap: CGFloat = 14
+        #else
+        let headerGap: CGFloat = HomeLayout.headerSpacing
+        #endif
+        VStack(alignment: .leading, spacing: headerGap) {
             NavigationLink(value: Destination.toplists) {
                 HStack(spacing: Theme.Spacing.small) {
                     Text("排行榜").font(Theme.Typography.sectionTitle.bold())
                     DisclosureChevron()
                 }
                 .foregroundStyle(.primary)
+                #if os(iOS)
+                .padding(.vertical, 2)
+                #else
                 .frame(minHeight: HomeLayout.headerHeight)
+                #endif
                 .contentShape(Rectangle())
             }
             .buttonStyle(.headerPress)
@@ -451,10 +538,55 @@ struct HomeToplistsSection: View {
             .aboveHorizontalScroller()
 
             if model.loadingModules.contains(.toplists) {
+                #if os(iOS)
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 120)
+                #else
                 MusicLibraryLoadingView(rowsPerColumn: 10, scrollsHorizontally: true,
                                         showsHorizontalPanel: false,
                                         horizontalInset: Theme.Layout.trackListInset)
+                #endif
             } else {
+                #if os(iOS)
+                let columns = platformChartColumns
+                GeometryReader { geometry in
+                    let available = geometry.size.width - 2 * contentInset
+                    let peek: CGFloat = phoneLayout.isEnabled && columns.count > 1 ? 52 : 0
+                    let width = Theme.Layout.songShelfColumnWidth(available: available, peek: peek)
+                    HorizontalPagingScrollView(itemCount: columns.count,
+                                               resetKey: columns.map(\.id).joined(separator: ","),
+                                               pageSize: 3,
+                                               horizontalInset: contentInset,
+                                               spacing: 14) { visibleCount in
+                        LazyHStack(alignment: .top, spacing: 14) {
+                            ForEach(columns.prefix(visibleCount)) { column in
+                                VStack(alignment: .leading, spacing: 16) {
+                                    ForEach(column.charts) { chart in
+                                        SearchToplistCompactRow(
+                                            chart: chart,
+                                            provider: column.provider,
+                                            tracks: model.toplistTracks[chart.id],
+                                            failed: model.failedToplistIDs.contains(chart.id),
+                                            onRetry: { Task { await model.retryToplistTracks(id: chart.id) } },
+                                            onOpen: { openDestination(.playlist(chart.id)) },
+                                            onPlay: { track, tracks in
+                                                player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
+                                                            context: .playlist(id: chart.id, name: chart.name))
+                                            }
+                                        )
+                                        .equatable()
+                                        .task { await model.loadToplistTracks(id: chart.id) }
+                                    }
+                                }
+                                .frame(width: width, alignment: .topLeading)
+                            }
+                        }
+                    } placeholder: {
+                        EmptyView()
+                    }
+                }
+                .frame(height: compactShelfHeight)
+                #else
                 GeometryReader { geometry in
                     // Same column geometry as the home song shelves.
                     let available = geometry.size.width - 2 * Theme.Layout.trackListInset
@@ -491,6 +623,7 @@ struct HomeToplistsSection: View {
                     }
                 }
                 .frame(height: model.toplists.isEmpty ? 0 : toplistHeight)
+                #endif
             }
         }
     }
@@ -599,3 +732,99 @@ private struct HomeToplistPreview: View, Equatable {
         .frame(maxWidth: .infinity, minHeight: reservedHeight, alignment: .topLeading)
     }
 }
+
+#if os(iOS)
+/// Borderless compact chart row for the iOS Search overview: cover on the left,
+/// chart title + top 3 songs on the right, no divider lines or card boxes.
+private struct SearchToplistCompactRow: View, Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.chart.id == rhs.chart.id
+            && lhs.provider == rhs.provider
+            && lhs.chart.name == rhs.chart.name
+            && lhs.chart.coverImgUrl == rhs.chart.coverImgUrl
+            && lhs.failed == rhs.failed
+            && lhs.tracks?.prefix(3).map(\.id) == rhs.tracks?.prefix(3).map(\.id)
+    }
+
+    let chart: ToplistItem
+    let provider: MusicProvider?
+    let tracks: [Track]?
+    let failed: Bool
+    let onRetry: () -> Void
+    let onOpen: () -> Void
+    let onPlay: (Track, [Track]) -> Void
+
+    static let coverSize: CGFloat = 88
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 13) {
+            Button(action: onOpen) {
+                CachedAsyncImage(url: chart.coverImgUrl?.resizedImageURL(240), animated: false)
+                    .frame(width: Self.coverSize, height: Self.coverSize)
+                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .overlay(alignment: .topLeading) {
+                        if let provider {
+                            CoverPlatformMarks(providers: [provider])
+                        }
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(provider.map { "\($0.name) \(chart.name)" } ?? chart.name)
+
+            Group {
+                if let tracks, !tracks.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(Array(tracks.prefix(3).enumerated()), id: \.element.id) { index, track in
+                            Button {
+                                onPlay(track, tracks)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Text("\(index + 1)")
+                                        .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 15, alignment: .leading)
+                                    Text(track.name)
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(track.artistNames)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("第 \(index + 1) 名，\(track.name)，\(track.artistNames)")
+                        }
+                    }
+                } else if failed {
+                    Button("加载失败，点击重试", action: onRetry)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                } else if tracks != nil {
+                    Text("暂无榜单歌曲")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            Capsule()
+                                .fill(.primary.opacity(0.07))
+                                .frame(height: 13)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: Self.coverSize)
+    }
+}
+#endif

@@ -225,7 +225,9 @@ enum PlaybackAdvancePlan {
         guard queueCount > 0 else { return .idle }
         let index = currentIndex + 1
         if index < queueCount { return .queue(index: index) }
-        if let qishuiFeed, qishuiFeed.hasMore {
+        // Even with hasMore == false the stream is not over: the player
+        // falls back to a fresh feed session instead of stopping.
+        if let qishuiFeed {
             return isLoadingQishuiFeed ? .waitForQishui : .loadMoreQishui(qishuiFeed)
         }
         // A Qishui stream never wraps back to songs it already recommended.
@@ -248,6 +250,14 @@ enum PlaybackAdvancePlan {
     /// stream to recommend an older song again after a long session.
     static func qishuiExclusions(queue: [Track], playNext: [Track], current: Track?) -> [Track] {
         Array(queue.suffix(200)) + playNext + [current].compactMap { $0 }
+    }
+
+    /// The part of a fresh Qishui batch that may be appended: songs already
+    /// in the queue (or queued to play next) and repeats inside the batch
+    /// itself are dropped, so a fallback session cannot replay the queue.
+    static func qishuiAppendable(_ batch: [Track], queue: [Track], playNext: [Track]) -> [Track] {
+        var seen = Set(queue.map(\.id)).union(playNext.map(\.id))
+        return batch.filter { seen.insert($0.id).inserted }
     }
 }
 

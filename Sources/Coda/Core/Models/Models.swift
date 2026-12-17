@@ -652,6 +652,7 @@ extension String {
             return marked.removingLikedPlaylistCoverMarker.absoluteString.resizedImageURL(size)?.markedAsLikedPlaylistCover
         }
         guard size > 0, var components = URLComponents(string: self) else { return nil }
+        if components.scheme == "file" { return components.url }
         if components.scheme == "http" { components.scheme = "https" }
         let host = components.host?.lowercased() ?? ""
         if host == "kugou.com" || host.hasSuffix(".kugou.com") {

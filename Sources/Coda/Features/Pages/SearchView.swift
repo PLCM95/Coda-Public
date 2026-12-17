@@ -477,6 +477,7 @@ struct SearchView: View {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
                         .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("清除搜索")
@@ -484,8 +485,13 @@ struct SearchView: View {
         }
         .padding(.leading, Theme.Spacing.component)
         .padding(.trailing, searchText.isEmpty ? 16 : 4)
+        #if os(iOS)
+        .frame(minHeight: 46)
+        .libraryGlass(in: Capsule())
+        #else
         .frame(minHeight: 48)
         .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("iPadSearchBar")
         .task(id: focusRequested) {
@@ -511,9 +517,14 @@ struct SearchView: View {
 
     private var mixedResults: some View {
         ScenePreservingScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+            #if os(iOS)
+            let stackSpacing: CGFloat = phoneLayout.isEnabled ? 18 : Theme.Spacing.section
+            #else
+            let stackSpacing: CGFloat = Theme.Spacing.section
+            #endif
+            VStack(alignment: .leading, spacing: stackSpacing) {
                 #if os(iOS)
-                AppTabRootTitleHeader(pageGapBelow: Theme.Spacing.section + 8)
+                AppTabRootTitleHeader(pageGapBelow: stackSpacing + 6)
                 if UIDevice.current.userInterfaceIdiom == .pad || phoneLayout.isEnabled {
                     inlineSearchField
                         .padding(.horizontal, phoneLayout.contentInset)
@@ -571,14 +582,35 @@ struct SearchView: View {
     private var keywordChips: some View {
         ZStack(alignment: .leading) {
             // An invisible chip sizes the row while no keywords are shown.
+            #if os(iOS)
+            Text("热搜")
+                .font(.system(size: 13, weight: .medium))
+                .padding(.horizontal, 14)
+                .frame(minWidth: 52, minHeight: 34)
+                .hidden()
+            #else
             Button("热搜") {}.buttonStyle(.bordered).hidden()
+            #endif
             ScenePreservingScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
                     ForEach(searchKeywords, id: \.self) { keyword in
+                        #if os(iOS)
+                        Button { applyKeyword(keyword) } label: {
+                            Text(keyword)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 14)
+                                .frame(minWidth: 52, minHeight: 34)
+                                .libraryGlass(in: Capsule())
+                        }
+                        .buttonStyle(.pressable)
+                        #else
                         Button { applyKeyword(keyword) } label: {
                             Text(keyword).frame(minWidth: 52)
                         }
                         .buttonStyle(.bordered)
+                        #endif
                     }
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)

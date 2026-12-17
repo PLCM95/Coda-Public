@@ -101,6 +101,10 @@ struct PhoneFlowSongs: Equatable {
 final class PhoneFlowCenter: ObservableObject {
     static let shared = PhoneFlowCenter()
     @Published private(set) var songs: [Destination: PhoneFlowSongs] = [:]
+    #if os(iOS)
+    /// Platform filter shared between `LikedSongsView` and its Cover Flow overlay (`nil` = all platforms).
+    @Published var likedSongsProvider: MusicProvider?
+    #endif
     /// Where each row stopped.
     var focus: [CoverFlowOverlay.Page: String] = [:]
     private var order: [Destination] = []
@@ -162,7 +166,7 @@ struct CoverFlowOverlay: View {
                 guard tab == .library else { return nil }
                 self = .playlists
             case .collections?: self = .albums
-            case .playlist?, .radarPlaylist?, .album?, .daily?, .recents?, .cloud?, .downloaded?,
+            case .playlist?, .radarPlaylist?, .album?, .daily?, .likedSongs?, .recents?, .cloud?, .downloaded?,
                  .sidebar(.playlist)?, .sidebar(.daily)?, .sidebar(.likedSongs)?, .sidebar(.recents)?,
                  .sidebar(.cloud)?, .sidebar(.downloaded)?:
                 self = .songs(path[path.count - 1])
@@ -215,6 +219,26 @@ struct CoverFlowOverlay: View {
     @ObservedObject private var collectionsPage = CollectionsPage.shared
     @ObservedObject private var collections = AggregateCollections.shared
     @ObservedObject private var mode = AggregateMode.shared
+    #if os(iOS)
+    private enum PlaylistFilter: Hashable {
+        case all
+        case recent
+        case platform(MusicProvider)
+
+        var id: String {
+            switch self {
+            case .all: return "all"
+            case .recent: return "recent"
+            case .platform(let provider): return provider.rawValue
+            }
+        }
+    }
+
+    @ObservedObject private var recentCollections = RecentCollectionHistory.shared
+    @AppStorage(LibraryPlaylistOrder.coverFlowStorageKey) private var coverFlowPlaylistOrder = ""
+    @State private var playlistFilter: PlaylistFilter = .all
+    @State private var isReorderingPlaylists = false
+    #endif
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openDestination) private var openDestination
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedPlaylistOrder = ""
@@ -336,14 +360,45 @@ struct CoverFlowOverlay: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #if os(iOS)
+            .id(rowIdentity)
+            #else
             .id(displayed)
+            #endif
             .transition(.opacity)
             // iOS 16 gives touches to the hosted view's container even when the view declines
             // them; the row below ignores its own while it turns.
             CoverFlowFlipHost(flip: flip).allowsHitTesting(false)
             if isWaiting { ProgressView().controlSize(.large) }
             titleBar
+            #if os(iOS)
+            if displayed == .playlists && (mode.providers.count > 1 || !recentCollections.items.isEmpty || playlists.count > 1) {
+                playlistTopTrailingControl
+            } else if isLikedSongsPage && likedProviders.count > 1 {
+                likedSongsTopTrailingControl
+            }
+            #endif
         }
+        #if os(iOS)
+        .sheet(isPresented: $isReorderingPlaylists) {
+            LibraryPlaylistOrderSheet(
+                entries: playlists,
+                showsPlatform: activePlaylistFilter == .all && mode.providers.count > 1
+            ) { ordered in
+                if let provider = activePlatformFilter {
+                    let current = LibraryPlaylistOrder.decode(coverFlowPlaylistOrder)
+                    let updated = LibraryPlaylistOrder.replacing(
+                        provider: provider,
+                        with: ordered?.map(\.id),
+                        in: current
+                    )
+                    coverFlowPlaylistOrder = LibraryPlaylistOrder.encode(updated)
+                } else {
+                    coverFlowPlaylistOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
+                }
+            }
+        }
+        #endif
     }
 
     /// The page's name, centered at the top, level with the main window's top floating controls.
@@ -367,11 +422,170 @@ struct CoverFlowOverlay: View {
 
     private func title(of page: Page) -> String {
         switch page {
-        case .playlists: return String(localized: "音乐库")
+        case .playlists:
+            #if os(iOS)
+            switch activePlaylistFilter {
+            case .all: return String(localized: "音乐库")
+            case .recent: return String(localized: "继续播放")
+            case .platform(let provider): return provider.name
+            }
+            #else
+            return String(localized: "音乐库")
+            #endif
         case .albums: return String(localized: "我的收藏")
-        case .songs: return songs(of: page)?.title ?? ""
+        case .songs:
+            #if os(iOS)
+            if isLikedSongsPage(page), let provider = activeLikedProvider {
+                return String(localized: "我喜欢的音乐 · \(provider.name)")
+            }
+            #endif
+            return songs(of: page)?.title ?? ""
         }
     }
+
+    #if os(iOS)
+    private var rowIdentity: String {
+        switch displayed {
+        case .playlists: return "\(displayed)|\(activePlaylistFilter.id)"
+        case .songs(.likedSongs), .songs(.sidebar(.likedSongs)):
+            return "\(displayed)|\(activeLikedProvider?.rawValue ?? "all")"
+        default: return "\(displayed)"
+        }
+    }
+
+    private var isLikedSongsPage: Bool { isLikedSongsPage(displayed) }
+
+    private func isLikedSongsPage(_ page: Page) -> Bool {
+        switch page {
+        case .songs(.likedSongs), .songs(.sidebar(.likedSongs)): return true
+        default: return false
+        }
+    }
+
+    private var likedProviders: [MusicProvider] {
+        mode.providers.filter { mode.likedPlaylist(of: $0) != nil }
+    }
+
+    private var activeLikedProvider: MusicProvider? {
+        guard let selected = center.likedSongsProvider, likedProviders.contains(selected) else { return nil }
+        return selected
+    }
+
+    /// Top-right glass circle button on the Cover Flow liked-songs page:
+    /// lets the user filter liked songs by platform (or all platforms).
+    private var likedSongsTopTrailingControl: some View {
+        let side: CGFloat = FloatingGlassCircleButton.defaultDiameter
+        let active = activeLikedProvider
+        let selection = Binding<MusicProvider?>(
+            get: { active },
+            set: { center.likedSongsProvider = $0 }
+        )
+        return Menu {
+            Picker("筛选平台", selection: selection) {
+                Label("全部平台", systemImage: "heart.fill")
+                    .tag(MusicProvider?.none)
+                ForEach(likedProviders) { provider in
+                    PlatformMenuLabel(provider: provider)
+                        .tag(MusicProvider?.some(provider))
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Group {
+                if let provider = active {
+                    PlatformMark(provider: provider, size: 20)
+                } else {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .frame(width: side, height: side)
+            .libraryGlass(in: Circle(), interactive: true)
+        }
+        .tint(.primary)
+        .padding(.top, topInset)
+        .padding(.trailing, LandscapeChromeBar.sideInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .opacity(hidesRow || isTurning ? 0 : 1)
+        .allowsHitTesting(!(hidesRow || isTurning))
+        .accessibilityLabel("筛选红心平台")
+    }
+    private var activePlaylistFilter: PlaylistFilter {
+        switch playlistFilter {
+        case .all: return .all
+        case .recent: return .recent
+        case .platform(let provider):
+            return mode.providers.contains(provider) ? .platform(provider) : .all
+        }
+    }
+
+    private var activePlatformFilter: MusicProvider? {
+        if case .platform(let provider) = activePlaylistFilter { return provider }
+        return nil
+    }
+
+    /// Top-right glass circle button on the Cover Flow library page:
+    /// lets the user filter by Continue Playing / platform and customize Cover Flow's playlist order.
+    private var playlistTopTrailingControl: some View {
+        let side: CGFloat = FloatingGlassCircleButton.defaultDiameter
+        let active = activePlaylistFilter
+        let hasRecent = !recentCollections.items.isEmpty || active == .recent
+        return Menu {
+            if mode.providers.count > 1 || hasRecent {
+                Picker("筛选平台", selection: $playlistFilter) {
+                    Label("全部平台", systemImage: "square.grid.2x2")
+                        .tag(PlaylistFilter.all)
+                    if hasRecent {
+                        Label("继续播放", systemImage: "clock")
+                            .tag(PlaylistFilter.recent)
+                    }
+                    if mode.providers.count > 1 {
+                        ForEach(mode.providers) { provider in
+                            PlatformMenuLabel(provider: provider)
+                                .tag(PlaylistFilter.platform(provider))
+                        }
+                    }
+                }
+                .pickerStyle(.inline)
+                if active != .recent && playlists.count > 1 {
+                    Divider()
+                }
+            }
+            if active != .recent && playlists.count > 1 {
+                Button {
+                    isReorderingPlaylists = true
+                } label: {
+                    Label("调整歌单顺序…", systemImage: "arrow.up.arrow.down")
+                }
+            }
+        } label: {
+            Group {
+                switch active {
+                case .platform(let provider):
+                    PlatformMark(provider: provider, size: 20)
+                case .recent:
+                    Image(systemName: "clock")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                case .all:
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .frame(width: side, height: side)
+            .libraryGlass(in: Circle(), interactive: true)
+        }
+        .tint(.primary)
+        .padding(.top, topInset)
+        .padding(.trailing, LandscapeChromeBar.sideInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .opacity(hidesRow || isTurning ? 0 : 1)
+        .allowsHitTesting(!(hidesRow || isTurning))
+        .accessibilityLabel("筛选平台与排序")
+    }
+    #endif
 
     // MARK: - Switching
 
@@ -699,13 +913,19 @@ struct CoverFlowOverlay: View {
 
     private func items(of page: Page) -> [CoverFlowItem] {
         switch page {
-        case .playlists: return playlists.map { entry in
-            CoverFlowItem(id: entry.id, cover: entry.playlist.coverURL,
-                          playlistID: entry.playlist.id, title: entry.playlist.name,
-                          subtitle: "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌"))",
-                          providers: [entry.provider],
-                          target: .playlist(entry.playlist.id, name: entry.playlist.name))
-        }
+        case .playlists:
+            #if os(iOS)
+            if activePlaylistFilter == .recent {
+                return recentCollectionFlowItems
+            }
+            #endif
+            return playlists.map { entry in
+                CoverFlowItem(id: entry.id, cover: entry.playlist.coverURL,
+                              playlistID: entry.playlist.id, title: entry.playlist.name,
+                              subtitle: "\(entry.provider.name) · \(String(localized: "\(entry.playlist.trackCount) 首歌"))",
+                              providers: [entry.provider],
+                              target: .playlist(entry.playlist.id, name: entry.playlist.name))
+            }
         case .albums: return collectionsPage.tab == .albums ? collectionsPage.flowItems(collections.albums) : []
         case .songs(let destination):
             let cards = center.cards(of: destination)
@@ -720,8 +940,51 @@ struct CoverFlowOverlay: View {
         }
     }
 
-    /// The lists of 音乐库, matching `AggregateLibrarySections` and the user's custom order.
+    /// The lists of 音乐库.
+    /// On iOS Cover Flow: recently played playlists (继续播放) lead automatically,
+    /// followed by each platform's playlists (interleaved across platforms when
+    /// showing all), and overridden by Cover Flow's own custom order if set.
     private var playlists: [LibraryPlaylistEntry] {
+        #if os(iOS)
+        let active = activePlatformFilter
+        let providers = active.map { [$0] } ?? mode.providers
+        let storedPerPlatform = LibraryPlaylistOrder.decode(storedPlaylistOrder)
+        let perPlatform: [[LibraryPlaylistEntry]] = providers.map { provider in
+            let likedID = provider == account.provider ? account.likedSongsPlaylist?.id : nil
+            let raw = mode.orderedPlaylists(of: provider, likedID: likedID)
+                .map { LibraryPlaylistEntry(playlist: $0, provider: provider) }
+            return LibraryPlaylistOrder.apply(storedPerPlatform, to: raw)
+        }
+
+        // Interleave across platforms so no single platform dominates the front.
+        var interleaved: [LibraryPlaylistEntry] = []
+        let maxCount = perPlatform.map(\.count).max() ?? 0
+        for index in 0..<maxCount {
+            for list in perPlatform where index < list.count {
+                interleaved.append(list[index])
+            }
+        }
+
+        // Move recently played playlists (继续播放) to the very front in newest-first order.
+        let recentIDs = recentCollections.items
+            .filter { $0.kind == .playlist }
+            .map { "\($0.provider.rawValue):\($0.itemID)" }
+        let byID = Dictionary(interleaved.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        var defaultOrdered: [LibraryPlaylistEntry] = []
+        for id in recentIDs {
+            if let entry = byID[id], seen.insert(id).inserted {
+                defaultOrdered.append(entry)
+            }
+        }
+        for entry in interleaved where seen.insert(entry.id).inserted {
+            defaultOrdered.append(entry)
+        }
+
+        let customOrder = LibraryPlaylistOrder.decode(coverFlowPlaylistOrder)
+        guard !customOrder.isEmpty else { return defaultOrdered }
+        return LibraryPlaylistOrder.apply(customOrder, to: defaultOrdered)
+        #else
         let all = mode.providers.flatMap { provider in
             let likedID = provider == account.provider ? account.likedSongsPlaylist?.id : nil
             return mode.orderedPlaylists(of: provider, likedID: likedID)
@@ -735,6 +998,7 @@ struct CoverFlowOverlay: View {
         let ranked = all.map { (entry: $0, rank: rank($0)) }
         let ordered = (0...2).flatMap { value in ranked.filter { $0.rank == value }.map(\.entry) }
         return LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedPlaylistOrder), to: ordered)
+        #endif
     }
 
     private func initial(of page: Page) -> String? {
@@ -767,6 +1031,45 @@ struct CoverFlowOverlay: View {
         PlayerService.shared.play(tracks: songs.tracks, source: songs.source, startAt: track, context: songs.context)
     }
 
+    #if os(iOS)
+    /// Cards for the "继续播放" filter: includes playlists, albums, and aggregated liked songs.
+    private var recentCollectionFlowItems: [CoverFlowItem] {
+        recentCollections.items.map { item in
+            switch item.kind {
+            case .playlist:
+                return CoverFlowItem(
+                    id: item.id,
+                    cover: item.coverURL,
+                    playlistID: item.itemID,
+                    title: item.name,
+                    subtitle: "\(item.provider.name) · \(String(localized: "歌单"))",
+                    providers: [item.provider],
+                    target: .playlist(item.itemID, name: item.name)
+                )
+            case .album:
+                return CoverFlowItem(
+                    id: item.id,
+                    cover: item.coverURL,
+                    title: item.name,
+                    subtitle: "\(item.provider.name) · \(String(localized: "专辑"))",
+                    providers: [item.provider],
+                    target: .album([item.itemID], name: item.name)
+                )
+            case .likedSongs:
+                let countText = item.trackCount.map { String(localized: "\($0) 首歌") } ?? String(localized: "全部平台")
+                return CoverFlowItem(
+                    id: item.id,
+                    cover: nil,
+                    title: String(localized: "我喜欢的音乐"),
+                    subtitle: countText,
+                    providers: [],
+                    target: .likedSongs
+                )
+            }
+        }
+    }
+    #endif
+
     private func open(_ item: CoverFlowItem) {
         switch item.target {
         case .playlist(let id, _):
@@ -774,6 +1077,8 @@ struct CoverFlowOverlay: View {
         case .album(let ids, _):
             guard let id = ids.first else { return }
             go(to: .songs(.album(id)), forward: true) { openDestination(.album(id)) }
+        case .likedSongs:
+            select(.library(.likedSongs))
         case .track(let id):
             guard !item.needsNetwork else { return }
             // The song already playing opens the player instead of starting over.

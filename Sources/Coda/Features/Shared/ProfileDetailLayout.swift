@@ -50,6 +50,18 @@ struct ProfileDetailCoverShelf<Content: View>: View {
     var artistCards = false
     @ViewBuilder var content: (Int) -> Content
     private var layout = ProfileDetailLayout()
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var shelfWidth: CGFloat = 0
+    #endif
+
+    private var usesCompactCoverWidth: Bool {
+        #if os(iOS)
+        !artistCards && horizontalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
 
     init(itemCount: Int, resetKey: AnyHashable = 0,
          loading: HorizontalPageLoading = .init(), artistCards: Bool = false,
@@ -62,6 +74,11 @@ struct ProfileDetailCoverShelf<Content: View>: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        let compactWidth = usesCompactCoverWidth ? Theme.Layout.compactShelfCardWidth(in: shelfWidth) : nil
+        #else
+        let compactWidth: CGFloat? = nil
+        #endif
         // An eager HStack so the shelf is as tall as its tallest card: a LazyHStack
         // only measures the first cards, and later two-line titles overflowed onto
         // the next section header. Local windowing keeps long lists cheap.
@@ -70,10 +87,14 @@ struct ProfileDetailCoverShelf<Content: View>: View {
             HStack(alignment: .top, spacing: Theme.Spacing.component) {
                 content(visibleCount)
             }
+            .environment(\.shelfCardWidth, compactWidth)
         } placeholder: {
-            HorizontalCardLoadingColumn(width: artistCards ? (layout.isCompact ? 80 : 100) : Theme.Layout.cardSize,
-                                        cornerRadius: artistCards ? Theme.Radius.artist : Theme.Radius.cover)
+            HorizontalCardLoadingColumn(width: artistCards ? (layout.isCompact ? 80 : 100) : (compactWidth ?? Theme.Layout.cardSize),
+                                        cornerRadius: artistCards ? Theme.Radius.artist : (compactWidth != nil ? Theme.Radius.shelfCover : Theme.Radius.cover))
         }
+        #if os(iOS)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
+        #endif
     }
 }
 

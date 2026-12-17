@@ -70,6 +70,12 @@ final class AggregateMode: ObservableObject {
         Task { await adoptBase() }
     }
 
+    /// Moves `provider` to the top of the platform order and persists it.
+    func pinToTop(_ provider: MusicProvider) {
+        guard order.first != provider else { return }
+        setOrder([provider] + order.filter { $0 != provider })
+    }
+
     /// Saves a new order. The default request context follows it on the next
     /// `adoptBase()`, so a drag does not switch sessions at every step.
     func setOrder(_ providers: [MusicProvider]) {

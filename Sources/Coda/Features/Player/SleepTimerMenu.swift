@@ -18,8 +18,14 @@ struct SleepTimerMenu: View {
             }
 
             ForEach([15, 30, 45, 60, 90], id: \.self) { minutes in
-                Button(String(localized: "\(minutes) 分钟")) {
+                Button {
                     sleepTimer.schedule(afterMinutes: minutes)
+                } label: {
+                    #if os(iOS)
+                    Label(String(localized: "\(minutes) 分钟"), systemImage: "clock")
+                    #else
+                    Text(String(localized: "\(minutes) 分钟"))
+                    #endif
                 }
                 .disabled(!player.hasCurrentTrack)
             }
@@ -33,8 +39,14 @@ struct SleepTimerMenu: View {
 
             if sleepTimer.state.isActive {
                 Divider()
-                Button("取消睡眠定时", role: .destructive) {
+                Button(role: .destructive) {
                     sleepTimer.cancel()
+                } label: {
+                    #if os(iOS)
+                    Label("取消睡眠定时", systemImage: "xmark.circle")
+                    #else
+                    Text("取消睡眠定时")
+                    #endif
                 }
             }
         } label: {

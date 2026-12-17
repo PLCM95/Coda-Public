@@ -445,15 +445,19 @@ struct PlaylistDetailView: View {
                 .disabled(playable.isEmpty)
         }
         if isOwnPlaylist, !isLikedPlaylist, provider.supportsPlaylistRename {
-            Button("重命名歌单") {
+            Button {
                 playlistName = detail.name
                 showRename = true
+            } label: {
+                Label("重命名歌单", systemImage: "pencil")
             }
             .disabled(isRenaming || isDeleting)
         }
         if isOwnPlaylist, !isLikedPlaylist, provider.supports(.playlistDeletion) {
-            Button("删除歌单", role: .destructive) { confirmDelete = true }
-                .disabled(isDeleting)
+            Button(role: .destructive) { confirmDelete = true } label: {
+                Label("删除歌单", systemImage: "trash")
+            }
+            .disabled(isDeleting)
         }
         Menu {
             Picker("排序方式", selection: $model.sortOrder) {

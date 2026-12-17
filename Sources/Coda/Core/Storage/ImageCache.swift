@@ -106,6 +106,14 @@ actor ImageCache {
                 // fallback while fetching the actual requested CDN resource.
             }
             let stale = resident?.image ?? exact ?? offline ?? preview
+            if sourceURL.isFileURL {
+                guard let data = try? Data(contentsOf: sourceURL),
+                      let image = await Self.decoded(data, for: url) else { return stale }
+                if generation == requestGeneration {
+                    store(image, url: url, fetchedAt: now(), generation: requestGeneration)
+                }
+                return image
+            }
             var request = URLRequest(url: sourceURL)
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
             guard let (data, response) = try? await session.data(for: request),

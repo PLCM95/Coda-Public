@@ -180,10 +180,12 @@ struct MusicTrackPanel: View {
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
+    var onUnlike: ((Track) -> Void)?
     var recommendationContext: RecommendationContext?
     var onRecommendationReduced: ((Track, Track) -> Void)?
     var trailingText: ((Track) -> String?)?
     var selection: Binding<Set<Int>>? = nil
+    var onPlayTrack: (() -> Void)? = nil
     var tapAction: TrackTapAction = .playQueue
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.musicLibraryContentWidth) private var contentWidth
@@ -214,13 +216,15 @@ struct MusicTrackPanel: View {
                       source: source, context: context, playbackQueue: playbackQueue,
                       removableFromPlaylistID: removableFromPlaylistID, onRemoved: onRemoved,
                       onDeleteFromCloud: onDeleteFromCloud,
+                      onUnlike: onUnlike,
                       recommendationContext: recommendationContext,
                       onRecommendationReduced: onRecommendationReduced,
                       trailingText: trailingText,
                       onLastTrackAppear: horizontalLayout == nil ? onLastTrackAppear : nil,
                       selection: selection,
                       horizontalLayout: horizontalLayout,
-                      tapAction: tapAction)
+                      tapAction: tapAction,
+                      onPlayTrack: onPlayTrack)
     }
 
     private var usesSingleLineAlbumRow: Bool {
@@ -620,6 +624,7 @@ struct MusicLibraryHeader: View {
     var clear: (() -> Void)? = nil
     var showSearch: Binding<Bool>? = nil
     var searchPrompt: String = String(localized: "搜索歌曲")
+    var onShufflePlay: (() -> Void)? = nil
     let play: () -> Void
 
     var phoneLayout = PhonePageLayout()
@@ -653,7 +658,10 @@ struct MusicLibraryHeader: View {
         PlaylistPrimaryActions(
             isSaved: false, canSave: false, canPlay: !tracks.isEmpty,
             isSaving: false, onToggleSaved: {}, onPlayAll: play,
-            onShufflePlay: { PlayerService.shared.playShuffled(tracks: tracks, source: .none) },
+            onShufflePlay: {
+                if let onShufflePlay { onShufflePlay() }
+                else { PlayerService.shared.playShuffled(tracks: tracks, source: .none) }
+            },
             showsSaveButton: false, horizontalPadding: horizontalPadding,
             leadingMenu: historyProviders.isEmpty ? openDownloadTasks.map { open in
                 AnyView(DownloadTasksButton(count: downloadTaskCount, action: open))
@@ -718,7 +726,7 @@ struct MusicLibraryHeader: View {
         } else {
             Menu {
                 ForEach(uploadTargets) { target in
-                    Button(target.name) { upload(target) }
+                    Button { upload(target) } label: { PlatformMenuLabel(provider: target) }
                 }
             } label: { Label(title, systemImage: "square.and.arrow.up") }
                 .disabled(isUploading)

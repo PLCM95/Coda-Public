@@ -39,7 +39,10 @@ struct PlaybackAdvancePlanTests {
         let more = feed(hasMore: true)
         #expect(nextStep(at: 2, repeatMode: .all, qishui: more) == .loadMoreQishui(more))
         #expect(nextStep(at: 2, qishui: more, loading: true) == .waitForQishui)
-        #expect(nextStep(at: 2, repeatMode: .all, qishui: feed(hasMore: false)) == .endOfQueue)
+        // hasMore == false falls back to a fresh session instead of ending.
+        let exhausted = feed(hasMore: false)
+        #expect(nextStep(at: 2, repeatMode: .all, qishui: exhausted) == .loadMoreQishui(exhausted))
+        #expect(nextStep(at: 2, qishui: exhausted, loading: true) == .waitForQishui)
         #expect(nextStep(at: 0, qishui: more) == .queue(index: 1))
     }
 
@@ -59,6 +62,14 @@ struct PlaybackAdvancePlanTests {
         #expect(excluded.count == 202)
         #expect(excluded.first?.id == 50)
         #expect(excluded.suffix(2).map(\.id) == [900, 901])
+    }
+
+    @Test func qishuiAppendableDropsQueuedAndRepeatedSongs() throws {
+        let batch = try [2, 3, 3, 4, 5].map { try advanceTrack($0) }
+        let appendable = PlaybackAdvancePlan.qishuiAppendable(
+            batch, queue: [try advanceTrack(1), try advanceTrack(2)],
+            playNext: [try advanceTrack(5)])
+        #expect(appendable.map(\.id) == [3, 4])
     }
 
     @MainActor @Test func fmRefillRetriesThenReportsFailure() async throws {

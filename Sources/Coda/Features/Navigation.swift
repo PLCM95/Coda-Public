@@ -161,6 +161,7 @@ enum Destination: Hashable {
     case newAlbums
     case recommendedArtists
     case recents
+    case likedSongs
     case playRanking
     case listeningReport
     case collections
@@ -282,6 +283,8 @@ struct DestinationsModifier: ViewModifier {
             HomeBrowseView(kind: .artists)
         case .recents:
             RecentsView()
+        case .likedSongs:
+            LikedSongsView()
         case .playRanking:
             AccountDetailsView(rankingOnly: true)
         case .listeningReport:

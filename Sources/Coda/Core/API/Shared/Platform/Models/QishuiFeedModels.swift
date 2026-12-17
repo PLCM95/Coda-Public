@@ -112,15 +112,20 @@ final class QishuiQueueContinuation {
         })
         let played = played ?? history
         task = Task {
-            defer { if !Task.isCancelled { task = nil } }
             do {
                 let page = try await MusicProviderContext.scope(.qishui) {
                     try await feed.continueQishuiFeed(state, excluding: ids, played: played)
                 }
                 try Task.checkCancellation()
-                completion(.success((try PlatformCatalogStore.shared.tracks(page.songs), page.state)))
+                let tracks = try PlatformCatalogStore.shared.tracks(page.songs)
+                // Clear before completing: the completion may immediately
+                // start the next batch (retry, fallback, prefetch), and the
+                // guard above would silently drop that load.
+                task = nil
+                completion(.success((tracks, page.state)))
             } catch {
                 guard !Task.isCancelled else { return }
+                task = nil
                 completion(.failure(error))
             }
         }

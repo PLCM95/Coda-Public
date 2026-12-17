@@ -188,66 +188,6 @@ struct DownloadedMusicView: View {
             if !succeeded { ToastCenter.shared.show(String(localized: "部分下载未能移除，请重试")) }
         }
     }
-
-    private func header(tracks: [Track]) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: Theme.Spacing.small) {
-                songCount(tracks: tracks)
-                Spacer(minLength: 12)
-                actionRow(tracks: tracks)
-            }
-            VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-                songCount(tracks: tracks)
-                ViewThatFits(in: .horizontal) {
-                    actionRow(tracks: tracks)
-                    VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                        downloadQueueButton
-                        playAllButton(tracks: tracks)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .pageHeaderTopPadding(Theme.Spacing.control)
-    }
-
-    private func songCount(tracks: [Track]) -> some View {
-        Text("已下载 \(tracks.count) 首")
-            .font(Theme.Typography.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func actionRow(tracks: [Track]) -> some View {
-        HStack(spacing: Theme.Spacing.small) {
-            downloadQueueButton
-            playAllButton(tracks: tracks)
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var downloadQueueButton: some View {
-        DownloadTasksButton(count: pendingCount, compact: true) { openDestination(.downloadTasks) }
-    }
-
-    private func playAllButton(tracks: [Track]) -> some View {
-        Button {
-            player.play(tracks: tracks, source: .none)
-        } label: {
-            Label("播放全部", systemImage: "play.fill")
-                .font(Theme.Typography.body.weight(.semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(.white)
-                .padding(.horizontal, Theme.Spacing.component)
-                .padding(.vertical, Theme.Spacing.small)
-                .background(Theme.accentGradient, in: Capsule())
-        }
-        .buttonStyle(.pressable)
-        .disabled(tracks.isEmpty)
-    }
 }
 
 /// Secondary download controls follow the music pages' spacing and row styling.
@@ -280,21 +220,28 @@ struct DownloadTasksView: View {
                         }
                     }
                     Menu {
-                        Button("重试失败任务") {
+                        Button {
                             let count = pending.filter { [.failed, .unavailable].contains($0.status) }.count
                             MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
                                 Task { await downloads.resumeAll(failedOnly: true, allowsMetered: metered) }
                             }
+                        } label: {
+                            Label("重试失败任务", systemImage: "arrow.clockwise")
                         }
-                        Button("取消未完成任务", role: .destructive) { confirmCancelAll = true }
+                        Button(role: .destructive) { confirmCancelAll = true } label: {
+                            Label("取消未完成任务", systemImage: "xmark.circle")
+                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(Theme.Typography.body.weight(.semibold))
                             .frame(width: 30, height: 30)
                             .background(.primary.opacity(0.06), in: Circle())
+                            .contentShape(Circle())
                     }
                     #if os(macOS)
                     .menuStyle(.borderlessButton)
+                    #else
+                    .tint(.primary)
                     #endif
                     .fixedSize()
                     .accessibilityLabel("更多下载操作")
@@ -339,6 +286,7 @@ struct DownloadTasksView: View {
             .padding(.horizontal, 10)
             .frame(height: 30)
             .background(.primary.opacity(0.06), in: Capsule())
+            .contentShape(Capsule())
             .fixedSize()
         }
         .buttonStyle(.pressable)
@@ -688,22 +636,39 @@ struct DownloadCollectionButton: View {
             DownloadQualityMenu(title: "下载全部") { activate(quality: $0) }
         }
         if collectionJobs.contains(where: { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }) {
-            Button("暂停下载") {
-                Task { await downloads.pauseCollection(owner)
-                }
+            Button {
+                Task { await downloads.pauseCollection(owner) }
+            } label: {
+                #if os(iOS)
+                Label("暂停下载", systemImage: "pause.circle")
+                #else
+                Text("暂停下载")
+                #endif
             }
         }
         if canResume && !menuPresentation {
-            Button("继续下载") {
+            Button {
                 let count = collectionJobs.filter { $0.status.canResume }.count
                 MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
                     Task { await downloads.resumeCollection(owner, allowsMetered: metered) }
                 }
+            } label: {
+                #if os(iOS)
+                Label("继续下载", systemImage: "play.circle")
+                #else
+                Text("继续下载")
+                #endif
             }
         }
         if canResume || (isActive && !menuPresentation) {
-            Button("停止下载") {
+            Button(role: .destructive) {
                 Task { await downloads.cancelCollection(owner) }
+            } label: {
+                #if os(iOS)
+                Label("停止下载", systemImage: "xmark.circle")
+                #else
+                Text("停止下载")
+                #endif
             }
         }
         if !downloadedIDs.isEmpty && (!menuPresentation || !isComplete) {

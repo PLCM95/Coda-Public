@@ -217,8 +217,13 @@ struct CollectionsView: View {
             ForEach(albums) { album in
                 let item = page.version(of: album)
                 Button { open(album.id) } label: {
+                    #if os(iOS)
+                    AlbumWallCard(album: item, fallbackCover: album.shown.picUrl, providers: album.providers,
+                                  cornerRadius: Theme.Radius.compactCover)
+                    #else
                     AlbumWallCard(album: item, fallbackCover: album.shown.picUrl, providers: album.providers,
                                   cornerRadius: Theme.Radius.cover)
+                    #endif
                 }
                 .buttonStyle(.interactiveCard)
                 .contextMenu {
@@ -342,12 +347,24 @@ struct LibrarySectionView: View {
                     EmptyStateView(icon: "square.stack", title: "暂无内容")
                         .frame(maxWidth: .infinity, minHeight: 300)
                 } else {
-                    CardGrid(compactColumns: section == .artists ? 3 : 2) {
+                    #if os(iOS)
+                    let coverRadius = Theme.Radius.compactCover
+                    let compactCols = 3
+                    let gridMinWidth: CGFloat = 140
+                    let gridFixedWidth = false
+                    #else
+                    let coverRadius = Theme.Radius.cover
+                    let compactCols = section == .artists ? 3 : 2
+                    let gridMinWidth: CGFloat = Theme.Layout.cardSize
+                    let gridFixedWidth = true
+                    #endif
+                    CardGrid(minWidth: gridMinWidth, fixedColumnWidth: gridFixedWidth, compactColumns: compactCols) {
                         switch section {
                         case .createdPlaylists, .subscribedPlaylists:
                             ForEach(playlists) { playlist in
                                 NavigationLink(value: Destination.playlist(playlist.id)) {
-                                    PlaylistCoverCard(playlist: playlist, badge: account.provider,
+                                    PlaylistCoverCard(playlist: playlist, cornerRadius: coverRadius,
+                                                      badge: account.provider,
                                                       badgeLabel: String(localized: "\(playlist.trackCount) 首"))
                                 }.buttonStyle(.interactiveCard)
                             }
@@ -355,7 +372,8 @@ struct LibrarySectionView: View {
                             ForEach(account.likedAlbums) { album in
                                 NavigationLink(value: Destination.album(album.id)) {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                                  title: album.name, subtitle: album.artistName)
+                                                  title: album.name, subtitle: album.artistName,
+                                                  cornerRadius: coverRadius)
                                 }.buttonStyle(.interactiveCard)
                             }
                         case .artists:
