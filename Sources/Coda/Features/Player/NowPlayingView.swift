@@ -1841,16 +1841,16 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             }
         }
         TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: onOpenDestination)
-        #if os(macOS)
         Divider()
         Button {
             Platform.copyToPasteboard(string: track.musicShareURL?.absoluteString ?? "")
             ToastCenter.shared.show(String(localized: "链接已复制"))
+            #if os(macOS)
             showsMorePopover = false
+            #endif
         } label: {
             Label("复制链接", systemImage: "link")
         }
-        #endif
 
         Divider()
         LyricsSourceMenu()
