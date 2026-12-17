@@ -19,6 +19,11 @@ final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         RunLog.recordLaunch()
         MainActor.assumeIsolated { LiveActivityBootstrap.start() }
+        // GitHub 音源订阅的定时更新只在打开应用时检查（开关开启且距上次
+        // 同步超过 24 小时才真正同步），不做后台刷新，不阻塞启动。
+        Task { @MainActor in
+            await GitHubSourceSubscriptionStore.shared.autoUpdateIfNeeded()
+        }
         PerformanceMonitor.shared.start()
         ShakeOrientationController.shared.activate()
         return true

@@ -14,6 +14,11 @@ final class CustomSourcesPresentation: ObservableObject {
     @Published var pendingDeletion: CustomSource?
     @Published var pendingRename: CustomSource?
     @Published var renameText = ""
+    @Published var showsGitHubRepoPrompt = false
+    @Published var gitHubRepoInput = ""
+    @Published var gitHubError: String? {
+        didSet { if let gitHubError { RunLog.error(.source, "GitHub 音源订阅失败：\(gitHubError)") } }
+    }
 
     /// Every file stays pickable (`.item`): scripts arrive with any extension
     /// or type the providing app gave them, and the store checks the content.
@@ -82,6 +87,56 @@ final class CustomSourcesPresentation: ObservableObject {
         run { try await CustomSourceStore.shared.importOnline(address) }
     }
 
+    // MARK: - GitHub subscriptions
+
+    /// Adds the subscription and syncs it right away, so a typo'd repository
+    /// shows its error under the new row instead of failing silently later.
+    func addGitHubRepo(_ input: String) {
+        guard !isImporting, !GitHubSourceSubscriptionStore.shared.isSyncing else {
+            ToastCenter.shared.show(String(localized: "正在同步音源，请稍候"))
+            return
+        }
+        do {
+            let subscription = try GitHubSourceSubscriptionStore.shared.addSubscription(input: input)
+            Task { @MainActor in
+                if let summary = await GitHubSourceSubscriptionStore.shared.syncSubscription(id: subscription.id) {
+                    ToastCenter.shared.show(String(localized: "已添加 \(subscription.displayTitle)：\(summary.countsText)"))
+                }
+            }
+        } catch {
+            gitHubError = error.localizedDescription
+        }
+    }
+
+    func syncGitHubRepos() {
+        guard !isImporting, !GitHubSourceSubscriptionStore.shared.isSyncing else {
+            ToastCenter.shared.show(String(localized: "正在同步音源，请稍候"))
+            return
+        }
+        Task { @MainActor in
+            if let summary = await GitHubSourceSubscriptionStore.shared.syncAll() {
+                ToastCenter.shared.show(summary.toastText)
+            }
+        }
+    }
+
+    func syncGitHubRepo(_ subscription: GitHubRepoSubscription) {
+        guard !isImporting, !GitHubSourceSubscriptionStore.shared.isSyncing else {
+            ToastCenter.shared.show(String(localized: "正在同步音源，请稍候"))
+            return
+        }
+        Task { @MainActor in
+            if let summary = await GitHubSourceSubscriptionStore.shared.syncSubscription(id: subscription.id) {
+                ToastCenter.shared.show(String(localized: "\(subscription.displayTitle)：\(summary.countsText)"))
+            }
+        }
+    }
+
+    func removeGitHubRepo(_ subscription: GitHubRepoSubscription) {
+        GitHubSourceSubscriptionStore.shared.removeSubscription(id: subscription.id)
+        ToastCenter.shared.show(String(localized: "已移除订阅「\(subscription.displayTitle)」，已导入的音源保留"))
+    }
+
     private func run(_ operation: @escaping @MainActor () async throws -> CustomSource) {
         guard !isImporting else {
             ToastCenter.shared.show(String(localized: "正在导入音源，请稍候"))
@@ -109,11 +164,13 @@ final class CustomSourcesPresentation: ObservableObject {
 /// after them; the order is kept automatically and cannot be changed by hand.
 struct CustomSourcesSection: View {
     @ObservedObject private var store = CustomSourceStore.shared
+    @ObservedObject private var gitHub = GitHubSourceSubscriptionStore.shared
     @ObservedObject var presentation: CustomSourcesPresentation
     @EnvironmentObject private var fileImporter: FilePicker
     @Environment(\.openURL) private var openURL
 
     var body: some View {
+        Group {
         Section {
             ForEach(store.sources) { source in
                 row(source)
@@ -149,8 +206,105 @@ struct CustomSourcesSection: View {
         } header: {
             SettingsPageHeader("自定义源管理")
         }
+
+        gitHubSubscriptionSection
+        }
         .disabled(presentation.isImporting)
         .task { await store.loadEnabled() }
+    }
+
+    /// GitHub 音源仓库订阅: repositories whose LX scripts are downloaded and
+    /// imported on sync. Automatic syncing is opt-in and only checked when
+    /// the app launches; with the toggle off, 「立即更新音源」 is the only way.
+    private var gitHubSubscriptionSection: some View {
+        Section {
+            Toggle(isOn: $gitHub.autoUpdateEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("定时自动更新音源")
+                    Text(gitHub.autoUpdateEnabled
+                         ? "开启后，打开应用时若距上次同步超过 24 小时，会自动同步订阅的仓库"
+                         : "关闭时仅手动更新：点「立即更新音源」才会同步")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            ForEach(gitHub.subscriptions) { subscription in
+                gitHubRepoRow(subscription)
+            }
+
+            Button {
+                presentation.gitHubRepoInput = ""
+                presentation.showsGitHubRepoPrompt = true
+            } label: {
+                actionLabel("添加 GitHub 仓库", systemImage: "plus.circle")
+            }
+            .modifier(AccountActionStyle())
+            .disabled(gitHub.isSyncing)
+
+            Button {
+                presentation.syncGitHubRepos()
+            } label: {
+                actionLabel(gitHub.isSyncing ? "正在更新音源…" : "立即更新音源", systemImage: "arrow.clockwise")
+            }
+            .modifier(AccountActionStyle())
+            .disabled(gitHub.isSyncing || gitHub.subscriptions.isEmpty)
+
+            if gitHub.isSyncing { ProgressView("正在同步 GitHub 音源…") }
+        } header: {
+            Text("GitHub 音源仓库订阅")
+        } footer: {
+            Text("订阅后会下载仓库中的 LX 音源脚本（.js）并导入，同名音源会被新版本替换，并保留原来的启用状态。关闭定时自动更新时，只在点「立即更新音源」时同步；移除订阅不会删除已导入的音源。")
+        }
+    }
+
+    private func gitHubRepoRow(_ subscription: GitHubRepoSubscription) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: subscription.displayTitle)
+            if let detail = subscription.locationDetail {
+                Text(verbatim: detail)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let lastSyncAt = subscription.lastSyncAt {
+                Text("上次同步 \(lastSyncAt.formatted(date: .abbreviated, time: .shortened)) · 已导入 \(subscription.sourceIDs.count) 个音源")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("尚未同步")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let lastError = subscription.lastError {
+                Text(verbatim: lastError)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            }
+        }
+        .contextMenu {
+            Button {
+                presentation.syncGitHubRepo(subscription)
+            } label: {
+                Label("立即更新此仓库", systemImage: "arrow.clockwise")
+            }
+            .disabled(gitHub.isSyncing)
+            Divider()
+            Button(role: .destructive) {
+                presentation.removeGitHubRepo(subscription)
+            } label: {
+                Label("移除订阅", systemImage: "trash")
+            }
+        }
+        #if os(iOS)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                presentation.removeGitHubRepo(subscription)
+            } label: {
+                Label("移除订阅", systemImage: "trash")
+            }
+        }
+        #endif
     }
 
     private func actionLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
@@ -406,6 +560,25 @@ struct CustomSourcesPresenter: ViewModifier {
                     .autocorrectionDisabled()
                 Button("导入") { presentation.importLink(presentation.link) }
                 Button("取消", role: .cancel) {}
+            }
+            .alert("添加 GitHub 仓库", isPresented: $presentation.showsGitHubRepoPrompt) {
+                TextField("owner/repo 或 https://github.com/owner/repo", text: $presentation.gitHubRepoInput)
+                    #if os(iOS)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                Button("添加") { presentation.addGitHubRepo(presentation.gitHubRepoInput) }
+                    .disabled(presentation.gitHubRepoInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将下载仓库中的 LX 音源脚本（.js）并导入，同名音源会被替换。也可以粘贴带分支或子目录的链接，如 https://github.com/owner/repo/tree/main/scripts")
+            }
+            .alert("GitHub 订阅", isPresented: Binding(get: { presentation.gitHubError != nil },
+                                                      set: { if !$0 { presentation.gitHubError = nil } })) {
+                Button("好", role: .cancel) { presentation.gitHubError = nil }
+            } message: {
+                Text(presentation.gitHubError ?? "")
             }
             .alert("导入失败", isPresented: Binding(get: { presentation.importError != nil },
                                                 set: { if !$0 { presentation.importError = nil } })) {

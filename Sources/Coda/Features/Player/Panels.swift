@@ -9,6 +9,7 @@ struct LyricsPanel: View {
 
     @State private var activeIndex: Int?
     @State private var isUserScrolling = false
+    @State private var entrySyncGeneration = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -80,6 +81,12 @@ struct LyricsPanel: View {
                 .onAppear {
                     adoptCursor(proxy: proxy)
                 }
+                .onDisappear {
+                    entrySyncGeneration &+= 1
+                }
+                .onChange(of: isUserScrolling) { browsing in
+                    if browsing { entrySyncGeneration &+= 1 }
+                }
                 .onChange(of: player.currentTrack?.id) { _ in
                     activeIndex = nil
                     proxy.scrollTo(0, anchor: .top)
@@ -113,11 +120,36 @@ struct LyricsPanel: View {
     /// the top. Scrolling is deferred a turn: the list has not laid out yet
     /// while `onAppear` runs, and `scrollTo` on an unlaid list does nothing.
     private func adoptCursor(proxy: ScrollViewProxy) {
+        entrySyncGeneration &+= 1
+        let generation = entrySyncGeneration
+        // Entry asks for the current line; drop any leftover browsing hold.
+        isUserScrolling = false
         let index = lyricsCursor.activeIndex
         activeIndex = index
         guard let index else { return }
         DispatchQueue.main.async {
+            guard generation == entrySyncGeneration, !isUserScrolling,
+                  lyricsCursor.activeIndex == index else { return }
             proxy.scrollTo(index, anchor: .center)
+            // The lazy stack estimates unmounted row heights, so the first
+            // jump can land short of centre; repeat unanimated over the next
+            // layout passes. A manual scroll or line change supersedes this
+            // via the generation/target guards.
+            settleAdoptCursor(generation: generation, index: index, proxy: proxy,
+                              delays: [0.05, 0.12, 0.25, 0.45])
+        }
+    }
+
+    private func settleAdoptCursor(
+        generation: Int, index: Int, proxy: ScrollViewProxy, delays: [TimeInterval]
+    ) {
+        guard let delay = delays.first else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard generation == entrySyncGeneration, !isUserScrolling,
+                  lyricsCursor.activeIndex == index else { return }
+            proxy.scrollTo(index, anchor: .center)
+            settleAdoptCursor(generation: generation, index: index, proxy: proxy,
+                              delays: Array(delays.dropFirst()))
         }
     }
 

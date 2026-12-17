@@ -70,6 +70,9 @@ struct AppleMusicLyricsColumn: View {
     @State private var movement: LyricScrollMovement?
     #endif
     @State private var seekFeedback: LyricSeekFeedback?
+    /// Bumped whenever an entry sync is superseded (leaving the page, manual
+    /// scrolling, a newer entry) so its deferred settle passes stand down.
+    @State private var entrySyncGeneration = 0
 
     private let anchor = UnitPoint(x: 0.5, y: 0.36)
 
@@ -252,30 +255,27 @@ struct AppleMusicLyricsColumn: View {
                 }
                 .onChange(of: isUserScrolling) { browsing in
                     if browsing {
+                        entrySyncGeneration &+= 1
                         seekFeedback = nil
                         movement = nil
                     }
                 }
                 .onDisappear {
+                    entrySyncGeneration &+= 1
                     seekFeedback = nil
                     movement = nil
                 }
                 .onChange(of: isPresented) { visible in
-                    seekFeedback = nil
                     if visible {
-                        movement = nil
-                        guard activeIndex != cursor.activeIndex || displayedActiveIndices != cursor.activeIndices else {
-                            return
-                        }
-                        // Defer one tick so frame 1 of the artwork shrink animation
-                        // stays free of synchronous lyrics list layout work.
-                        DispatchQueue.main.async {
-                            guard isPresented else { return }
-                            displayedActiveIndices = cursor.activeIndices
-                            activeIndex = cursor.activeIndex
-                            follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
-                        }
+                        // Always re-centre on entry, even when the same line is
+                        // still playing: the scroll offset may be stale (manual
+                        // browsing before leaving, a lazy-stack estimate that
+                        // landed short), and no line change may come for a while.
+                        syncToCurrentLineOnEntry(proxy: proxy, height: viewport.size.height,
+                                                 requirePresented: true)
                     } else {
+                        entrySyncGeneration &+= 1
+                        seekFeedback = nil
                         movement = nil
                     }
                 }
@@ -288,15 +288,13 @@ struct AppleMusicLyricsColumn: View {
                     if reduced { movement = nil }
                 }
                 .onAppear {
-                    activeIndex = cursor.activeIndex
-                    displayedActiveIndices = cursor.activeIndices
-                    scrollGeometry.followedIndex = cursor.activeIndex
-                    scrollGeometry.handledRevision = cursor.seekRevision
-                    // Wait for the scroll view to lay out before restoring position.
-                    DispatchQueue.main.async {
-                        follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                    // A panel switch unmounts this column, so returning here is
+                    // a fresh mount at the top of the list: restore the current
+                    // line's position instead of waiting for the next line.
+                    syncToCurrentLineOnEntry(proxy: proxy, height: viewport.size.height,
+                                             requirePresented: false) {
                         #if os(iOS)
-                        DispatchQueue.main.async { onInitialFocusPrepared?() }
+                        onInitialFocusPrepared?()
                         #endif
                     }
                 }
@@ -379,6 +377,74 @@ struct AppleMusicLyricsColumn: View {
             .init(color: .clear, location: 1)
         ], startPoint: .top, endPoint: .bottom)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: bottom)
+    }
+
+    /// Centre the line the song is already on when the lyrics page becomes
+    /// visible (fresh mount after a panel switch, or artwork -> lyrics).
+    ///
+    /// One deferred `scrollTo` is not enough: the lazy stack only estimates
+    /// the heights of rows it has not mounted, so a jump to a far line lands
+    /// short of the anchor and nothing corrected it until the next line
+    /// change ran `follow` with measured geometry. Re-issue the unanimated
+    /// follow over the next few layout passes until the target row is
+    /// mounted and actually centred. Any manual scroll, line change, seek
+    /// tap or exit supersedes the settle passes via the generation/target
+    /// guards, so normal following and browsing are untouched.
+    private func syncToCurrentLineOnEntry(
+        proxy: ScrollViewProxy, height: CGFloat, requirePresented: Bool,
+        onPrepared: (() -> Void)? = nil
+    ) {
+        entrySyncGeneration &+= 1
+        let generation = entrySyncGeneration
+        seekFeedback = nil
+        movement = nil
+        // Entry is an explicit request to see the current line; a browsing
+        // hold left over from before leaving must not block the sync. The
+        // tracking modifier's pending resume sees the cleared flag and
+        // stands down instead of scrolling a second time.
+        isUserScrolling = false
+        displayedActiveIndices = cursor.activeIndices
+        activeIndex = cursor.activeIndex
+        scrollGeometry.followedIndex = cursor.activeIndex
+        scrollGeometry.handledRevision = cursor.seekRevision
+        let target = cursor.activeIndex
+        // Defer one tick so the scroll view has laid out (and frame 1 of the
+        // artwork shrink animation stays free of synchronous list layout).
+        DispatchQueue.main.async {
+            guard generation == entrySyncGeneration else { return }
+            if requirePresented, !isPresented { return }
+            follow(target, proxy: proxy, height: height, animated: false)
+            if let onPrepared {
+                DispatchQueue.main.async { onPrepared() }
+            }
+            settleEntrySync(generation: generation, target: target, proxy: proxy,
+                            height: height, requirePresented: requirePresented,
+                            delays: [0.05, 0.12, 0.25, 0.45])
+        }
+    }
+
+    private func settleEntrySync(
+        generation: Int, target: Int?, proxy: ScrollViewProxy, height: CGFloat,
+        requirePresented: Bool, delays: [TimeInterval]
+    ) {
+        guard let delay = delays.first else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard generation == entrySyncGeneration, !isUserScrolling,
+                  seekFeedback == nil, cursor.activeIndex == target else { return }
+            if requirePresented, !isPresented { return }
+            // Prelude (no active line) centres the first line, matching
+            // `follow(nil)`; word-timed lines centre `cursor.activeIndex`,
+            // the same primary line normal following uses.
+            let checkIndex = target ?? 0
+            if let frame = scrollGeometry.frames[checkIndex], let offset = scrollGeometry.offset,
+               abs(frame.minY + frame.height * anchor.y + offset - height * anchor.y) <= 2 {
+                return
+            }
+            follow(target, proxy: proxy, height: height, animated: false)
+            settleEntrySync(generation: generation, target: target, proxy: proxy,
+                            height: height, requirePresented: requirePresented,
+                            delays: Array(delays.dropFirst()))
+        }
     }
 
     private func follow(

@@ -381,6 +381,8 @@ struct SearchView: View {
     private var phoneLayout = PhonePageLayout()
     @StateObject private var session: SearchSession
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var searchHistory = SearchHistoryStore.shared
+    @State private var confirmingClearHistory = false
     @EnvironmentObject private var account: AccountStore
     @State private var searchText: String = ""
     @State private var searchKeywords: [String] = []
@@ -399,6 +401,7 @@ struct SearchView: View {
     var body: some View {
         searchPage
         .onSubmit(of: .search) {
+            searchHistory.record(searchText)
             session.setQuery(searchText)
             #if os(iOS)
             if UIDevice.current.userInterfaceIdiom == .pad, iPadChrome == .legacy {
@@ -459,7 +462,13 @@ struct SearchView: View {
                 .textInputAutocapitalization(.never)
                 #endif
                 .autocorrectionDisabled()
-                .onSubmit { searchFocused = false }
+                .onSubmit {
+                    // The inline field is a plain TextField, so its submit
+                    // may not reach the .search handler above; recording is
+                    // idempotent if both fire.
+                    searchHistory.record(searchText)
+                    searchFocused = false
+                }
                 .accessibilityLabel("搜索歌曲、歌手、专辑、歌单")
             if !searchText.isEmpty {
                 Button {
@@ -537,6 +546,9 @@ struct SearchView: View {
                         .id(aggregating ? session.scope.title : "")
                         .contentCrossfade(on: session.scope)
                 } else {
+                    if !searchHistory.terms.isEmpty {
+                        searchHistorySection
+                    }
                     let chartProviders = mode.browsingProviders.isEmpty
                         ? [MusicProviderContext.shared.current]
                         : mode.browsingProviders
@@ -586,8 +598,76 @@ struct SearchView: View {
     /// session can otherwise keep its own text and swallow the chip tap.
     private func applyKeyword(_ keyword: String) {
         searchFocused = false
+        searchHistory.record(keyword)
         searchText = keyword
         session.setQuery(keyword)
+    }
+
+    /// Recent terms above the toplists while the query is empty. Chips
+    /// mirror `keywordChips`: bordered buttons in a horizontal scroller,
+    /// with an inline xmark (plus a context menu) to drop a single term.
+    private var searchHistorySection: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            HStack {
+                Text("搜索记录")
+                    .font(Theme.Typography.body.weight(.semibold))
+                Spacer()
+                Button("清空") { confirmingClearHistory = true }
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            ScenePreservingScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(searchHistory.terms, id: \.self) { term in
+                        historyChip(term)
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: searchHistory.terms)
+        .confirmationDialog("清空全部搜索记录？", isPresented: $confirmingClearHistory,
+                            titleVisibility: .visible) {
+            Button("清空", role: .destructive) { searchHistory.clear() }
+            Button("取消", role: .cancel) {}
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("searchHistorySection")
+    }
+
+    private func historyChip(_ term: String) -> some View {
+        // The hidden xmark reserves room inside the bordered button; the
+        // visible delete button overlays it so the two taps stay separate
+        // while the chip keeps the exact hot-search chip styling.
+        Button { applyKeyword(term) } label: {
+            HStack(spacing: Theme.Spacing.small) {
+                Text(term)
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .hidden()
+            }
+            .frame(minWidth: 52)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel(term)
+        .overlay(alignment: .trailing) {
+            Button { searchHistory.remove(term) } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 2)
+            .accessibilityLabel("删除搜索记录 \(term)")
+        }
+        .contextMenu {
+            Button(role: .destructive) { searchHistory.remove(term) } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
     }
 
     private var scopePicker: some View {
