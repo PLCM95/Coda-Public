@@ -502,6 +502,8 @@ struct AccountDetailsView: View {
     @State private var statisticsRevision = 0
     @State private var week = true
     @State private var records: [PlayRecordItem] = []
+    @State private var weekRecords: [PlayRecordItem] = []
+    @State private var allRecords: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
     @State private var recordError: String?
 
@@ -576,7 +578,7 @@ struct AccountDetailsView: View {
             // Playback reports invalidate statistics even inside their normal cache lifetime.
             statisticsRevision += 1
         }
-        .panelRefresh(key: "account:\(week):\(account.libraryRevision):\(statisticsRevision):\(listeningLog.events.count)") { force in
+        .panelRefresh(key: "account:\(account.libraryRevision):\(statisticsRevision):\(listeningLog.events.count)") { force in
             if displayedAccount != MusicProviderContext.shared.authenticationKey {
                 displayedAccount = MusicProviderContext.shared.authenticationKey
                 records = []
@@ -740,12 +742,19 @@ struct AccountDetailsView: View {
         }
         .pickerStyle(.segmented)
         .frame(width: 180)
+        .onChange(of: week) { _, isWeek in
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                records = isWeek ? weekRecords : allRecords
+            }
+        }
     }
 
     /// Fades between periods and between the spinner and the loaded ranking.
     private var rankingSongs: some View {
         rankingSongsContent
-            .contentCrossfade(on: "\(week)|\(isLoadingRecords)|\(recordError != nil)|\(records.isEmpty)")
+            .contentCrossfade(on: "\(isLoadingRecords)|\(recordError != nil)|\(records.isEmpty)")
     }
 
     @ViewBuilder
@@ -775,7 +784,12 @@ struct AccountDetailsView: View {
         // Local ranking from the listening log; no account or platform support needed.
         isLoadingRecords = !listeningLog.isLoaded
         await listeningLog.load()
-        records = listeningLog.playRanking(week: week)
+        // Precompute both periods once; switching the segmented control then
+        // only swaps a cached array, so its animation never waits on the
+        // ranking computation or a full list rebuild under animation.
+        weekRecords = listeningLog.playRanking(week: true)
+        allRecords = listeningLog.playRanking(week: false)
+        records = week ? weekRecords : allRecords
         recordError = nil
         isLoadingRecords = false
     }
