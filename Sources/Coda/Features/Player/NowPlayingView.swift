@@ -17,6 +17,19 @@ private enum PortraitPageMotion {
     static func smooth(duration: Double) -> Animation {
         .smooth(duration: duration)
     }
+
+    /// The mini header is the one exception to the shared clock: on
+    /// lyrics -> artwork it must vanish fast (Apple fades it out well
+    /// before the cover finishes expanding), otherwise the title and
+    /// buttons fly across the lyrics for the whole switch. Coming back
+    /// it fades in slightly late so it does not overlap the artwork's
+    /// own title block.
+    static func headerSwitch(showsArtwork: Bool, reduced: Bool) -> Animation? {
+        guard !reduced else { return nil }
+        return showsArtwork
+            ? .easeOut(duration: 0.15)
+            : .smooth(duration: 0.30).delay(0.06)
+    }
 }
 
 /// Restarts the portrait lyrics entrance whenever any input to its reveal
@@ -498,9 +511,11 @@ struct NowPlayingView: View {
             // its native text hosts during the transition stalls the first frames.
             VStack(spacing: isNarrow ? Theme.Spacing.small : Theme.Spacing.component) {
                 singleColumnTrackHeader(width: contentWidth)
-                .offset(y: showsArtwork && !reducePlayerMotion ? 40 : 0)
+                // Drift up, never down across the lyrics, while fading.
+                .offset(y: showsArtwork && !reducePlayerMotion ? -8 : 0)
                 .opacity(showsArtwork ? 0 : 1)
-                .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion),
+                .animation(PortraitPageMotion.headerSwitch(showsArtwork: showsArtwork,
+                                                           reduced: reducePlayerMotion),
                            value: showsArtwork)
 
                 // Pages crossfade only while the panel is on screen; a page
