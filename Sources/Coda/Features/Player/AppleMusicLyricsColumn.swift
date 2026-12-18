@@ -63,7 +63,29 @@ struct AppleMusicLyricsColumn: View {
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
     @State private var activeIndex: Int?
     @State private var displayedActiveIndices: Set<Int> = []
-    @State private var isUserScrolling = false
+
+    /// The column's single decision point. Every scroll decision is made by
+    /// `handle(_:proxy:height:)` arbitrating on this mode; no other code
+    /// path may scroll, settle or reveal:
+    /// - `hidden`: behind the artwork / another panel / player closed.
+    ///   Bookkeeping and silent pre-centring only; never reports prepared,
+    ///   so a stale position can never be revealed on return.
+    /// - `entering`: presented but not yet confirmed centred. The column
+    ///   hides itself until the settle confirms the current line is on the
+    ///   anchor (or a short fallback deadline passes), then reveals once —
+    ///   no dim, off-centre interval.
+    /// - `following`: centred and tracking playback line changes.
+    /// - `browsing`: the person is dragging (plus the 3s hold after). All
+    ///   follow/settle/seek resyncs stand down until the hold expires or a
+    ///   line is tapped, matching Apple Music.
+    private enum Mode: Equatable {
+        case hidden, entering, following, browsing
+    }
+    @State private var mode: Mode = .hidden
+    private var isUserScrolling: Bool { mode == .browsing }
+    /// Distinguishes successive entries so an earlier entry's reveal
+    /// fallback cannot reveal a later one early.
+    @State private var entryGeneration = 0
     @State private var scrollGeometry = LyricScrollGeometry()
     #if os(macOS)
     @State private var movement: DesktopLyricScrollTransition?
@@ -74,12 +96,14 @@ struct AppleMusicLyricsColumn: View {
     /// Bumped whenever an anchor settle is superseded (leaving the page,
     /// manual scrolling, a newer trigger) so its deferred passes stand down.
     @State private var anchorSettleGeneration = 0
-    /// Entry-sync completion waiting for the settle to confirm the current
-    /// line is actually centred. Reporting prepared right after the first
+    /// Entry completion waiting for the settle to confirm the current line
+    /// is actually centred. Reporting prepared right after the first
     /// `scrollTo` revealed lyrics that had landed rows short of the anchor
     /// (all dim, no highlight) until the next line change jumped them into
     /// place. Kept across superseding settles (overlay-height changes
-    /// restart the passes mid-entry) so the report is not lost.
+    /// restart the passes mid-entry) so the report is not lost. Every exit
+    /// from `entering` disposes of it explicitly: fired on reveal, browsing
+    /// takeover or tap; dropped on leaving — never left as an orphan.
     @State private var pendingPrepared: (() -> Void)?
 
     /// Current line sits at about 57% of the *visible* lyrics region
@@ -158,22 +182,14 @@ struct AppleMusicLyricsColumn: View {
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
                             AppleMusicLyricRow(
                                 line: line,
-                                isActive: (isPresented ? cursor.activeIndices : displayedActiveIndices).contains(index),
+                                isActive: (mode == .hidden ? displayedActiveIndices : cursor.activeIndices).contains(index),
                                 distance: index - (activeIndex ?? 0),
                                 isBrowsing: isUserScrolling,
                                 isSeekTarget: seekFeedback?.index == index,
                                 fontSize: fontSize,
                                 viewportHeight: viewport.size.height
                             ) {
-                                // A tap takes ownership of the position; an
-                                // entry settle must not correct after it.
-                                cancelAnchorSettle(clearGrace: true)
-                                seekFeedback = LyricSeekFeedback(
-                                    index: index, revision: cursor.seekRevision &+ 1
-                                )
-                                player.seek(to: line.time - player.lyricsTimeOffset)
-                                isUserScrolling = false
-                                follow(index, proxy: proxy, height: viewport.size.height, animated: true, isManualSeek: true)
+                                handle(.rowTapped(index), proxy: proxy, height: viewport.size.height)
                             }
                             // Rows only re-render when their own visual inputs
                             // change; a line change touches a handful of rows.
@@ -193,42 +209,12 @@ struct AppleMusicLyricsColumn: View {
                             } action: { frame in
                                 let previous = scrollGeometry.measured[index]
                                 scrollGeometry.measured[index] = frame
-                                // The followed row's real height (or a shift
-                                // from rows mounting above it) can arrive
-                                // after the settle passes stood down, moving
-                                // it off the anchor with nothing left to
-                                // correct it. Within the grace window after
-                                // an entry/lyrics/layout trigger, re-check
-                                // once the new geometry is in. While a
-                                // settle is running its passes already poll
-                                // this frame, and manual browsing, a tap
-                                // seek or a running wave all own the
-                                // position instead.
-                                guard isPresented, !isUserScrolling, seekFeedback == nil,
-                                      movement == nil, !scrollGeometry.anchorSettleActive,
-                                      Date() < scrollGeometry.anchorGraceUntil,
-                                      index == scrollGeometry.followedIndex,
-                                      previous == nil
-                                        || abs(previous!.height - frame.height) > 1
-                                        || abs(previous!.minY - frame.minY) > 2
-                                else { return }
-                                let fallbackHeight = viewport.size.height
-                                DispatchQueue.main.async {
-                                    guard isPresented, !isUserScrolling, seekFeedback == nil,
-                                          movement == nil, !scrollGeometry.anchorSettleActive,
-                                          Date() < scrollGeometry.anchorGraceUntil,
-                                          scrollGeometry.followedIndex == index,
-                                          let frame = scrollGeometry.frames[index],
-                                          let offset = scrollGeometry.offset
-                                    else { return }
-                                    let liveHeight = currentViewportHeight > 0
-                                        ? currentViewportHeight : fallbackHeight
-                                    guard abs(frame.minY + frame.height / 2 + offset
-                                              - anchorY(height: liveHeight)) > 2 else { return }
-                                    follow(cursor.activeIndex, proxy: proxy,
-                                           height: liveHeight, animated: false)
-                                    startAnchorSettle(proxy: proxy, height: liveHeight,
-                                                      requirePresented: true, extendGrace: false)
+                                let changed = previous == nil
+                                    || abs(previous!.height - frame.height) > 1
+                                    || abs(previous!.minY - frame.minY) > 2
+                                if changed {
+                                    handle(.followedRowRemeasured(index),
+                                           proxy: proxy, height: viewport.size.height)
                                 }
                             }
                             // A retained row can reappear with an unchanged
@@ -275,6 +261,11 @@ struct AppleMusicLyricsColumn: View {
                 // buttons from receiving taps outside the visible column.
                 .contentShape(Rectangle())
                 .clipped()
+                // Reveal only once centred (see `Mode.entering`). The
+                // portrait entrance gate fades on top of this; panel
+                // switches, rotation and track-change remounts, which have
+                // no parent gate, are covered by this one.
+                .opacity(mode == .entering ? 0 : 1)
                 .accessibilityIdentifier("syncedLyricsScroll")
                 .mask {
                     lyricsViewportMask(height: viewport.size.height)
@@ -287,6 +278,20 @@ struct AppleMusicLyricsColumn: View {
                     // A revised lazy height can end the native scroll short of
                     // the destination; never leave rows displaced afterwards.
                     guard let current = movement else { return }
+                    if current.isFrozen {
+                        // Browsing froze the wave mid-flight; its offsets
+                        // decay by time, but a finger held still produces no
+                        // scroll frames to re-render them. Tick the observed
+                        // offset so the decay is drawn, then clear at zero.
+                        let ticks = Int(current.duration / 0.016) + 2
+                        for _ in 0..<ticks {
+                            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                            guard movement?.id == current.id else { return }
+                            scrollGeometry.movingOffset = scrollGeometry.offset
+                        }
+                        if movement?.id == current.id { movement = nil }
+                        return
+                    }
                     do { try await Task.sleep(for: .seconds(current.duration + 0.4)) } catch { return }
                     if movement?.id == current.id { movement = nil }
                     #endif
@@ -296,7 +301,7 @@ struct AppleMusicLyricsColumn: View {
                     #if os(iOS)
                     if let movement {
                         scrollGeometry.movingOffset = offset
-                        if let offset, movement.hasArrived(at: offset) {
+                        if let offset, !movement.isFrozen, movement.hasArrived(at: offset) {
                             self.movement = nil
                         }
                     }
@@ -324,149 +329,38 @@ struct AppleMusicLyricsColumn: View {
                     guard seekFeedback?.id == feedback.id else { return }
                     seekFeedback = nil
                 }
-                .onChange(of: viewport.size) { size in
-                    currentViewportHeight = size.height
-                }
-                .onChange(of: isUserScrolling) { browsing in
-                    if browsing {
-                        // Manual scrolling owns the position from here;
-                        // no settle pass may pull it back.
-                        cancelAnchorSettle(clearGrace: true)
-                        seekFeedback = nil
-                        movement = nil
-                    }
-                }
-                .onDisappear {
-                    cancelAnchorSettle(clearGrace: true)
-                    pendingPrepared = nil
-                    seekFeedback = nil
-                    movement = nil
-                }
-                .onChange(of: bottomOverlayHeight) { _ in
-                    // The controls' measured height can land after the
-                    // entry sync (it starts from an estimate), shifting
-                    // anchorY with no viewport resize to notice it.
-                    guard isPresented, !isUserScrolling, seekFeedback == nil else { return }
-                    follow(cursor.activeIndex, proxy: proxy,
-                           height: viewport.size.height, animated: false)
-                    startAnchorSettle(proxy: proxy, height: viewport.size.height,
-                                      requirePresented: true)
-                }
-                .onChange(of: dynamicTypeSize) { _ in
-                    // Annotation rows re-typeset taller/shorter; verify
-                    // the anchor once the new heights are measured.
-                    guard isPresented, !isUserScrolling, seekFeedback == nil else { return }
-                    startAnchorSettle(proxy: proxy, height: viewport.size.height,
-                                      requirePresented: true, correctionDelay: 0.1)
-                }
-                .onChange(of: isPresented) { visible in
-                    if visible {
-                        // Always re-centre on entry, even when the same line is
-                        // still playing: the scroll offset may be stale (manual
-                        // browsing before leaving, a lazy-stack estimate that
-                        // landed short), and no line change may come for a while.
-                        // Report prepared from here too, not only on fresh
-                        // mount: the column stays alive across artwork
-                        // toggles, and the marker is cleared on leaving, so
-                        // every return re-centres before the entrance reveals
-                        // the lyrics. The report itself waits for the settle
-                        // to confirm centring (see `pendingPrepared`).
-                        syncToCurrentLineOnEntry(proxy: proxy, height: viewport.size.height,
-                                                 requirePresented: true) {
-                            #if os(iOS)
-                            onInitialFocusPrepared?()
-                            #endif
-                        }
-                    } else {
-                        cancelAnchorSettle(clearGrace: true)
-                        pendingPrepared = nil
-                        seekFeedback = nil
-                        movement = nil
-                    }
-                }
                 .onChange(of: cursor.activeIndices) { indices in
-                    if isPresented {
+                    if mode != .hidden {
                         displayedActiveIndices = indices
                     }
                 }
                 .onChange(of: reduceMotion) { reduced in
                     if reduced { movement = nil }
                 }
-                .onAppear {
-                    // A panel switch unmounts this column, so returning here is
-                    // a fresh mount at the top of the list: restore the current
-                    // line's position instead of waiting for the next line.
-                    syncToCurrentLineOnEntry(proxy: proxy, height: viewport.size.height,
-                                             requirePresented: false) {
-                        #if os(iOS)
-                        onInitialFocusPrepared?()
-                        #endif
-                    }
+                .onAppear { handle(.appeared, proxy: proxy, height: viewport.size.height) }
+                .onDisappear { handle(.disappeared, proxy: proxy, height: viewport.size.height) }
+                .onChange(of: isPresented) { visible in
+                    handle(.presentedChanged(visible), proxy: proxy, height: viewport.size.height)
                 }
                 .onChange(of: cursor.activeIndex) { index in
-                    guard isPresented else { return }
-                    // A seek publishes its new line together with a revision:
-                    // restore the position instead of animating across the song.
-                    let seeked = scrollGeometry.handledRevision.map { $0 != cursor.seekRevision } ?? false
-                    scrollGeometry.handledRevision = cursor.seekRevision
-                    // The tap already requested its scroll. Do not restart
-                    // that animation when the playback cursor catches up.
-                    if let feedback = seekFeedback {
-                        if index == feedback.index { return }
-                        seekFeedback = nil
-                    }
-                    if seeked {
-                        follow(index, proxy: proxy, height: viewport.size.height, animated: false)
-                        // A far seek lands on estimated row heights;
-                        // verify the anchor once the target is measured.
-                        if !isUserScrolling {
-                            startAnchorSettle(proxy: proxy, height: viewport.size.height,
-                                              requirePresented: true, correctionDelay: 0.25,
-                                              extendGrace: false)
-                        }
-                    } else if isUserScrolling {
-                        activeIndex = index
-                        scrollGeometry.followedIndex = index
-                    } else if index != scrollGeometry.followedIndex {
-                        follow(index, proxy: proxy, height: viewport.size.height, animated: !blurGate.suppressed)
-                    }
+                    handle(.lineChanged(index), proxy: proxy, height: viewport.size.height)
                 }
                 .onChange(of: cursor.seekRevision) { _ in
-                    scrollGeometry.handledRevision = cursor.seekRevision
-                    if let feedback = seekFeedback,
-                       feedback.revision == cursor.seekRevision || feedback.index == cursor.activeIndex { return }
-                    // Resyncs after playback starts keep the same line. Do not
-                    // cut its running scroll or pull a browsing reader back.
-                    if cursor.activeIndex == scrollGeometry.followedIndex,
-                       isUserScrolling || movement != nil { return }
-                    seekFeedback = nil
-                    follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
-                    if isPresented, !isUserScrolling {
-                        startAnchorSettle(proxy: proxy, height: viewport.size.height,
-                                          requirePresented: true, correctionDelay: 0.25,
-                                          extendGrace: false)
-                    }
+                    handle(.seekRevisionChanged, proxy: proxy, height: viewport.size.height)
                 }
                 .onChange(of: lyrics) { _ in
-                    // Lyrics arriving (or being replaced by a better
-                    // source/translation) after entry: every row height
-                    // is an estimate again, so one scrollTo lands short
-                    // and nothing corrected it until the next line. Run
-                    // the settle passes against the new geometry. While
-                    // browsing or behind the artwork, leave the position
-                    // alone — the browsing resume / next entry syncs it.
-                    seekFeedback = nil
-                    if isUserScrolling {
-                        activeIndex = cursor.activeIndex
-                        scrollGeometry.followedIndex = cursor.activeIndex
-                    } else if isPresented {
-                        follow(cursor.activeIndex, proxy: proxy,
-                               height: viewport.size.height, animated: false)
-                        startAnchorSettle(proxy: proxy, height: viewport.size.height,
-                                          requirePresented: true)
-                    }
+                    handle(.lyricsChanged, proxy: proxy, height: viewport.size.height)
+                }
+                .onChange(of: bottomOverlayHeight) { _ in
+                    handle(.overlayChanged, proxy: proxy, height: viewport.size.height)
+                }
+                .onChange(of: dynamicTypeSize) { _ in
+                    handle(.dynamicTypeChanged, proxy: proxy, height: viewport.size.height)
                 }
                 #if os(macOS)
+                .onChange(of: viewport.size) { size in
+                    handle(.viewportChanged(size), proxy: proxy, height: size.height)
+                }
                 .task(id: viewport.size) {
                     // Live resize can deliver a new size each frame. Only the
                     // final layout needs to restore the current lyric's anchor.
@@ -475,33 +369,27 @@ struct AppleMusicLyricsColumn: View {
                     } catch {
                         return
                     }
-                    guard !Task.isCancelled, !isUserScrolling else { return }
-                    follow(activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                    guard !Task.isCancelled else { return }
+                    handle(.viewportSettled, proxy: proxy, height: viewport.size.height)
                 }
                 #else
                 .onChange(of: viewport.size) { size in
-                    // Entry transitions resize the column over several
-                    // frames; each change restarts the settle, so it can
-                    // only confirm once the height has stopped moving.
-                    // Follow the cursor's line, not the possibly stale
-                    // `activeIndex` state.
-                    guard isPresented, !isUserScrolling, seekFeedback == nil else { return }
-                    DispatchQueue.main.async {
-                        guard isPresented, !isUserScrolling, seekFeedback == nil else { return }
-                        follow(cursor.activeIndex, proxy: proxy, height: size.height, animated: false)
-                        startAnchorSettle(proxy: proxy, height: size.height,
-                                          requirePresented: true)
-                    }
+                    handle(.viewportChanged(size), proxy: proxy, height: size.height)
                 }
                 #endif
-                .lyricsScrollTracking(isUserScrolling: $isUserScrolling) {
-                    guard isPresented else { return }
-                    follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: true, isBrowsingReturn: true)
-                    // The animated return can land short on estimated
-                    // heights; verify after it finishes instead of
-                    // leaving the line off-anchor until the next change.
-                    startAnchorSettle(proxy: proxy, height: viewport.size.height,
-                                      requirePresented: true, correctionDelay: 0.45)
+                .lyricsScrollTracking(isUserScrolling: Binding(
+                    get: { mode == .browsing },
+                    set: { browsing in
+                        // Only the start of a manual scroll is taken from
+                        // the tracker. Clearing is owned by the resume
+                        // callback / entry / tap events, so the mode can
+                        // never be cleared without its scroll decision.
+                        if browsing {
+                            handle(.browsingBegan, proxy: proxy, height: viewport.size.height)
+                        }
+                    }
+                )) {
+                    handle(.browsingEnded, proxy: proxy, height: viewport.size.height)
                 }
             }
         }
@@ -524,27 +412,260 @@ struct AppleMusicLyricsColumn: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: bottom)
     }
 
-    /// Centre the line the song is already on when the lyrics page becomes
-    /// visible (fresh mount after a panel switch, or artwork -> lyrics).
-    ///
-    /// The deferred follow is verified by `startAnchorSettle` until the
-    /// current row is measured and actually centred on the anchor; see
-    /// there for the failure modes (estimated row heights, late lyrics,
-    /// transition resizing, late overlay height) it covers.
-    private func syncToCurrentLineOnEntry(
-        proxy: ScrollViewProxy, height: CGFloat, requirePresented: Bool,
-        onPrepared: (() -> Void)? = nil
-    ) {
+    // MARK: - State machine
+
+    /// Every event that can move the column. `handle` is the only place
+    /// that arbitrates them against `mode`; view modifiers merely forward.
+    private enum Event {
+        case appeared
+        case disappeared
+        case presentedChanged(Bool)
+        case lineChanged(Int?)
+        case seekRevisionChanged
+        case lyricsChanged
+        case viewportChanged(CGSize)
+        case viewportSettled
+        case overlayChanged
+        case dynamicTypeChanged
+        case browsingBegan
+        case browsingEnded
+        case rowTapped(Int)
+        case followedRowRemeasured(Int)
+    }
+
+    private func handle(_ event: Event, proxy: ScrollViewProxy, height: CGFloat) {
+        switch event {
+        case .appeared:
+            // A fresh mount starts `hidden`. Re-appearing in place (same
+            // instance) keeps its mode and position instead of re-entering.
+            guard mode == .hidden else { return }
+            if isPresented {
+                enter(proxy: proxy, height: height)
+            } else {
+                centreSilently(proxy: proxy, height: height)
+            }
+
+        case .disappeared:
+            leave()
+
+        case .presentedChanged(let visible):
+            if visible {
+                enter(proxy: proxy, height: height)
+            } else {
+                leave()
+            }
+
+        case .lineChanged(let index):
+            // A seek publishes its new line together with a revision:
+            // restore the position instead of animating across the song.
+            let seeked = scrollGeometry.handledRevision.map { $0 != cursor.seekRevision } ?? false
+            scrollGeometry.handledRevision = cursor.seekRevision
+            switch mode {
+            case .hidden, .browsing:
+                // Bookkeeping only. Behind the artwork the next entry
+                // re-centres; while browsing the reader owns the position
+                // and the resume (hold expiry or tap) returns to the line
+                // that is current then, however many lines passed.
+                activeIndex = index
+                scrollGeometry.followedIndex = index
+            case .entering:
+                if let feedback = seekFeedback {
+                    if index == feedback.index { return }
+                    seekFeedback = nil
+                }
+                // Invisible until centred: jump, never wave, and let the
+                // running settle retarget (a seek restarts it).
+                follow(index, proxy: proxy, height: height, animated: false)
+                if seeked {
+                    startAnchorSettle(proxy: proxy, height: height, correctionDelay: 0.1)
+                }
+            case .following:
+                // The tap already requested its scroll. Do not restart
+                // that animation when the playback cursor catches up.
+                if let feedback = seekFeedback {
+                    if index == feedback.index { return }
+                    seekFeedback = nil
+                }
+                if seeked {
+                    follow(index, proxy: proxy, height: height, animated: false)
+                    // A far seek lands on estimated row heights;
+                    // verify the anchor once the target is measured.
+                    startAnchorSettle(proxy: proxy, height: height,
+                                      correctionDelay: 0.25, extendGrace: false)
+                } else if index != scrollGeometry.followedIndex {
+                    follow(index, proxy: proxy, height: height, animated: !blurGate.suppressed)
+                }
+            }
+
+        case .seekRevisionChanged:
+            scrollGeometry.handledRevision = cursor.seekRevision
+            switch mode {
+            case .hidden, .browsing:
+                // Bookkeeping only: a resync/seek must not pull a hidden
+                // column's prepared state or a browsing reader anywhere.
+                return
+            case .entering, .following:
+                if let feedback = seekFeedback,
+                   feedback.revision == cursor.seekRevision || feedback.index == cursor.activeIndex { return }
+                // Resyncs after playback starts keep the same line. Do not
+                // cut its running scroll.
+                if mode == .following, cursor.activeIndex == scrollGeometry.followedIndex,
+                   movement != nil { return }
+                seekFeedback = nil
+                follow(cursor.activeIndex, proxy: proxy, height: height, animated: false)
+                startAnchorSettle(proxy: proxy, height: height,
+                                  correctionDelay: 0.25, extendGrace: false)
+            }
+
+        case .lyricsChanged:
+            // Lyrics arriving (or being replaced by a better
+            // source/translation): every row height is an estimate again,
+            // so one scrollTo lands short. Re-verify against the new
+            // geometry — silently while hidden, so the next entry confirms
+            // immediately; not at all while browsing.
+            seekFeedback = nil
+            switch mode {
+            case .hidden:
+                centreSilently(proxy: proxy, height: height)
+            case .browsing:
+                activeIndex = cursor.activeIndex
+                scrollGeometry.followedIndex = cursor.activeIndex
+            case .entering, .following:
+                follow(cursor.activeIndex, proxy: proxy, height: height, animated: false)
+                startAnchorSettle(proxy: proxy, height: height)
+            }
+
+        case .viewportChanged(let size):
+            currentViewportHeight = size.height
+            #if os(iOS)
+            // Entry transitions resize the column over several frames; each
+            // change restarts the settle, so it can only confirm once the
+            // height has stopped moving. Follow the cursor's line, not the
+            // possibly stale `activeIndex` state.
+            guard mode == .entering || mode == .following, seekFeedback == nil else { return }
+            DispatchQueue.main.async {
+                guard mode == .entering || mode == .following, seekFeedback == nil else { return }
+                follow(cursor.activeIndex, proxy: proxy, height: size.height, animated: false)
+                startAnchorSettle(proxy: proxy, height: size.height)
+            }
+            #endif
+
+        case .viewportSettled:
+            // macOS live-resize debounce landed (see the task in `body`).
+            guard mode == .following else { return }
+            follow(activeIndex, proxy: proxy, height: height, animated: false)
+
+        case .overlayChanged, .dynamicTypeChanged:
+            // The controls' measured height / annotation typesetting can
+            // land after the entry sync, shifting anchorY with no viewport
+            // resize to notice it.
+            guard mode == .entering || mode == .following, seekFeedback == nil else { return }
+            if case .overlayChanged = event {
+                follow(cursor.activeIndex, proxy: proxy, height: height, animated: false)
+                startAnchorSettle(proxy: proxy, height: height)
+            } else {
+                startAnchorSettle(proxy: proxy, height: height, correctionDelay: 0.1)
+            }
+
+        case .browsingBegan:
+            guard mode == .entering || mode == .following else { return }
+            // Taking over mid-entry reveals at once: the reader asked for
+            // the lyrics, and the prepared report is fired, not orphaned.
+            revealIfEntering()
+            mode = .browsing
+            // Manual scrolling owns the position from here; no settle pass
+            // may pull it back.
+            cancelAnchorSettle(clearGrace: true)
+            seekFeedback = nil
+            #if os(macOS)
+            // A started desktop transition decays by time and does not
+            // fight the drag; an unstarted one would still issue its
+            // scrollTo, so drop only that.
+            if movement?.startedAt == nil { movement = nil }
+            #else
+            // Freeze the wave instead of clearing it: clearing snapped
+            // every displaced row back at once (the drag-start jump /
+            // double-line ghost). Frozen offsets decay to zero smoothly.
+            if let movement, !movement.isFrozen {
+                self.movement = movement.frozen(at: scrollGeometry.offset)
+            }
+            #endif
+
+        case .browsingEnded:
+            // The 3s hold expired. Return to the current line animated,
+            // then verify with animated corrections — the old unanimated
+            // settle correction was the visible jump after the return.
+            guard mode == .browsing else { return }
+            mode = .following
+            follow(cursor.activeIndex, proxy: proxy, height: height,
+                   animated: true, isBrowsingReturn: true)
+            startAnchorSettle(proxy: proxy, height: height,
+                              correctionDelay: 0.45, animatedCorrection: true)
+
+        case .rowTapped(let index):
+            guard mode != .hidden, lyrics.lines.indices.contains(index) else { return }
+            // A tap takes ownership of the position and resumes following;
+            // an entry settle must not correct after it.
+            revealIfEntering()
+            mode = .following
+            cancelAnchorSettle(clearGrace: true)
+            seekFeedback = LyricSeekFeedback(
+                index: index, revision: cursor.seekRevision &+ 1
+            )
+            player.seek(to: lyrics.lines[index].time - player.lyricsTimeOffset)
+            follow(index, proxy: proxy, height: height, animated: true, isManualSeek: true)
+
+        case .followedRowRemeasured(let index):
+            // The followed row's real height (or a shift from rows mounting
+            // above it) can arrive after the settle passes stood down,
+            // moving it off the anchor with nothing left to correct it.
+            // Within the grace window after an entry/lyrics/layout trigger,
+            // re-check once the new geometry is in. Browsing, a tap seek
+            // or a running wave own the position instead.
+            guard mode == .entering || mode == .following, seekFeedback == nil,
+                  movement == nil, !scrollGeometry.anchorSettleActive,
+                  Date() < scrollGeometry.anchorGraceUntil,
+                  index == scrollGeometry.followedIndex
+            else { return }
+            DispatchQueue.main.async {
+                guard mode == .entering || mode == .following, seekFeedback == nil,
+                      movement == nil, !scrollGeometry.anchorSettleActive,
+                      Date() < scrollGeometry.anchorGraceUntil,
+                      scrollGeometry.followedIndex == index,
+                      let frame = scrollGeometry.frames[index],
+                      let offset = scrollGeometry.offset
+                else { return }
+                let liveHeight = currentViewportHeight > 0 ? currentViewportHeight : height
+                guard abs(frame.minY + frame.height / 2 + offset
+                          - anchorY(height: liveHeight)) > 2 else { return }
+                follow(cursor.activeIndex, proxy: proxy, height: liveHeight, animated: false)
+                startAnchorSettle(proxy: proxy, height: liveHeight, extendGrace: false)
+            }
+        }
+    }
+
+    /// Presented entry: centre the current line, reveal only once the
+    /// settle confirms it is on the anchor. Always re-centres, even when
+    /// the same line is still playing: the scroll offset may be stale
+    /// (manual browsing before leaving, a lazy-stack estimate that landed
+    /// short), and no line change may come for a while.
+    private func enter(proxy: ScrollViewProxy, height: CGFloat) {
+        mode = .entering
+        entryGeneration &+= 1
+        let entry = entryGeneration
         cancelAnchorSettle()
         let generation = anchorSettleGeneration
-        pendingPrepared = onPrepared
+        #if os(iOS)
+        pendingPrepared = onInitialFocusPrepared
+        #else
+        pendingPrepared = nil
+        #endif
         seekFeedback = nil
         movement = nil
         // Entry is an explicit request to see the current line; a browsing
         // hold left over from before leaving must not block the sync. The
-        // tracking modifier's pending resume sees the cleared flag and
-        // stands down instead of scrolling a second time.
-        isUserScrolling = false
+        // tracking modifier's pending resume sees the mode has moved on
+        // and stands down instead of scrolling a second time.
         displayedActiveIndices = cursor.activeIndices
         activeIndex = cursor.activeIndex
         scrollGeometry.followedIndex = cursor.activeIndex
@@ -553,17 +674,72 @@ struct AppleMusicLyricsColumn: View {
         // Defer one tick so the scroll view has laid out (and frame 1 of the
         // artwork shrink animation stays free of synchronous list layout).
         DispatchQueue.main.async {
-            guard generation == anchorSettleGeneration else { return }
-            if requirePresented, !isPresented { return }
+            guard generation == anchorSettleGeneration, mode == .entering else { return }
             // Read the target now, not at entry: lyrics/cursor may only
             // have caught up during the deferred tick.
             follow(cursor.activeIndex, proxy: proxy, height: height, animated: false)
-            // `pendingPrepared` fires from the settle once the row is
-            // confirmed centred (or the passes run out); the entrance's
-            // unprepared deadline remains the fallback reveal.
-            startAnchorSettle(proxy: proxy, height: height,
-                              requirePresented: requirePresented)
+            // Reveal fires from the settle once the row is confirmed
+            // centred (or the passes run out).
+            startAnchorSettle(proxy: proxy, height: height)
         }
+        // Fallback reveal, matching the portrait entrance's unprepared
+        // deadline: never hold the lyrics blank past it, even if centring
+        // could not be confirmed (late geometry, empty column). The settle
+        // keeps correcting afterwards in `following`.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard entry == entryGeneration else { return }
+            revealIfEntering()
+        }
+    }
+
+    /// Hidden pre-centring (behind the artwork, preload, track-change
+    /// remount, late lyrics): position the current line so the next entry
+    /// confirms immediately, but never report prepared and never reveal —
+    /// the marker must not survive leaving, or the return would reveal a
+    /// stale position.
+    private func centreSilently(proxy: ScrollViewProxy, height: CGFloat) {
+        mode = .hidden
+        cancelAnchorSettle()
+        let generation = anchorSettleGeneration
+        pendingPrepared = nil
+        seekFeedback = nil
+        movement = nil
+        displayedActiveIndices = cursor.activeIndices
+        activeIndex = cursor.activeIndex
+        scrollGeometry.followedIndex = cursor.activeIndex
+        scrollGeometry.handledRevision = cursor.seekRevision
+        if height > 0 { currentViewportHeight = height }
+        DispatchQueue.main.async {
+            guard generation == anchorSettleGeneration, mode == .hidden else { return }
+            follow(cursor.activeIndex, proxy: proxy, height: height, animated: false)
+            startAnchorSettle(proxy: proxy, height: height, silent: true)
+        }
+    }
+
+    /// Leaving the lyrics (artwork, another panel, player closed, column
+    /// unmounted) invalidates entry state outright: the next return is a
+    /// fresh `entering`, however it happens.
+    private func leave() {
+        mode = .hidden
+        entryGeneration &+= 1
+        cancelAnchorSettle(clearGrace: true)
+        pendingPrepared = nil
+        seekFeedback = nil
+        movement = nil
+    }
+
+    /// The one exit from `entering` to visible: fires the prepared report
+    /// exactly once. Callers that take over (browsing, tap) reveal first,
+    /// then set their own mode.
+    private func revealIfEntering() {
+        guard mode == .entering else {
+            pendingPrepared = nil
+            return
+        }
+        mode = .following
+        let prepared = pendingPrepared
+        pendingPrepared = nil
+        prepared?()
     }
 
     /// Verify-and-correct passes that land the current row's centre on
@@ -571,9 +747,9 @@ struct AppleMusicLyricsColumn: View {
     /// only estimates unmounted row heights, lyrics may arrive or be
     /// replaced after entry, the entry transition keeps resizing the
     /// column, and the controls' overlay height lands late — each shifts
-    /// the landing spot after the first jump. Every such trigger (entry,
-    /// lyrics change, viewport/overlay/dynamic-type change, browsing
-    /// return, seek, followed-row re-measure) (re)starts these passes.
+    /// the landing spot after the first jump. The state machine (re)starts
+    /// these passes for each such trigger, and only in modes that own the
+    /// position (`entering`/`following`, or `silent` hidden pre-centring).
     ///
     /// Standing down requires two consecutive centred checks with the
     /// same viewport/overlay geometry, at least 0.5s in, so a centred
@@ -581,12 +757,12 @@ struct AppleMusicLyricsColumn: View {
     /// cannot end the settle early. A line change during the window does
     /// not kill the settle (that left fast first lines off-anchor): it
     /// retargets, and corrections wait out the line-change wave, so
-    /// normal following is never cut. Manual scrolling, a tap seek,
-    /// leaving the page or a newer trigger supersede the passes via the
-    /// generation guard.
+    /// normal following is never cut. Browsing, a tap seek, leaving or a
+    /// newer trigger supersede the passes via the generation guard.
     private func startAnchorSettle(
-        proxy: ScrollViewProxy, height: CGFloat, requirePresented: Bool,
-        correctionDelay: TimeInterval = 0, extendGrace: Bool = true
+        proxy: ScrollViewProxy, height: CGFloat, silent: Bool = false,
+        correctionDelay: TimeInterval = 0, extendGrace: Bool = true,
+        animatedCorrection: Bool = false
     ) {
         anchorSettleGeneration &+= 1
         scrollGeometry.anchorSettleActive = true
@@ -595,10 +771,11 @@ struct AppleMusicLyricsColumn: View {
         }
         settleAnchor(
             generation: anchorSettleGeneration, target: cursor.activeIndex,
-            proxy: proxy, height: height, requirePresented: requirePresented,
+            proxy: proxy, height: height, silent: silent,
             delays: [0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.60, 0.80],
             elapsed: 0, confirmedPasses: 0, stableHeight: nil, stableOverlay: nil,
-            correctionNotBefore: correctionDelay, extensionsRemaining: 2
+            correctionNotBefore: correctionDelay, extensionsRemaining: 2,
+            animatedCorrection: animatedCorrection
         )
     }
 
@@ -608,19 +785,16 @@ struct AppleMusicLyricsColumn: View {
         if clearGrace { scrollGeometry.anchorGraceUntil = .distantPast }
     }
 
-    private func firePendingPrepared() {
-        guard let pendingPrepared else { return }
-        self.pendingPrepared = nil
-        pendingPrepared()
-    }
-
     /// Correct an off-anchor landing by the measured error. Repeating the
     /// identical `scrollTo` is a no-op once the lazy stack believes its
     /// estimated destination is already reached — the row can sit rows
     /// short of the anchor for seconds. Shifting the anchor unit point by
     /// error/free forces a genuinely different destination each pass, so
     /// the passes converge on the measured centre instead.
-    private func correctAnchor(index: Int, error: CGFloat, proxy: ScrollViewProxy, height: CGFloat) {
+    private func correctAnchor(
+        index: Int, error: CGFloat, proxy: ScrollViewProxy, height: CGFloat,
+        animated: Bool = false
+    ) {
         guard lyrics.lines.indices.contains(index) else { return }
         let row = scrollGeometry.measured[index]?.height ?? 60
         let free = height + overscan - row
@@ -628,7 +802,11 @@ struct AppleMusicLyricsColumn: View {
         let base = scrollAnchor(for: index, height: height)
         let anchor = UnitPoint(x: 0.5, y: min(max(base.y - error / free, 0), 1))
         var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
+        if animated && !reduceMotion {
+            transaction.animation = .easeInOut(duration: 0.3)
+        } else {
+            transaction.disablesAnimations = true
+        }
         withTransaction(transaction) {
             proxy.scrollTo(lyrics.lines[index].id, anchor: anchor)
         }
@@ -636,9 +814,10 @@ struct AppleMusicLyricsColumn: View {
 
     private func settleAnchor(
         generation: Int, target: Int?, proxy: ScrollViewProxy, height: CGFloat,
-        requirePresented: Bool, delays: [TimeInterval], elapsed: TimeInterval,
+        silent: Bool, delays: [TimeInterval], elapsed: TimeInterval,
         confirmedPasses: Int, stableHeight: CGFloat?, stableOverlay: CGFloat?,
-        correctionNotBefore: TimeInterval, extensionsRemaining: Int
+        correctionNotBefore: TimeInterval, extensionsRemaining: Int,
+        animatedCorrection: Bool
     ) {
         guard let delay = delays.first else {
             // Still unconfirmed (target row never measured, geometry kept
@@ -647,29 +826,33 @@ struct AppleMusicLyricsColumn: View {
             if extensionsRemaining > 0 {
                 settleAnchor(
                     generation: generation, target: target, proxy: proxy,
-                    height: height, requirePresented: requirePresented,
+                    height: height, silent: silent,
                     delays: [0.6, 1.0], elapsed: elapsed,
                     confirmedPasses: confirmedPasses, stableHeight: stableHeight,
                     stableOverlay: stableOverlay,
                     correctionNotBefore: correctionNotBefore,
-                    extensionsRemaining: extensionsRemaining - 1
+                    extensionsRemaining: extensionsRemaining - 1,
+                    animatedCorrection: animatedCorrection
                 )
             } else if generation == anchorSettleGeneration {
                 scrollGeometry.anchorSettleActive = false
                 // Never confirmed centred; reveal anyway rather than hold
                 // the entrance past its own fallback.
-                firePendingPrepared()
+                revealIfEntering()
             }
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard generation == anchorSettleGeneration else { return }
-            guard !isUserScrolling, seekFeedback == nil,
-                  !requirePresented || isPresented else {
+            // The mode arbitrates: browsing/tap/leave supersede the passes
+            // (their handlers already disposed of `pendingPrepared`), and a
+            // silent hidden settle stands down once presented entry or
+            // browsing owns the position.
+            let ownsPosition = silent
+                ? mode == .hidden
+                : (mode == .entering || mode == .following)
+            guard ownsPosition, seekFeedback == nil else {
                 scrollGeometry.anchorSettleActive = false
-                // Browsing/seek took ownership while presented: reveal.
-                // Leaving the page drops the report instead.
-                if isPresented { firePendingPrepared() } else { pendingPrepared = nil }
                 return
             }
             let now = elapsed + delay
@@ -681,12 +864,15 @@ struct AppleMusicLyricsColumn: View {
             if cursor.activeIndex != target {
                 // The song moved on (or the cursor caught up after late
                 // lyrics): adopt the new line, but let its animated
-                // follow finish before judging or correcting it.
+                // follow finish before judging or correcting it. While
+                // entering/hidden there is no wave to wait out.
                 target = cursor.activeIndex
                 confirmedPasses = 0
                 stableHeight = nil
                 stableOverlay = nil
-                correctionNotBefore = max(correctionNotBefore, now + 0.4)
+                if mode == .following {
+                    correctionNotBefore = max(correctionNotBefore, now + 0.4)
+                }
             }
             // Read live geometry: the entry animation may still be
             // resizing the column, and a captured height/overlay
@@ -709,7 +895,7 @@ struct AppleMusicLyricsColumn: View {
             let centred = scrollGeometry.frames[checkIndex] != nil
                 && anchorError.map { abs($0) <= 2 } == true
             if centred {
-                firePendingPrepared()
+                revealIfEntering()
                 if stableHeight == liveHeight, stableOverlay == liveOverlay {
                     confirmedPasses += 1
                 } else {
@@ -728,20 +914,23 @@ struct AppleMusicLyricsColumn: View {
                 if now >= correctionNotBefore {
                     if let anchorError, abs(anchorError) > 2 {
                         correctAnchor(index: checkIndex, error: anchorError,
-                                      proxy: proxy, height: liveHeight)
+                                      proxy: proxy, height: liveHeight,
+                                      animated: animatedCorrection)
                     } else {
-                        follow(target, proxy: proxy, height: liveHeight, animated: false)
+                        follow(target, proxy: proxy, height: liveHeight,
+                               animated: animatedCorrection)
                     }
                 }
             }
             settleAnchor(
                 generation: generation, target: target, proxy: proxy,
-                height: liveHeight, requirePresented: requirePresented,
+                height: liveHeight, silent: silent,
                 delays: Array(delays.dropFirst()), elapsed: now,
                 confirmedPasses: confirmedPasses, stableHeight: stableHeight,
                 stableOverlay: stableOverlay,
                 correctionNotBefore: correctionNotBefore,
-                extensionsRemaining: extensionsRemaining
+                extensionsRemaining: extensionsRemaining,
+                animatedCorrection: animatedCorrection
             )
         }
     }
@@ -750,6 +939,12 @@ struct AppleMusicLyricsColumn: View {
         _ index: Int?, proxy: ScrollViewProxy, height: CGFloat, animated: Bool,
         isManualSeek: Bool = false, isBrowsingReturn: Bool = false
     ) {
+        // Final arbitration: browsing owns the position, whatever called.
+        guard mode != .browsing else {
+            activeIndex = index
+            scrollGeometry.followedIndex = index
+            return
+        }
         scrollGeometry.followedIndex = index
         guard let index, lyrics.lines.indices.contains(index) else {
             activeIndex = nil
@@ -836,7 +1031,8 @@ struct AppleMusicLyricsColumn: View {
         // Install the preparation phase before issuing the one-way scroll
         // request. The visual effect keeps each row at its current screen Y.
         await Task.yield()
-        guard !Task.isCancelled, movement?.id == current.id else { return }
+        // Browsing/leave during preparation must not receive this scroll.
+        guard !Task.isCancelled, movement?.id == current.id, mode == .following else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         scroll(proxy, to: index, height: height, transaction: transaction)
@@ -936,8 +1132,24 @@ private final class LyricScrollGeometry: ObservableObject {
 
 #if os(iOS)
 private struct LyricScrollMovement {
-    let id = UUID()
-    let duration: TimeInterval
+    var id = UUID()
+    var duration: TimeInterval
+    /// Browsing takeover snapshot: row offsets at freeze time, decaying to
+    /// zero over `duration` instead of snapping when the drag begins.
+    private var frozenOffsets: [Int: CGFloat]?
+    private var frozenAt: Date?
+    var isFrozen: Bool { frozenOffsets != nil }
+
+    func frozen(at scrollOffset: CGFloat?) -> LyricScrollMovement {
+        var copy = self
+        copy.id = UUID()
+        copy.duration = 0.35
+        copy.frozenOffsets = Dictionary(uniqueKeysWithValues: rows.keys.map {
+            ($0, offset(for: $0, scrollOffset: scrollOffset))
+        })
+        copy.frozenAt = Date()
+        return copy
+    }
     private struct Row {
         let initialOffset: CGFloat
         let lag: CGFloat
@@ -973,6 +1185,13 @@ private struct LyricScrollMovement {
     }
 
     func offset(for index: Int, scrollOffset: CGFloat?) -> CGFloat {
+        if let frozenOffsets, let frozenAt {
+            guard let frozen = frozenOffsets[index] else { return 0 }
+            let progress = min(max(Date().timeIntervalSince(frozenAt) / duration, 0), 1)
+            // Ease-out cubic to exactly zero at the deadline.
+            let remaining = 1 - progress
+            return frozen * remaining * remaining * remaining
+        }
         guard let row = rows[index], let scrollOffset else { return 0 }
         let distance = origin - destination
         let progress = min(max((origin - scrollOffset) / distance, 0), 1)
@@ -1175,9 +1394,11 @@ final class LyricBlurGate: ObservableObject {
     @Published private(set) var held = false
 
     private var transitioning = false
+    private var transitionDeadline: ContinuousClock.Instant?
     private var inactive = false
     private var settle: Task<Void, Never>?
     private var holds: Set<String> = []
+    private var holdDeadlines: [String: ContinuousClock.Instant] = [:]
     private var releaseTasks: [String: Task<Void, Never>] = [:]
     private var watchdog: Task<Void, Never>?
     private var subscriptions: Set<AnyCancellable> = []
@@ -1200,34 +1421,50 @@ final class LyricBlurGate: ObservableObject {
     }
 
     func beginArtworkTransition(duration: TimeInterval = 0.45) {
-        beginTransition(duration: duration)
-        // Also hold the full unload for the travel: `transitioning` alone
-        // only suppresses lyric blur, leaving the fluid background rendering
-        // and the motion cover decoding while the artwork scales — the
-        // compositor then transforms layers over two live GPU streams.
+        // Hold only: `held` already suppresses blur, and also rests the
+        // fluid background and motion cover while the artwork scales —
+        // the compositor then transforms layers over no live GPU streams.
+        // A separate transitioning timer for the same travel was redundant
+        // and could cut an overlapping presentation transition short.
         hold("artwork-transition")
         release("artwork-transition", after: duration)
     }
 
     private func beginTransition(duration: TimeInterval = 0.70) {
+        // Overlapping transitions extend the deadline monotonically; an
+        // earlier, shorter transition must never clear a later one's
+        // suppression mid-flight.
+        let deadline = ContinuousClock.now + .seconds(duration)
+        if let existing = transitionDeadline, existing > deadline {
+            // Already covered past this transition's end.
+        } else {
+            transitionDeadline = deadline
+        }
         transitioning = true
         refresh()
         settle?.cancel()
         settle = Task { [weak self] in
-            // Allow the zoom or artwork-to-lyrics presentation to land.
-            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+            while let self, let deadline = self.transitionDeadline {
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                if remaining <= .zero { break }
+                do { try await Task.sleep(for: remaining) } catch { return }
+                guard !Task.isCancelled else { return }
+            }
             guard !Task.isCancelled, let self else { return }
+            self.transitionDeadline = nil
             self.transitioning = false
             self.refresh()
         }
     }
 
     /// Hold load-shedding for one source (coordinator probe, transform
-    /// polling, legacy pan). Sources are independent: the gate lifts only
-    /// when every source has released.
+    /// polling, legacy pan, artwork travel). Sources are independent: the
+    /// gate lifts only when every source has released. Each hold carries
+    /// its own watchdog deadline, refreshed by re-holding.
     func hold(_ source: String) {
         releaseTasks[source]?.cancel()
         releaseTasks[source] = nil
+        holdDeadlines[source] = ContinuousClock.now + .seconds(6)
         if holds.insert(source).inserted {
             RunLog.info(.performance, "[下滑降载] hold \(source) 活跃源 \(holds.sorted().joined(separator: ","))")
         }
@@ -1245,22 +1482,42 @@ final class LyricBlurGate: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.releaseTasks[source] = nil
             self.holds.remove(source)
+            self.holdDeadlines[source] = nil
             RunLog.info(.performance, "[下滑降载] release \(source) 活跃源 \(self.holds.sorted().joined(separator: ","))")
+            self.armWatchdog()
             self.refresh()
         }
     }
 
     /// A stuck probe must never freeze the page for good. Polling refreshes
     /// its hold every frame while the surface is displaced, so a genuine
-    /// long drag keeps re-arming this; only a dead source times out.
+    /// long drag keeps extending its own deadline; only a dead source
+    /// times out, and expiring one source never clears another's hold.
     private func armWatchdog() {
         watchdog?.cancel()
+        guard let earliest = holdDeadlines.values.min() else {
+            watchdog = nil
+            return
+        }
         watchdog = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
-            guard !Task.isCancelled, let self, !self.holds.isEmpty else { return }
-            RunLog.warning(.performance, "[下滑降载] 超时兜底释放 \(self.holds.sorted().joined(separator: ","))")
-            self.holds.removeAll()
-            self.refresh()
+            let remaining = ContinuousClock.now.duration(to: earliest)
+            if remaining > .zero {
+                do { try await Task.sleep(for: remaining) } catch { return }
+            }
+            guard !Task.isCancelled, let self else { return }
+            let now = ContinuousClock.now
+            let expired = self.holdDeadlines.filter { $0.value <= now }.map(\.key)
+            if !expired.isEmpty {
+                RunLog.warning(.performance, "[下滑降载] 超时兜底释放 \(expired.sorted().joined(separator: ","))")
+                for source in expired {
+                    self.holds.remove(source)
+                    self.holdDeadlines[source] = nil
+                    self.releaseTasks[source]?.cancel()
+                    self.releaseTasks[source] = nil
+                }
+                self.refresh()
+            }
+            self.armWatchdog()
         }
     }
 

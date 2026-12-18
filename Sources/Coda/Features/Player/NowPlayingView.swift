@@ -29,6 +29,16 @@ private enum PortraitPageMotion {
         .smooth(duration: duration)
     }
 }
+
+/// Restarts the portrait lyrics entrance whenever any input to its reveal
+/// decision changes — including returning to the lyrics page from queue /
+/// comments / playlist, which the old id could not see.
+private struct PortraitLyricsEntranceTaskID: Equatable {
+    let expanded: Bool
+    let trackID: Int?
+    let prepared: Bool
+    let onLyricsPage: Bool
+}
 #endif
 
 /// Immersive full-window now-playing page: artwork-driven flowing backdrop,
@@ -59,8 +69,10 @@ struct NowPlayingView: View {
     @ObservedObject private var blurGate = LyricBlurGate.shared
     @State private var portraitLyricsEntrancePresented = true
     @State private var portraitArtworkTravelling = false
+    /// Bumped on every artwork toggle so rapid reversals restart the
+    /// travel timer; a Bool task id does not change true -> true.
+    @State private var portraitArtworkTravelGeneration = 0
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
-    @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
     @State private var portraitPreparedLyricsTrackID: Int?
     @State private var portraitControlsCollapsed = false
     @State private var portraitControlsHeight: CGFloat = 320
@@ -466,14 +478,21 @@ struct NowPlayingView: View {
         let contentWidth = portraitControlsWidth(availableWidth: width)
         let showsFullControls = iPadPanel == .lyrics && playlistTrack == nil
         let showsArtwork = !showsSingleColumnLyrics && showsFullControls
-        let lyricsVisible = !showsArtwork && portraitLyricsEntrancePresented
+        // The entrance gate applies to the lyrics page only; queue /
+        // comments / playlist must never be hidden by it.
+        let lyricsVisible = !showsArtwork
+            && (!showsFullControls || portraitLyricsEntrancePresented)
         // Lyrics, comments, queue and playlist are independent pages: the
         // artwork switches straight to a panel and back, never via the lyrics.
         let contentPage = currentContentPage
         let displayedPage = showsArtwork ? portraitPageBehindArtwork : contentPage
         let trackID = player.currentTrack?.id
-        let lyricsPrepared = !showsFullControls || player.lyrics?.isEmpty != false
-            || portraitPreparedLyricsTrackID == trackID
+        // Prepared is meaningless off the lyrics page: counting it there
+        // let the entrance present itself behind queue/comments, so the
+        // return to lyrics revealed an uncentred column with no gate.
+        let lyricsPrepared = showsFullControls
+            && (player.lyrics?.isEmpty != false
+                || portraitPreparedLyricsTrackID == trackID)
         let topPadding: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 64 : 34
         let bottomPadding: CGFloat = 8
         let availableHeight = max(0, size.height - topPadding - bottomPadding)
@@ -503,7 +522,8 @@ struct NowPlayingView: View {
                 // chosen from the artwork is in place before the panel appears.
                 playbackContentPanel(page: displayedPage,
                                      animated: !showsArtwork && !portraitArtworkWasShown)
-                    .environment(\.nowPlayingLyricsPresented, !showsArtwork)
+                    .environment(\.nowPlayingLyricsPresented,
+                                 !showsArtwork && player.showNowPlaying && displayedPage == .lyrics)
                     .environment(\.nowPlayingLyricsInitialFocusPrepared, {
                         guard player.currentTrack?.id == trackID else { return }
                         portraitPreparedLyricsTrackID = trackID
@@ -532,6 +552,9 @@ struct NowPlayingView: View {
                         }
                     }
                     .layoutPriority(-1)
+                    // Entrance gate on the panel, not the whole column:
+                    // the header has its own artwork animation and must
+                    // not dim on a panel return.
                     .scaleEffect(!lyricsVisible && !reducePlayerMotion ? 0.90 : 1)
                     .animation(PortraitPageMotion.lyricsSpatial(reduced: reducePlayerMotion), value: lyricsVisible)
                     .opacity(lyricsVisible ? 1 : 0)
@@ -581,6 +604,28 @@ struct NowPlayingView: View {
         .clipped()
         .onChange(of: contentPage) { page in
             if !showsArtwork { portraitPageBehindArtwork = page }
+            // Leaving the lyrics page (queue/comments/playlist) invalidates
+            // the entrance outright; returning starts a fresh gated entry
+            // instead of revealing wherever the column was left.
+            portraitLyricsEntrancePresented = false
+            portraitPreparedLyricsTrackID = nil
+            portraitLyricsEntranceStartedAt = page == .lyrics && !showsArtwork ? .now : nil
+        }
+        .onChange(of: player.showNowPlaying) { shown in
+            // Closing drops the prepared marker; reopening on the lyrics
+            // page is a fresh gated entry, so a swipe-down/reopen can
+            // never reveal the position from before dismissal.
+            portraitPreparedLyricsTrackID = nil
+            if shown && !showsArtwork {
+                portraitLyricsEntrancePresented = false
+                portraitLyricsEntranceStartedAt = .now
+            }
+        }
+        .onChange(of: trackID) { _ in
+            // A prepared marker belongs to one track's centring only. The
+            // column itself self-gates its remount reveal; this keeps the
+            // next artwork return honest.
+            portraitPreparedLyricsTrackID = nil
         }
         .onAppear {
             portraitArtworkWasShown = showsArtwork
@@ -589,11 +634,11 @@ struct NowPlayingView: View {
         .onChange(of: showsArtwork) { expanded in
             LyricBlurGate.shared.beginArtworkTransition()
             portraitArtworkTravelling = true
+            portraitArtworkTravelGeneration &+= 1
             portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
             if !expanded { portraitPageBehindArtwork = contentPage }
             if expanded {
-                portraitLyricsExitStartedAt = .now
                 portraitLyricsEntrancePresented = false
                 portraitLyricsEntranceStartedAt = nil
                 // The column keeps its scroll position behind the artwork
@@ -602,15 +647,15 @@ struct NowPlayingView: View {
                 // Re-entry must re-centre before the lyrics are shown.
                 portraitPreparedLyricsTrackID = nil
             } else {
-                // Reversing an unfinished exit continues immediately.
-                let reversesExit = portraitLyricsExitStartedAt.map {
-                    $0.duration(to: .now) < .seconds(0.18)
-                } ?? false
-                portraitLyricsEntrancePresented = reversesExit || reducePlayerMotion
+                // No fast-reverse or reduce-motion bypass: the column
+                // re-centres on every return and prepared confirms it
+                // (usually within a frame or two when reversing), so the
+                // reveal never shows a stale, dim position.
+                portraitLyricsEntrancePresented = false
                 portraitLyricsEntranceStartedAt = .now
             }
         }
-        .task(id: portraitArtworkTravelling) {
+        .task(id: portraitArtworkTravelGeneration) {
             // The bounce waits for the 0.30s travel to land.
             guard portraitArtworkTravelling else { return }
             try? await Task.sleep(for: .milliseconds(340))
@@ -622,8 +667,11 @@ struct NowPlayingView: View {
             guard showsArtwork else { return }
             portraitPageBehindArtwork = .lyrics
         }
-        .task(id: PortraitLyricsEntranceID(expanded: showsArtwork, trackID: trackID, prepared: lyricsPrepared)) {
-            guard !showsArtwork, !portraitLyricsEntrancePresented else { return }
+        .task(id: PortraitLyricsEntranceTaskID(
+            expanded: showsArtwork, trackID: trackID,
+            prepared: lyricsPrepared, onLyricsPage: showsFullControls
+        )) {
+            guard !showsArtwork, showsFullControls, !portraitLyricsEntrancePresented else { return }
             await Task.yield()
             let start = portraitLyricsEntranceStartedAt ?? .now
             // Prepared means the column has centred the current line; reveal
@@ -633,7 +681,7 @@ struct NowPlayingView: View {
             // follow land before the first visible frame. The unprepared
             // 0.35s is only a fallback: entry sync now reports prepared as
             // soon as it centres, which restarts this task past deadline.
-            let deadline = start.advanced(by: .seconds(reducePlayerMotion ? 0 : lyricsPrepared ? 0.02 : 0.35))
+            let deadline = start.advanced(by: .seconds(lyricsPrepared ? 0.02 : 0.35))
             do {
                 let remaining = ContinuousClock.now.duration(to: deadline)
                 if remaining > .zero { try await Task.sleep(for: remaining) }
@@ -955,6 +1003,8 @@ struct NowPlayingView: View {
                 .frame(height: layout.contentHeight, alignment: .top)
             VStack(spacing: Theme.Spacing.small) {
                 playbackContentPanel
+                    .environment(\.nowPlayingLyricsPresented,
+                                 player.showNowPlaying && currentContentPage == .lyrics)
                     .environment(\.nowPlayingFlushPanelEdges, true)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 HStack {
@@ -1049,6 +1099,8 @@ struct NowPlayingView: View {
         let showsFullControls = iPadPanel == .lyrics && playlistTrack == nil
         return ZStack(alignment: .bottom) {
             playbackContentPanel
+                .environment(\.nowPlayingLyricsPresented,
+                             player.showNowPlaying && currentContentPage == .lyrics)
                 .environment(\.nowPlayingLyricsInterface, usesPortraitLyricsInterface ? NowPlayingLyricsInterface(
                     isVisible: !portraitControlsCollapsed,
                     bottomOverlayHeight: portraitControlsHeight,
@@ -1291,6 +1343,8 @@ struct NowPlayingView: View {
             if showsContentPanel {
                 singleColumnTrackHeader(width: width)
                 playbackContentPanel
+                    .environment(\.nowPlayingLyricsPresented,
+                                 player.showNowPlaying && currentContentPage == .lyrics)
                     .environment(\.nowPlayingFlushPanelEdges, true)
                     .environment(\.nowPlayingHeaderSpacing, Theme.Spacing.small)
                     .frame(maxHeight: .infinity)
