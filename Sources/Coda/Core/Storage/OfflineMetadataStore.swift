@@ -44,6 +44,12 @@ struct OfflineLyrics: Codable, Sendable {
             let known = Set(activeProviders ?? [])
             if current.contains(where: { !known.contains($0.rawValue) }) { return false }
         }
+        // A "none found" entry whose search never heard back from every
+        // provider proves nothing; ask again instead of serving the miss
+        // for a day. (Entries saved before this check self-heal here.)
+        if response == nil, requested == LyricsSource.automatic.rawValue,
+           let activeProviders, !activeProviders.isEmpty,
+           activeProviders.contains(where: { checks[$0] == nil }) { return false }
         return true
     }
 }

@@ -1477,7 +1477,7 @@ struct NowPlayingView: View {
                     Text("歌词加载失败")
                         .foregroundStyle(.white.opacity(0.6))
                     Button("重新加载") {
-                        Task { await player.loadCurrentLyricsIfNeeded() }
+                        Task { await player.reloadCurrentLyrics() }
                     }
                     .buttonStyle(.bordered)
                     .tint(.white)

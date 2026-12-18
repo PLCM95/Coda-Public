@@ -254,6 +254,23 @@ import Testing
         } catch is CancellationError { }
     }
 
+    @Test func providerFailureIsNotProvenNoLyrics() async throws {
+        // Every provider answering "none" is a proven miss…
+        do {
+            _ = try await AlternativeLyricsAPI.automatic(track: try track()) { _ in [] }
+            Issue.record("An empty search must not create a selection")
+        } catch AlternativeLyricsAPI.Failure.noMatch { }
+        // …but a failed provider (e.g. AMLL index just cleared and its
+        // re-download failing) must not become a kept negative entry.
+        do {
+            _ = try await AlternativeLyricsAPI.automatic(track: try track()) { source in
+                if source == .amll { throw AlternativeLyricsAPI.Failure.invalidResponse }
+                return []
+            }
+            Issue.record("A failed provider must not create a selection")
+        } catch AlternativeLyricsAPI.Failure.invalidResponse { }
+    }
+
     @Test func autoIsDefaultAndManualSelectionsAreRememberedPerTrack() throws {
         let name = "coda-lyrics-test-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: name))
@@ -372,6 +389,21 @@ import Testing
         )
         #expect(current.isFresh(at: now, activeProviders: [.amll, .qqMusic, .lrclib]))
         #expect(!current.isFresh(at: now, activeProviders: [.amll, .netease, .qqMusic, .lrclib]))
+
+        // A miss whose search never heard from every provider is not fresh:
+        // replaying asks again instead of serving the poisoned negative.
+        let incompleteMiss = OfflineLyrics(
+            requested: .automatic, selection: nil,
+            checks: [.qqMusic: false, .lrclib: false],
+            activeProviders: [.amll, .qqMusic, .lrclib], savedAt: now
+        )
+        #expect(!incompleteMiss.isFresh(at: now, activeProviders: [.amll, .qqMusic, .lrclib]))
+        let provenMiss = OfflineLyrics(
+            requested: .automatic, selection: nil,
+            checks: [.amll: false, .qqMusic: false, .lrclib: false],
+            activeProviders: [.amll, .qqMusic, .lrclib], savedAt: now
+        )
+        #expect(provenMiss.isFresh(at: now, activeProviders: [.amll, .qqMusic, .lrclib]))
     }
 
     @Test func pluginModelsLyricsHandlesQRCAndInstrumental() throws {

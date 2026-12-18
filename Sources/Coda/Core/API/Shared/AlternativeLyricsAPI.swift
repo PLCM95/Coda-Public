@@ -180,6 +180,7 @@ enum AlternativeLyricsAPI {
                           loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
         var scoredResults: [LyricsMatching.ScoredCandidate] = []
         var previousSource: LyricsSource?
+        var anyProviderFailed = false
         for await (source, candidates) in fanOutStream(providers, { source in
             // nil: the provider failed or ran out of time.
             let first: [LyricsCandidate]?
@@ -192,7 +193,7 @@ enum AlternativeLyricsAPI {
             }
             return (source, first)
         }) {
-            guard let candidates else { continue }
+            guard let candidates else { anyProviderFailed = true; continue }
             let batch = candidates.compactMap { LyricsMatching.evaluate($0, for: track) }
             guard !Task.isCancelled else { continue }
             await onChecked?(source, LyricsMatching.bestScored(batch) != nil)
@@ -204,7 +205,13 @@ enum AlternativeLyricsAPI {
             }
         }
         try Task.checkCancellation()
-        guard let selection = LyricsMatching.bestScored(scoredResults) else { throw Failure.noMatch }
+        guard let selection = LyricsMatching.bestScored(scoredResults) else {
+            // "No lyrics" is only proven when every provider answered.
+            // A failed/timed-out provider (e.g. the AMLL index was just
+            // cleared and cannot re-download yet) must not become a
+            // day-long negative entry that blocks refetching.
+            throw anyProviderFailed ? Failure.invalidResponse : Failure.noMatch
+        }
         return selection
     }
 

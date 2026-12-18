@@ -2615,6 +2615,19 @@ final class PlayerService: ObservableObject {
         await loadLyrics(for: track, generation: resolveGeneration)
     }
 
+    /// The lyrics page's 重新加载 button: a real retry. It must not be
+    /// answered by a kept "none found" entry or a recently failed AMLL
+    /// index download — that made the button do nothing after a cache
+    /// clear poisoned the negative entry.
+    func reloadCurrentLyrics() async {
+        guard let track = currentTrack else { return }
+        lyricsLoad?.task.cancel()
+        lyricsLoad = nil
+        await AMLLLyricsIndex.shared.resetFailure()
+        await loadLyrics(for: track, generation: resolveGeneration, userInitiated: true)
+        scheduleLyricsResync()
+    }
+
     private func loadLyrics(for track: Track, generation: Int, userInitiated: Bool = false) async {
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
         if let pending = lyricsLoad, pending.trackID == track.id, pending.generation == generation {

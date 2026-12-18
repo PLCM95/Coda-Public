@@ -33,8 +33,13 @@ enum AMLLLyricsAPI {
 
         guard let index else {
             // Without the index only a NetEase id can be asked for directly.
+            // A miss here proves nothing (the index may just be cleared and
+            // its re-download failing), so report unavailable rather than
+            // "no lyrics" — the latter is kept as a day-long negative entry.
             guard let neteaseID, let ttml = try await file(folder: .ncm, id: neteaseID, bases: [fileBases[0]]),
-                  let candidate = candidate(ttml: ttml, id: neteaseID, track: track, matchedByID: true) else { return [] }
+                  let candidate = candidate(ttml: ttml, id: neteaseID, track: track, matchedByID: true) else {
+                throw AlternativeLyricsAPI.Failure.invalidResponse
+            }
             return [candidate]
         }
 
@@ -252,6 +257,10 @@ actor AMLLLyricsIndex {
             .appendingPathComponent("AMLL", isDirectory: true)
             .appendingPathComponent("raw-lyrics-index.jsonl")
     }
+
+    /// A user-initiated lyrics reload retries the index download now
+    /// instead of waiting out the failure backoff.
+    func resetFailure() { lastFailure = nil }
 
     func entries() async -> [AMLLLyricsIndexEntry]? {
         if cached == nil, let disk = readDisk() { cached = disk }
