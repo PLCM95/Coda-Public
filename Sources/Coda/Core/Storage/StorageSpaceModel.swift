@@ -31,7 +31,11 @@ final class StorageSpaceModel: ObservableObject {
     /// The song cache the player on this platform actually writes to.
     static var musicCacheDirectories: [URL] {
         // Decrypted Qishui songs are played from the temporary folder.
-        [AudioCache.shared.directory, ContentDecryption.qishuiDirectory]
+        // Decrypted/whole-file playback copies are song cache too:
+        // refetchable, so they count and clear with this row instead
+        // of swelling the undeletable bucket.
+        [AudioCache.shared.directory, ContentDecryption.qishuiDirectory,
+         CodaDirectories.caches("DecryptedPlayback"), CodaDirectories.caches("WholeFilePlayback")]
     }
 
     /// Where each kind of app data lives. Paths not listed count as `.other`.
@@ -59,7 +63,7 @@ final class StorageSpaceModel: ObservableObject {
         // them states the intent; the row still gets no clear button.
         let smallFiles = [AppDataLocation(kind: .other, url: library.appendingPathComponent("Preferences", isDirectory: true)),
                           AppDataLocation(kind: .other, url: library.appendingPathComponent("SplashBoard", isDirectory: true))]
-            + at(.other, support, "player-state.json", "github-subscriptions.json")
+            + at(.other, support, "player-state.json", "player-position.json")
         #else
         let temporary: [AppDataLocation] = []
         let webCache: [AppDataLocation] = []
@@ -67,7 +71,9 @@ final class StorageSpaceModel: ObservableObject {
         #endif
         return temporary
             + at(.library, support, "playlists", "platform-catalog.json")
-            + at(.networkCache, network, "Cache.db", "Cache.db-shm", "Cache.db-wal", "fsCachedData")
+            + at(.networkCache, network, "Cache.db", "Cache.db-shm", "Cache.db-wal", "fsCachedData",
+                 "playlist-covers.json", "PluginStaging")
+            + at(.networkCache, support, "Playback")
             + webCache
             // AutoMix writes its analysis snapshots to Caches/automix-analysis;
             // support/Analysis is the legacy location, kept so old data still
@@ -78,6 +84,7 @@ final class StorageSpaceModel: ObservableObject {
             + at(.analysis, support, "Analysis")
             + at(.models, support, "Models")
             + at(.diagnostics, support, "Diagnostics", "seamtraces", "taps", "automix-feedback.jsonl")
+            + at(.diagnostics, network, "playback-diagnostics.log")
             // Cached songs' lyrics/artwork (Offline/metadata) count with
             // the image cache in the reader, not here; the rest of
             // Offline is the download index.
@@ -92,7 +99,7 @@ final class StorageSpaceModel: ObservableObject {
             + [AppDataLocation(kind: .application, url: Bundle.main.bundleURL)]
     }
 
-    static var documentsDirectory: URL? {
+    nonisolated static var documentsDirectory: URL? {
         #if os(iOS)
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
         #else
@@ -259,7 +266,10 @@ final class StorageSpaceModel: ObservableObject {
                 try await AudioCache.shared.clear()
                 let cutoff = Date().addingTimeInterval(-Self.inUseWindow)
                 _ = await Task.detached(priority: .userInitiated) {
-                    Self.remove([ContentDecryption.qishuiDirectory], keepingModifiedAfter: cutoff)
+                    Self.remove([ContentDecryption.qishuiDirectory,
+                                 CodaDirectories.caches("DecryptedPlayback"),
+                                 CodaDirectories.caches("WholeFilePlayback")],
+                                keepingModifiedAfter: cutoff)
                 }.value
                 await DownloadManager.shared.refreshCachedTracks()
                 message = String(localized: "歌曲缓存已清除")
