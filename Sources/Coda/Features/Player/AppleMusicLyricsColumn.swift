@@ -901,10 +901,17 @@ private struct LyricsInterfaceScrollObserver: UIViewRepresentable {
 final class LyricBlurGate: ObservableObject {
     static let shared = LyricBlurGate()
     @Published private(set) var suppressed = false
+    /// True while an interactive dismissal drag (or its settle) is held:
+    /// lyric blur, the fluid background and the motion cover all rest, so
+    /// the compositor only transforms layers. The lyric clock keeps running.
+    @Published private(set) var held = false
 
     private var transitioning = false
     private var inactive = false
     private var settle: Task<Void, Never>?
+    private var holds: Set<String> = []
+    private var releaseTasks: [String: Task<Void, Never>] = [:]
+    private var watchdog: Task<Void, Never>?
     private var subscriptions: Set<AnyCancellable> = []
 
     private init() {
@@ -941,8 +948,52 @@ final class LyricBlurGate: ObservableObject {
         }
     }
 
+    /// Hold load-shedding for one source (coordinator probe, transform
+    /// polling, legacy pan). Sources are independent: the gate lifts only
+    /// when every source has released.
+    func hold(_ source: String) {
+        releaseTasks[source]?.cancel()
+        releaseTasks[source] = nil
+        if holds.insert(source).inserted {
+            RunLog.info(.performance, "[下滑降载] hold \(source) 活跃源 \(holds.sorted().joined(separator: ","))")
+        }
+        armWatchdog()
+        refresh()
+    }
+
+    /// Release one source after a delay, so the settle animation lands
+    /// before blur/background work resumes (cancel ~0.5s, commit ~0.15s).
+    func release(_ source: String, after delay: TimeInterval = 0.5) {
+        guard holds.contains(source) else { return }
+        releaseTasks[source]?.cancel()
+        releaseTasks[source] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.releaseTasks[source] = nil
+            self.holds.remove(source)
+            RunLog.info(.performance, "[下滑降载] release \(source) 活跃源 \(self.holds.sorted().joined(separator: ","))")
+            self.refresh()
+        }
+    }
+
+    /// A stuck probe must never freeze the page for good. Polling refreshes
+    /// its hold every frame while the surface is displaced, so a genuine
+    /// long drag keeps re-arming this; only a dead source times out.
+    private func armWatchdog() {
+        watchdog?.cancel()
+        watchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self, !self.holds.isEmpty else { return }
+            RunLog.warning(.performance, "[下滑降载] 超时兜底释放 \(self.holds.sorted().joined(separator: ","))")
+            self.holds.removeAll()
+            self.refresh()
+        }
+    }
+
     private func refresh() {
-        let next = transitioning || inactive
+        let nextHeld = !holds.isEmpty
+        if nextHeld != held { held = nextHeld }
+        let next = transitioning || inactive || nextHeld
         if next != suppressed { suppressed = next }
     }
 }

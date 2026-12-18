@@ -16,6 +16,7 @@ struct NowPlayingFluidBackground: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var visibility = MainWindowVisibility.shared
+    @ObservedObject private var blurGate = LyricBlurGate.shared
 
     private var allowsAnimation: Bool {
         #if os(iOS)
@@ -34,6 +35,7 @@ struct NowPlayingFluidBackground: View {
     var body: some View {
         FluidBackgroundSurface(artwork: artwork, artworkKey: artworkKey, colors: colors,
             running: playing && !reduceMotion && allowsAnimation && visibility.isVisible,
+            frozen: blurGate.held,
             dark: colorScheme == .dark, increasedContrast: contrast == .increased,
             reduceMotion: reduceMotion)
             .allowsHitTesting(false)
@@ -47,6 +49,10 @@ private struct FluidBackgroundSurface: PlatformViewRepresentable {
     let artworkKey: String?
     let colors: ArtworkColors
     let running: Bool
+    /// Interactive-dismissal hold: stop the display link and keep the last
+    /// presented frame, without touching `running` (the flow clock and
+    /// spectrum state resume exactly where they froze).
+    let frozen: Bool
     let dark: Bool
     let increasedContrast: Bool
     let reduceMotion: Bool
@@ -66,7 +72,7 @@ private struct FluidBackgroundSurface: PlatformViewRepresentable {
     }
 
     private func update(_ view: FluidBackgroundNativeView) {
-        view.update(artwork: artwork, artworkKey: artworkKey, colors: colors, running: running, dark: dark,
+        view.update(artwork: artwork, artworkKey: artworkKey, colors: colors, running: running, frozen: frozen, dark: dark,
                     increasedContrast: increasedContrast, reduceMotion: reduceMotion)
     }
 }
@@ -594,6 +600,7 @@ final class FluidBackgroundNativeView: PlatformView {
     }
     private var lastTime: CFTimeInterval?
     private var running = false
+    private var frozen = false
     private var needsFrame = false
     private var reducedMotion = false
     private var motion = FluidBackgroundMotion()
@@ -680,7 +687,9 @@ final class FluidBackgroundNativeView: PlatformView {
     #endif
 
     func update(artwork: PlatformImage?, artworkKey: String? = nil, colors: ArtworkColors, running: Bool,
-                dark: Bool, increasedContrast: Bool, reduceMotion: Bool) {
+                frozen: Bool = false, dark: Bool, increasedContrast: Bool, reduceMotion: Bool) {
+        let freezeChanged = self.frozen != frozen
+        self.frozen = frozen
         let redraw = self.running != running || self.increasedContrast != increasedContrast
             || self.reducedMotion != reduceMotion || (reduceMotion && targetDark != (dark ? 1 : 0))
         self.running = running
@@ -704,8 +713,16 @@ final class FluidBackgroundNativeView: PlatformView {
             }
         }
         if reduceMotion { motion.silence(); previous = nil; transitionStart = nil }
+        #if os(iOS)
+        if frozen {
+            // Keep the last presented frame on the Metal layer; only the
+            // link and spectrum consumer stop, like resigning active.
+            suspendRendering()
+            return
+        }
+        #endif
         updateLink()
-        if redraw { drawFrame() }
+        if redraw || freezeChanged { drawFrame() }
     }
 
     private func prepare(_ image: CGImage, id: ObjectIdentifier, key: String?) {
@@ -765,7 +782,7 @@ final class FluidBackgroundNativeView: PlatformView {
             return
         }
         #endif
-        guard window != nil, surface != nil, current != nil,
+        guard !frozen, window != nil, surface != nil, current != nil,
               running || needsFrame || previous != nil || abs(dark - targetDark) > 0.001
                 || (!reducedMotion && !motion.isAtRest) else {
             link?.invalidate()
@@ -817,6 +834,9 @@ final class FluidBackgroundNativeView: PlatformView {
         #endif
         guard window != nil, let renderer, let surface, let current,
               bounds.width > 0, bounds.height > 0 else { return }
+        // Frozen mid-drag: the last frame stays. A never-presented surface
+        // still draws once so the page is not black behind the drag.
+        if frozen, !surface.isHidden { return }
         let blend = transitionStart.map { min(1, max(0, (CACurrentMediaTime() - $0) / 0.6)) } ?? 1
         let uniforms = ArtworkFlowRenderer.Uniforms(size: SIMD2(Float(bounds.width), Float(bounds.height)),
             time: Float(motion.time), darkness: dark, blend: Float(blend * blend * (3 - 2 * blend)),

@@ -58,6 +58,7 @@ struct NowPlayingView: View {
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @StateObject private var motionCover = MotionCoverModel()
+    @ObservedObject private var blurGate = LyricBlurGate.shared
     @State private var portraitLyricsEntrancePresented = true
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
@@ -234,7 +235,7 @@ struct NowPlayingView: View {
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
                     // Mounted but paused behind the lyrics, so returning to the
                     // artwork shows a frame at once.
-                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying && !blurGate.held,
                                           onReady: { motionCover.markReady(cover) })
                         .opacity(immersive ? 1 : 0)
                         .animation(.easeInOut(duration: 0.45), value: immersive)

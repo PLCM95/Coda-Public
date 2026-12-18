@@ -439,6 +439,8 @@ private final class CoverZoomMotion: NSObject, UIGestureRecognizerDelegate {
 
     func close(completion: @escaping () -> Void) {
         guard let surface else { completion(); return }
+        LyricBlurGate.shared.hold("legacy-close")
+        LyricBlurGate.shared.release("legacy-close", after: 0.6)
         pan?.isEnabled = false
         let velocity = pendingCloseVelocity
         pendingCloseVelocity = 0
@@ -604,6 +606,7 @@ private final class CoverZoomMotion: NSObject, UIGestureRecognizerDelegate {
         let translation = pan.translation(in: surface.window).y
         switch pan.state {
         case .began:
+            LyricBlurGate.shared.hold("legacy-pan")
             // May interrupt the open; the drag continues from full size.
             animator?.stopAnimation(true)
             animator = nil
@@ -625,8 +628,10 @@ private final class CoverZoomMotion: NSObject, UIGestureRecognizerDelegate {
                 predictedTranslation: distance + velocity * 0.25
             ) {
                 pendingCloseVelocity = closeVelocity(of: surface, velocity: velocity)
+                LyricBlurGate.shared.release("legacy-pan", after: 0.15)
                 requestDismiss()
             } else {
+                LyricBlurGate.shared.release("legacy-pan", after: 0.55)
                 springBack(surface, velocity: velocity)
             }
         default:
@@ -660,6 +665,138 @@ private final class CoverZoomMotion: NSObject, UIGestureRecognizerDelegate {
         animator.addAnimations { self.apply(.expanded(surface.bounds), to: surface) }
         run(animator) { position in
             if position == .end { self.settleOpen() }
+        }
+    }
+}
+
+/// Detects the interactive dismissal drag of the iOS 18 zoom presentation
+/// and holds `LyricBlurGate` for its duration, so lyric blur, the fluid
+/// background and the motion cover rest while the compositor only
+/// transforms layers. Two independent paths, either is enough:
+/// the embedded controller's transition coordinator (precise), and
+/// transform polling of the presented surface (fallback if the
+/// coordinator never reports interactive). The accessory and tab bar are
+/// never touched, and the page is never snapshotted.
+private struct NowPlayingDragProbe: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+
+    @MainActor
+    final class Controller: UIViewController {
+        private var link: CADisplayLink?
+        private var displacedFrames = 0
+        private var settledFrames = 0
+        private var pollingHeld = false
+
+        override func loadView() {
+            view = UIView()
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+            view.isAccessibilityElement = false
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            startPolling()
+            // A cancelled interactive dismissal lands back here; the
+            // coordinator path already scheduled its delayed release.
+            if let coordinator = transitionCoordinator, coordinator.isInteractive {
+                holdCoordinator(coordinator)
+            }
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            guard let coordinator = transitionCoordinator else { return }
+            if coordinator.isInteractive {
+                holdCoordinator(coordinator)
+            } else if animated {
+                // Programmatic dismissal: brief hold over the zoom-out.
+                LyricBlurGate.shared.hold("coordinator")
+                LyricBlurGate.shared.release("coordinator", after: 0.6)
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            stopPolling()
+            if pollingHeld {
+                pollingHeld = false
+                LyricBlurGate.shared.release("transform", after: 0.15)
+            }
+        }
+
+        private func holdCoordinator(_ coordinator: UIViewControllerTransitionCoordinator) {
+            LyricBlurGate.shared.hold("coordinator")
+            coordinator.notifyWhenInteractionChanges { context in
+                // Cancel: the page springs back; keep resting until it lands.
+                // Commit: completion below releases sooner.
+                if context.isCancelled {
+                    LyricBlurGate.shared.release("coordinator", after: 0.55)
+                }
+            }
+            coordinator.animate(alongsideTransition: nil) { context in
+                LyricBlurGate.shared.release("coordinator", after: context.isCancelled ? 0.55 : 0.15)
+            }
+        }
+
+        // MARK: Transform polling fallback
+
+        private func startPolling() {
+            guard link == nil else { return }
+            let link = CADisplayLink(target: self, selector: #selector(poll))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+
+        private func stopPolling() {
+            link?.invalidate()
+            link = nil
+            displacedFrames = 0
+            settledFrames = 0
+        }
+
+        private var surface: UIView? {
+            var root: UIViewController = self
+            while let parent = root.parent { root = parent }
+            return root.view
+        }
+
+        @objc private func poll() {
+            guard let surface, surface.window != nil else { return }
+            // The zoom transition drives the presented view's transform
+            // (model or presentation layer depending on the phase).
+            let model = surface.transform
+            let presented = surface.layer.presentation()?.affineTransform() ?? model
+            let displaced = [model, presented].contains {
+                abs($0.ty) > 2 || abs($0.a - 1) > 0.002 || abs($0.d - 1) > 0.002
+            }
+            if displaced {
+                settledFrames = 0
+                displacedFrames += 1
+                // Two frames avoids holding for a one-frame layout blip;
+                // the entrance zoom holding briefly is intended.
+                if displacedFrames >= 2 {
+                    if !pollingHeld {
+                        pollingHeld = true
+                        RunLog.info(.performance, "[下滑降载] transform 探针触发 ty=\(Int(presented.ty)) scale=\(String(format: "%.3f", presented.a))")
+                    }
+                    // Refresh every frame so the watchdog only fires for a
+                    // dead source, never mid-drag.
+                    LyricBlurGate.shared.hold("transform")
+                }
+            } else {
+                displacedFrames = 0
+                if pollingHeld {
+                    settledFrames += 1
+                    if settledFrames >= 3 {
+                        pollingHeld = false
+                        settledFrames = 0
+                        LyricBlurGate.shared.release("transform", after: 0.5)
+                    }
+                }
+            }
         }
     }
 }
@@ -945,8 +1082,10 @@ public struct IOSMainWindow: View {
         if #available(iOS 16.4, *) {
             nowPlayingPresentation(isPresented: isPresented)
                 .presentationBackground(.clear)
+                .background(NowPlayingDragProbe())
         } else {
             nowPlayingPresentation(isPresented: isPresented)
+                .background(NowPlayingDragProbe())
         }
     }
 
