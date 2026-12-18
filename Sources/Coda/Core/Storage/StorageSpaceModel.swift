@@ -23,7 +23,9 @@ final class StorageSpaceModel: ObservableObject {
             imageDirectory: images.directory, musicCacheDirectories: musicCaches,
             downloadDirectory: audio.directory.appendingPathComponent("downloads"),
             volumeURL: CodaPaths.applicationSupport,
-            documentsDirectory: Self.documentsDirectory, appDataLocations: Self.appDataLocations)
+            documentsDirectory: Self.documentsDirectory,
+            cachedMetadataDirectory: CodaPaths.applicationSupport.appendingPathComponent("Offline/metadata"),
+            appDataLocations: Self.appDataLocations)
     }
 
     /// The song cache the player on this platform actually writes to.
@@ -40,7 +42,9 @@ final class StorageSpaceModel: ObservableObject {
             names.map { AppDataLocation(kind: kind, url: base.appendingPathComponent($0)) }
         }
         #if os(iOS)
-        let temporary = [AppDataLocation(kind: .temporary, url: FileManager.default.temporaryDirectory)]
+        // Temporary files share the network-cache row; clearing still
+        // keeps recent files there (see clear).
+        let temporary = [AppDataLocation(kind: .networkCache, url: FileManager.default.temporaryDirectory)]
         let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         // Same kind, one row: interface responses, the AMLL lyrics index
@@ -74,18 +78,15 @@ final class StorageSpaceModel: ObservableObject {
             + at(.analysis, support, "Analysis")
             + at(.models, support, "Models")
             + at(.diagnostics, support, "Diagnostics", "seamtraces", "taps", "automix-feedback.jsonl")
-            // Display data (lyrics/artwork) for cached songs lives in
-            // Offline/metadata alongside downloads'; it is listed first so
-            // the reader counts it as cachedMetadata, not download index.
-            // Clearing it is special-cased to spare downloads (see clear).
-            + [AppDataLocation(kind: .cachedMetadata, url: support.appendingPathComponent("Offline/metadata"))]
+            // Cached songs' lyrics/artwork (Offline/metadata) count with
+            // the image cache in the reader, not here; the rest of
+            // Offline is the download index.
             + at(.offlineIndex, support, "Offline")
             // Display-only rows: deleting these loses user data (ranking/
             // report history, installed plugins and sources, playback
             // history), so they never get a clear button.
-            + at(.listeningLog, support, "ListeningLog")
+            + at(.listeningLog, support, "ListeningLog", "playback-history.json", "recent-collections.json")
             + at(.plugins, support, "Plugins", "PluginData", "CustomSources")
-            + at(.playbackHistory, support, "playback-history.json", "recent-collections.json")
             + at(.account, support, "cookies.json", "account-snapshot.json", "device-id")
             + smallFiles
             + [AppDataLocation(kind: .application, url: Bundle.main.bundleURL)]
@@ -131,21 +132,22 @@ final class StorageSpaceModel: ObservableObject {
             await reload(clearMessage: false)
             return
         }
-        if kind == .cachedMetadata {
-            // Only the non-download part: downloads keep their lyrics and
-            // artwork; cached songs refetch theirs when online.
-            await DownloadManager.shared.clearCachedMetadata()
-            message = String(localized: "已删除\(kind.title)")
-            RunLog.info(.storage, message ?? "")
-            await reload(clearMessage: false)
-            return
-        }
         // The WebKit folder is counted as network cache but must not be
         // deleted as files; clearWebCache above handles its cache types.
-        let urls = Self.appDataLocations.filter { $0.kind == kind && $0.url.lastPathComponent != "WebKit" }.map(\.url)
-        let keepAfter: Date? = kind == .temporary ? Date().addingTimeInterval(-Self.inUseWindow) : nil
+        // The temporary folder shares this row but keeps recent files:
+        // they may belong to a playing song or a download in flight.
+        let temporary = FileManager.default.temporaryDirectory.standardizedFileURL
+        let locations = Self.appDataLocations.filter { $0.kind == kind && $0.url.lastPathComponent != "WebKit" }
+        let urls = locations.filter { $0.url.standardizedFileURL != temporary }.map(\.url)
+        let hasTemporary = locations.contains { $0.url.standardizedFileURL == temporary }
+        let cutoff = Date().addingTimeInterval(-Self.inUseWindow)
         let failed = await Task.detached(priority: .userInitiated) {
-            Self.remove(urls, keepingModifiedAfter: keepAfter, sparing: kind == .temporary ? [ContentDecryption.qishuiDirectory] : [])
+            var failed = Self.remove(urls)
+            if hasTemporary {
+                failed = Self.remove([temporary], keepingModifiedAfter: cutoff,
+                                     sparing: [ContentDecryption.qishuiDirectory]) || failed
+            }
+            return failed
         }.value
         message = failed ? String(localized: "部分数据未能删除") : String(localized: "已删除\(kind.title)")
         RunLog.write(failed ? .warning : .info, .storage, failed ? "删除\(kind.title)：部分数据未能删除" : "已删除\(kind.title)")
@@ -250,7 +252,9 @@ final class StorageSpaceModel: ObservableObject {
             case .imageCache:
                 try await images.clear()
                 MotionCoverStore.shared.clear()
-                message = String(localized: "图片缓存已清除")
+                // Same row: cached songs' lyrics/artwork, sparing downloads'.
+                await DownloadManager.shared.clearCachedMetadata()
+                message = String(localized: "图片与歌词缓存已清除")
             case .musicCache:
                 try await AudioCache.shared.clear()
                 let cutoff = Date().addingTimeInterval(-Self.inUseWindow)

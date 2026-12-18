@@ -128,4 +128,25 @@ struct StorageUsageTests {
         #expect(FileManager.default.fileExists(atPath: keep.path))
         #expect(FileManager.default.fileExists(atPath: base.path))
     }
+
+    @Test func mergedRowsCountTogether() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let metadata = base.appendingPathComponent("Offline/metadata")
+        try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4_000).write(to: metadata.appendingPathComponent("lyrics.json"))
+        let reader = StorageUsageReader(roots: [base], imageDirectory: base.appendingPathComponent("images"),
+                                        musicCacheDirectories: [], downloadDirectory: base.appendingPathComponent("downloads"),
+                                        volumeURL: base, cachedMetadataDirectory: metadata)
+        let usage = await reader.read(audioFiles: [])
+        // Cached lyrics/artwork count with the image cache, one row.
+        #expect(usage[.imageCache] >= 4_000)
+        #expect(usage.appData.isEmpty)
+        // Playback history counts with the listening log; no clear button.
+        let history = StorageSpaceModel.appDataLocations.filter { $0.url.lastPathComponent == "playback-history.json" }
+        #expect(history.map(\.kind) == [.listeningLog])
+        #expect(!AppDataKind.listeningLog.isDeletable)
+        #expect(AppDataKind.networkCache.isDeletable)
+        #expect(AppDataKind.diagnostics.isDeletable)
+    }
 }

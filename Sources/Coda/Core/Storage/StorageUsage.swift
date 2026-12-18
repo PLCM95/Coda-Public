@@ -7,12 +7,12 @@ enum StorageCategory: String, CaseIterable, Hashable {
 /// What sits inside the "应用数据" total, so the page can say what each part is
 /// and offer to delete the parts that are safe to rebuild.
 enum AppDataKind: String, CaseIterable, Hashable {
-    case temporary, library, networkCache, analysis, models, diagnostics, offlineIndex, cachedMetadata, listeningLog, plugins, playbackHistory, account, application, updatePackages, other
+    case library, networkCache, analysis, models, diagnostics, offlineIndex, listeningLog, plugins, account, application, updatePackages, other
 
     /// Removing these only costs a refetch, a re-analysis or a re-download.
     var isDeletable: Bool {
         switch self {
-        case .temporary, .library, .networkCache, .analysis, .models, .diagnostics, .cachedMetadata, .updatePackages: true
+        case .library, .networkCache, .analysis, .models, .diagnostics, .updatePackages: true
         default: false
         }
     }
@@ -20,9 +20,10 @@ enum AppDataKind: String, CaseIterable, Hashable {
     /// Kinds the current platform can produce.
     static var visible: [AppDataKind] {
         #if os(macOS)
-        // The Mac temporary folder is shared with other apps, so it is not
-        // counted; update IPAs are only saved to Documents on iOS.
-        allCases.filter { $0 != .temporary && $0 != .updatePackages }
+        // Update IPAs are only saved to Documents on iOS. (The Mac
+        // temporary folder is shared, so it is never counted either;
+        // see appDataLocations.)
+        allCases.filter { $0 != .updatePackages }
         #else
         // AutoMix analysis snapshots live in Caches on iOS too, so the
         // analysis row is real (and deletable) here; only models are Mac-only.
@@ -96,16 +97,20 @@ actor StorageUsageReader {
     let downloadDirectory: URL
     let volumeURL: URL
     let documentsDirectory: URL?
+    /// Cached songs' lyrics/artwork: counted with the image cache, one row.
+    let cachedMetadataDirectory: URL?
     let appDataLocations: [AppDataLocation]
 
     init(roots: [URL], imageDirectory: URL, musicCacheDirectories: [URL], downloadDirectory: URL, volumeURL: URL,
-         documentsDirectory: URL? = nil, appDataLocations: [AppDataLocation] = []) {
+         documentsDirectory: URL? = nil, cachedMetadataDirectory: URL? = nil,
+         appDataLocations: [AppDataLocation] = []) {
         self.roots = roots
         self.imageDirectory = imageDirectory.standardizedFileURL
         self.musicCacheDirectories = musicCacheDirectories.map(\.standardizedFileURL)
         self.downloadDirectory = downloadDirectory.standardizedFileURL
         self.volumeURL = volumeURL
         self.documentsDirectory = documentsDirectory?.standardizedFileURL
+        self.cachedMetadataDirectory = cachedMetadataDirectory?.standardizedFileURL
         self.appDataLocations = appDataLocations.map { .init(kind: $0.kind, url: $0.url.standardizedFileURL) }
     }
 
@@ -129,7 +134,8 @@ actor StorageUsageReader {
                 guard info.isSymbolicLink != true, info.isRegularFile == true else { return }
                 let size = Int64(max(0, info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0))
                 let category: StorageCategory
-                if Self.contains(url, in: imageDirectory) || Self.contains(url, in: motionCoverDirectory) {
+                if Self.contains(url, in: imageDirectory) || Self.contains(url, in: motionCoverDirectory)
+                    || cachedMetadataDirectory.map({ Self.contains(url, in: $0) }) == true {
                     category = .imageCache
                 } else if musicCacheDirectories.contains(where: { Self.contains(url, in: $0) }) {
                     category = .musicCache

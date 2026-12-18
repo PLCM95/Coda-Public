@@ -299,7 +299,7 @@ extension View {
 extension StorageItem {
     var title: String {
         switch self {
-        case .cache(.imageCache): String(localized: "图片缓存")
+        case .cache(.imageCache): String(localized: "图片与歌词缓存")
         case .cache: String(localized: "歌曲缓存")
         case .appData(let kind): kind.title
         }
@@ -307,7 +307,7 @@ extension StorageItem {
 
     var detail: String {
         switch self {
-        case .cache(.imageCache): String(localized: "浏览时加载的封面、动态封面与图片。删除后保留已下载歌曲的封面。")
+        case .cache(.imageCache): String(localized: "浏览时加载的封面、动态封面、图片与缓存歌曲的歌词。删除后保留已下载歌曲的封面与歌词，联网时重新获取。")
         case .cache: String(localized: "暂存最近播放的歌曲，包括汽水音乐解密后的音频，不含已下载音乐。")
         case .appData(let kind): kind.detail
         }
@@ -325,17 +325,14 @@ extension StorageItem {
 extension AppDataKind {
     var title: String {
         switch self {
-        case .temporary: String(localized: "临时文件")
         case .library: String(localized: "歌单与曲库快照")
-        case .networkCache: String(localized: "网络缓存")
+        case .networkCache: String(localized: "临时与网络缓存")
         case .analysis: String(localized: "音频分析")
         case .models: String(localized: "人声分离模型")
         case .diagnostics: String(localized: "诊断记录")
         case .offlineIndex: String(localized: "下载索引")
-        case .cachedMetadata: String(localized: "缓存歌词与封面")
-        case .listeningLog: String(localized: "听歌日志")
+        case .listeningLog: String(localized: "听歌日志与历史")
         case .plugins: String(localized: "插件与自定义源")
-        case .playbackHistory: String(localized: "播放历史")
         case .account: String(localized: "账号资料")
         case .application: String(localized: "应用本体")
         case .updatePackages: String(localized: "更新安装包")
@@ -345,17 +342,14 @@ extension AppDataKind {
 
     var detail: String {
         switch self {
-        case .temporary: String(localized: "未完成或中断的网络下载、上传等临时文件，可放心删除。")
         case .library: String(localized: "已打开歌单与平台曲库目录的本地副本，用于加快加载和离线浏览。删除后联网时重新获取。")
-        case .networkCache: String(localized: "系统保存的接口响应、歌词索引与网页缓存（不含登录数据）。删除后部分页面首次加载会稍慢，歌词索引会重新下载。")
+        case .networkCache: String(localized: "接口响应、歌词索引、网页缓存（不含登录数据）与未完成下载的临时文件。删除后部分页面首次加载会稍慢，歌词索引会重新下载；最近 10 分钟的临时文件会保留。")
         case .analysis: String(localized: "自动混音为播放过的歌曲计算的节拍与响度分析。删除后在需要时重新分析。")
         case .models: String(localized: "已停用的增强过渡曾下载的模型文件，可放心删除。")
         case .diagnostics: String(localized: "播放过渡采样、调试记录与登录诊断，仅用于排查问题。")
         case .offlineIndex: String(localized: "已下载歌曲的索引，删除下载时一并移除。")
-        case .cachedMetadata: String(localized: "缓存歌曲的歌词与封面，用于断网时显示。删除不影响已下载歌曲，联网时重新获取。")
-        case .listeningLog: String(localized: "本地排行与听歌报告的数据来源，仅显示占用，不可在此删除。")
+        case .listeningLog: String(localized: "本地排行与听歌报告的数据来源，以及最近播放与最近收藏记录，仅显示占用，不可在此删除。")
         case .plugins: String(localized: "已安装的插件、插件数据与自定义音源，仅显示占用，在对应管理页移除。")
-        case .playbackHistory: String(localized: "最近播放与最近收藏记录，仅显示占用。")
         case .account: String(localized: "登录凭据、账号信息与设备标识，退出登录后删除。")
         case .application: String(localized: "Coda 程序本身，卸载应用后释放。")
         case .updatePackages: String(localized: "下载到「文件」中的更新 IPA。删除不影响已安装的 Coda，需要时可重新下载。")
@@ -365,17 +359,14 @@ extension AppDataKind {
 
     var icon: String {
         switch self {
-        case .temporary: "hourglass"
         case .library: "music.note.list"
         case .networkCache: "network"
         case .analysis: "waveform"
         case .models: "cpu"
         case .diagnostics: "stethoscope"
         case .offlineIndex: "list.bullet.rectangle"
-        case .cachedMetadata: "text.quote"
         case .listeningLog: "chart.bar"
         case .plugins: "puzzlepiece.extension"
-        case .playbackHistory: "clock.arrow.circlepath"
         case .account: "person.crop.circle"
         case .application: "app"
         case .updatePackages: "shippingbox"
