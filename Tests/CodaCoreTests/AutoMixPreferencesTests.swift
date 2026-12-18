@@ -47,19 +47,37 @@ import Testing
         #expect(AutoMixPreferences(defaults: defaults).configuration == AutoMixPreferences(defaults: makeDefaults()).configuration)
     }
 
-    /// Values stored under the old defaults survive the new defaults:
-    /// defaults only apply to fresh installs and `reset()`.
-    @Test func storedValuesSurviveNewDefaults() {
+    /// One-time migration: values still equal to the old defaults
+    /// (8 bars / tail-cut 4 / 5%) move to the new restrained defaults;
+    /// values the listener changed away from the old defaults stay.
+    @Test func legacyDefaultsMigrateOnce() {
         let defaults = makeDefaults()
+        defaults.set(8, forKey: "autoMix.transitionBars")
+        defaults.set(4, forKey: "autoMix.tailCutBars")
+        defaults.set(5.0, forKey: "autoMix.maximumTempoAdjustmentPercent")
+        let migrated = AutoMixPreferences(defaults: defaults).configuration
+        #expect(migrated.transitionBars == 4)
+        #expect(migrated.tailCutBars == 2)
+        #expect(migrated.maximumTempoAdjustmentPercent == 8)
+
+        // After migration the old values may be chosen again freely.
         let preferences = AutoMixPreferences(defaults: defaults)
         preferences.transitionBars = .eight
-        preferences.tailCutBars = .four
         preferences.maximumTempoAdjustmentPercent = 5
-
         let reloaded = AutoMixPreferences(defaults: defaults).configuration
         #expect(reloaded.transitionBars == 8)
-        #expect(reloaded.tailCutBars == 4)
         #expect(reloaded.maximumTempoAdjustmentPercent == 5)
+    }
+
+    @Test func manuallyChangedValuesSurviveMigration() {
+        let defaults = makeDefaults()
+        defaults.set(16, forKey: "autoMix.transitionBars")
+        defaults.set(0, forKey: "autoMix.tailCutBars")
+        defaults.set(3.0, forKey: "autoMix.maximumTempoAdjustmentPercent")
+        let configuration = AutoMixPreferences(defaults: defaults).configuration
+        #expect(configuration.transitionBars == 16)
+        #expect(configuration.tailCutBars == 0)
+        #expect(configuration.maximumTempoAdjustmentPercent == 3)
     }
 
     /// The analyzer looks the compiled model up in the package's resource bundle.
@@ -168,6 +186,9 @@ import Testing
         #expect(plan.duration == 3)
         #expect(plan.outgoingEndPlaybackRate == 1)
         #expect(plan.incomingStartPlaybackRate == 1)
+        #expect(plan.style == .echoOut)
+        #expect(plan.styleReason == "tempo-gap")
+        #expect(abs(plan.echoDelaySeconds - 0.375) < 0.001)
     }
 
     @Test func keyCompatibilityScalesOverlap() throws {
@@ -183,7 +204,12 @@ import Testing
             outgoing: outgoing, incoming: incoming, keyCompatibility: .compatible
         ))
         #expect(abs(unknown.duration - 8) < 0.01)
-        #expect(abs(clashing.duration - 4) < 0.01)
+        #expect(unknown.style == .blend)
+        // Clashing keys exit through an echo tail (~1.5 bars) instead
+        // of a shortened clashing blend.
+        #expect(abs(clashing.duration - 3) < 0.01)
+        #expect(clashing.style == .echoOut)
+        #expect(clashing.eqProfile == .endBassSwap)
         #expect(abs(compatible.duration - 12) < 0.01)
     }
 
@@ -205,7 +231,8 @@ import Testing
             outgoing: analysis(bpm: 120, key: cMajor),
             incoming: analysis(bpm: 120, key: fSharpMajor)
         ))
-        #expect(abs(plan.duration - 4) < 0.01)
+        #expect(plan.style == .echoOut)
+        #expect(abs(plan.duration - 3) < 0.01)
     }
 
     @Test func loudnessDifferenceIsCompensatedHalfAndHalf() throws {
@@ -220,7 +247,68 @@ import Testing
             outgoing: analysis(bpm: 120, loudness: -6),
             incoming: analysis(bpm: 120, loudness: -30)
         ))
-        #expect(extreme.outgoingGainDecibels == -6)
+        // Split compensation plus the common offset toward -16 LUFS
+        // (mean -18, so +2), each deck clamped to ±6 dB.
+        #expect(extreme.outgoingGainDecibels == -4)
         #expect(extreme.incomingGainDecibels == 6)
+        // Unknown true peaks assume -0.3 dBTP; +6 dB compensation and
+        // coherent midpoint summing must engage the limiter.
+        #expect(extreme.limiterDecibels < -3)
+    }
+
+    @Test func silenceTrimAlignsFallbackAndIncomingStart() throws {
+        var incoming = analysis(bpm: 120)
+        incoming = AutoMixTrackAnalysis(
+            bpm: incoming.bpm, confidence: incoming.confidence,
+            beats: incoming.beats, downbeats: incoming.downbeats,
+            regionStart: 0,
+            normalizedEnergy: incoming.normalizedEnergy,
+            loudnessDecibels: (0..<incoming.loudnessDecibels.count).map {
+                $0 < 150 ? -90 : -14
+            },
+            lowFrequencyRatios: incoming.lowFrequencyRatios,
+            midFrequencyRatios: incoming.midFrequencyRatios,
+            highFrequencyRatios: incoming.highFrequencyRatios,
+            spectralNovelty: incoming.spectralNovelty,
+            modelBeatActivations: incoming.modelBeatActivations,
+            modelDownbeatActivations: incoming.modelDownbeatActivations,
+            featureStatistics: incoming.featureStatistics,
+            finalAllZeroSegmentCount: 0, analyzedSegmentCount: 1)
+        #expect(abs((incoming.leadingSilenceEnd ?? -1) - 3) < 0.1)
+        let plan = try #require(makePlan(
+            outgoing: analysis(bpm: 120), incoming: incoming))
+        #expect(plan.incomingStartTime >= 2.9)
+    }
+
+    @Test func gatedLUFSAndLimiterMath() {
+        // Constant -14 dBFS mean square gates to about -14.7 LUFS
+        // (the -0.691 BS.1770 constant).
+        let meanSquare = [Double](repeating: pow(10, -1.4), count: 500)
+        let lufs = AutoMixTrackAnalysis.gatedLUFS(meanSquare: meanSquare)
+        #expect(abs((lufs ?? 0) - (-14.691)) < 0.01)
+        #expect(AutoMixFadeEnvelope.limiterGain(
+            at: 0, limiterDecibels: -3) == 1)
+        #expect(AutoMixFadeEnvelope.limiterGain(
+            at: 1, limiterDecibels: -3) == 1)
+        #expect(abs(Double(AutoMixFadeEnvelope.limiterGain(
+            at: 0.5, limiterDecibels: -3)) - pow(10, -3.0 / 20)) < 0.001)
+        // Echo wet opens then fully closes so the deck can be cleared.
+        #expect(AutoMixFadeEnvelope.echoWetMix(at: 0) == 0)
+        #expect(AutoMixFadeEnvelope.echoWetMix(at: 0.4) > 0.3)
+        #expect(AutoMixFadeEnvelope.echoWetMix(at: 1) == 0)
+    }
+
+    @Test func eqProfilesHandBandsInOrder() {
+        let early = AutoMixEqualizerEnvelope.adjustments(
+            at: 0.2, profile: .staggered)
+        // Highs move first, lows still belong to the outgoing deck.
+        #expect(early.outgoing.high < -1)
+        #expect(early.outgoing.low == 0)
+        let late = AutoMixEqualizerEnvelope.adjustments(
+            at: 0.7, profile: .endBassSwap)
+        #expect(late.outgoing.low > -6)
+        let center = AutoMixEqualizerEnvelope.adjustments(
+            at: 0.7, profile: .centerBassSwap)
+        #expect(center.outgoing.low < late.outgoing.low)
     }
 }

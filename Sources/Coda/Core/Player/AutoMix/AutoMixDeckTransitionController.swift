@@ -286,10 +286,19 @@ final class AutoMixDeckTransitionController {
         preparedTransition = nil
         activeTransition = transition
         PlaybackDiagnostics.note(
-            "automix deck begin \(transition.identifier) gainDB="
+            "automix deck begin \(transition.identifier) "
+                + "style=\(transition.plan.style.rawValue)/\(transition.plan.styleReason) "
+                + "eq=\(transition.plan.eqProfile.rawValue) gainDB="
                 + String(format: "%+.1f/%+.1f",
                          transition.plan.outgoingGainDecibels,
-                         transition.plan.incomingGainDecibels))
+                         transition.plan.incomingGainDecibels)
+                + " limiterDB="
+                + String(format: "%+.1f", transition.plan.limiterDecibels))
+        if transition.plan.style == .echoOut {
+            decks[transition.outgoingDeckIndex]
+                .prepareAutoMixEcho(
+                    delaySeconds: transition.plan.echoDelaySeconds)
+        }
         deckGains[
             transition.outgoingDeckIndex
         ] = 1
@@ -335,16 +344,32 @@ final class AutoMixDeckTransitionController {
                 // envelope: the outgoing offset ramps in, the incoming
                 // offset releases by the end, so the incoming track lands
                 // at native level. Clamped again here at ±6 dB per deck.
-                let gains =
-                    AutoMixFadeEnvelope.gains(
+                let outgoingGainDB = min(
+                    max(current.plan.outgoingGainDecibels, -6), 6)
+                let incomingGainDB = min(
+                    max(current.plan.incomingGainDecibels, -6), 6)
+                let gains: (outgoing: Float, incoming: Float)
+                if current.plan.style == .echoOut {
+                    gains = AutoMixFadeEnvelope.echoOutGains(
                         at: progress,
-                        curve:
-                            current.plan.fadeCurve,
-                        outgoingGainDecibels: min(
-                            max(current.plan.outgoingGainDecibels, -6), 6),
-                        incomingGainDecibels: min(
-                            max(current.plan.incomingGainDecibels, -6), 6)
-                    )
+                        outgoingGainDecibels: outgoingGainDB,
+                        incomingGainDecibels: incomingGainDB,
+                        limiterDecibels: current.plan.limiterDecibels)
+                    self.decks[current.outgoingDeckIndex]
+                        .setAutoMixEchoWetMix(
+                            AutoMixFadeEnvelope.echoWetMix(at: progress))
+                } else {
+                    let base = AutoMixFadeEnvelope.gains(
+                        at: progress,
+                        curve: current.plan.fadeCurve,
+                        outgoingGainDecibels: outgoingGainDB,
+                        incomingGainDecibels: incomingGainDB)
+                    let limiter = AutoMixFadeEnvelope.limiterGain(
+                        at: progress,
+                        limiterDecibels: current.plan.limiterDecibels)
+                    gains = (base.outgoing * limiter,
+                             base.incoming * limiter)
+                }
                 self.deckGains[
                     current.outgoingDeckIndex
                 ] = gains.outgoing
@@ -584,7 +609,9 @@ final class AutoMixDeckTransitionController {
     ) {
         let adjustments =
             AutoMixEqualizerEnvelope
-                .adjustments(at: progress)
+                .adjustments(
+                    at: progress,
+                    profile: transition.plan.eqProfile)
         decks[
             transition.outgoingDeckIndex
         ].setAutoMixEqualizer(
@@ -610,6 +637,7 @@ final class AutoMixDeckTransitionController {
     private func resetAutoMixEqualizers() {
         for deck in decks {
             deck.resetAutoMixEqualizer()
+            deck.resetAutoMixEcho()
         }
     }
 

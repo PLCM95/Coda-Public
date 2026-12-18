@@ -133,6 +133,10 @@ final class AutoMixPlaybackCoordinator {
     private let analyzer: AutoMixAudioAnalyzer
     private let resolve: @MainActor (Track) async throws -> AutoMixIncomingSource
     private let discard: @MainActor (AutoMixIncomingSource) -> Void
+    /// Timed-lyric sung intervals for a track, when already available
+    /// locally (current song's loaded lyrics, stored offline lyrics).
+    /// Never fetches over the network for a transition.
+    private let vocalIntervals: @MainActor (Track) async -> [AutoMixVocalInterval]
 
     private var planningTask: Task<Void, Never>?
     private var deckPreparationTask: Task<Void, Never>?
@@ -150,12 +154,27 @@ final class AutoMixPlaybackCoordinator {
 
     init(engine: AudioPlaybackEngine, analyzer: AutoMixAudioAnalyzer,
          resolve: @escaping @MainActor (Track) async throws -> AutoMixIncomingSource,
-         discard: @escaping @MainActor (AutoMixIncomingSource) -> Void) {
+         discard: @escaping @MainActor (AutoMixIncomingSource) -> Void,
+         vocalIntervals: @escaping @MainActor (Track) async -> [AutoMixVocalInterval] = { _ in [] }) {
         self.engine = engine
         self.analyzer = analyzer
         self.resolve = resolve
         self.discard = discard
+        self.vocalIntervals = vocalIntervals
         bindEngine()
+    }
+
+    /// Attaches lyric vocal intervals to a pair analysis; sides without
+    /// lyrics keep the heuristic vocal-activity series.
+    private func withVocalIntervals(
+        _ pair: AutoMixPairAnalysis, outgoing: Track, incoming: Track
+    ) async -> AutoMixPairAnalysis {
+        var outgoingAnalysis = pair.outgoing
+        var incomingAnalysis = pair.incoming
+        outgoingAnalysis.vocalIntervals = await vocalIntervals(outgoing)
+        incomingAnalysis.vocalIntervals = await vocalIntervals(incoming)
+        return AutoMixPairAnalysis(
+            outgoing: outgoingAnalysis, incoming: incomingAnalysis)
     }
 
     /// A hand-over is under way or ready; the player must not advance alone.
@@ -428,7 +447,9 @@ final class AutoMixPlaybackCoordinator {
             outgoingID: outgoing.id, outgoingQuality: outgoingQuality, outgoingDuration: outgoingDuration,
             incomingID: incoming.id, incomingQuality: incomingQuality, incomingDuration: incomingDuration) {
             PlaybackDiagnostics.note("automix analysis \(outgoing.id)->\(incoming.id) source=disk-cache")
-            return AnalysisOutcome(analysis: pair)
+            return AnalysisOutcome(
+                analysis: await withVocalIntervals(
+                    pair, outgoing: outgoing, incoming: incoming))
         }
 
         // Yield while playback is starved: analysis is CPU work, and the
@@ -473,7 +494,9 @@ final class AutoMixPlaybackCoordinator {
             incomingID: incoming.id, incomingQuality: incomingFile.quality, incomingDuration: incomingDuration) {
             PlaybackDiagnostics.note("automix analysis \(outgoing.id)->\(incoming.id) source=disk-cache "
                 + "out=\(outgoingFile.origin) in=\(incomingFile.origin)")
-            return AnalysisOutcome(analysis: pair)
+            return AnalysisOutcome(
+                analysis: await withVocalIntervals(
+                    pair, outgoing: outgoing, incoming: incoming))
         }
 
         do {
@@ -506,8 +529,12 @@ final class AutoMixPlaybackCoordinator {
                 + "regions=tail\(Int(Tuning.regionDuration))+head\(Int(Tuning.regionDuration)) "
                 + "out=\(outgoingFile.origin)/\(outgoingFile.quality ?? "?") "
                 + "in=\(incomingFile.origin)/\(incomingFile.quality ?? "?")")
-            return AnalysisOutcome(analysis: AutoMixPairAnalysis(
-                outgoing: outgoingAnalysis, incoming: incomingAnalysis))
+            return AnalysisOutcome(
+                analysis: await withVocalIntervals(
+                    AutoMixPairAnalysis(
+                        outgoing: outgoingAnalysis,
+                        incoming: incomingAnalysis),
+                    outgoing: outgoing, incoming: incoming))
         } catch {
             if error is CancellationError {
                 return AnalysisOutcome(fallbackReason: "cancelled")
@@ -622,10 +649,12 @@ final class AutoMixPlaybackCoordinator {
         } ?? "n/a"
         let confidence = plan.confidence.map { String(format: "%.2f", $0) } ?? "n/a"
         return "automix plan \(outgoing.id)->\(incoming.id) \(plan.kind.rawValue) "
+            + "style=\(plan.style.rawValue)/\(plan.styleReason) eq=\(plan.eqProfile.rawValue) "
             + "out=\(Int(plan.outgoingStartTime)) in=\(Int(plan.incomingStartTime)) "
             + "len=\(String(format: "%.1f", plan.duration)) bpm=\(bpm) key=\(key) "
             + "conf=\(confidence) "
             + "gainDB=\(String(format: "%+.1f/%+.1f", plan.outgoingGainDecibels, plan.incomingGainDecibels)) "
+            + "limiterDB=\(String(format: "%+.1f", plan.limiterDecibels)) "
             + "fallback=\(fallbackReason ?? "none")"
     }
 
@@ -708,7 +737,7 @@ private enum AutoMixAnalysisDiskCache {
         case head
     }
 
-    private static let version = 2
+    private static let version = 3
     private static let maximumEntries = 200
     private static let maximumBytes: Int64 = 32 * 1_000_000
 
@@ -746,6 +775,8 @@ private enum AutoMixAnalysisDiskCache {
         let phraseAnchorBeatIndex: Int
         let analyzedRegion: String
         let analyzedDuration: Double
+        let kWeightedMeanSquare: Data
+        let truePeakDecibels: Double
     }
 
     private static var directory: URL {
@@ -819,6 +850,8 @@ private enum AutoMixAnalysisDiskCache {
         default: region == .tail ? .tail60 : .head60
         }
         analysis.analyzedDuration = snapshot.analyzedDuration
+        analysis.kWeightedMeanSquare = floats(from: snapshot.kWeightedMeanSquare)
+        analysis.truePeakDecibels = snapshot.truePeakDecibels
         return analysis
     }
 
@@ -861,7 +894,9 @@ private enum AutoMixAnalysisDiskCache {
             case .head60: "head60"
             case .tail60: "tail60"
             },
-            analyzedDuration: analysis.analyzedDuration)
+            analyzedDuration: analysis.analyzedDuration,
+            kWeightedMeanSquare: data(from: analysis.kWeightedMeanSquare),
+            truePeakDecibels: analysis.truePeakDecibels)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         guard let data = try? encoder.encode(snapshot) else { return }

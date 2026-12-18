@@ -211,6 +211,14 @@ nonisolated struct AutoMixSpectralProfile: Sendable {
     let high: Float
 }
 
+/// One sung interval from timed lyrics (line or word timings). The
+/// transition scorer treats these as ground truth for vocal presence,
+/// which the mid-band heuristic can only guess at.
+nonisolated struct AutoMixVocalInterval: Equatable, Sendable {
+    let start: TimeInterval
+    let end: TimeInterval
+}
+
 nonisolated struct AutoMixTrackAnalysis: Sendable {
     let bpm: Double
     let confidence: Double
@@ -244,6 +252,126 @@ nonisolated struct AutoMixTrackAnalysis: Sendable {
     /// its absolute extent. Series and beats only cover that extent.
     var analyzedRegion: AutoMixAnalysisRegion = .fullTrack
     var analyzedDuration: TimeInterval = 0
+    /// Per-frame K-weighted mean square (BS.1770 pre-filter + RLB) at
+    /// 50 fps, mono; empty for analyses from before this field existed.
+    var kWeightedMeanSquare: [Float] = []
+    /// Estimated true peak of the analyzed region in dBTP (sample peak
+    /// plus inter-sample overshoot estimate); -120 when unknown.
+    var truePeakDecibels: Double = -120
+    /// Sung intervals from timed lyrics, attached by the coordinator when
+    /// lyrics are already available; empty means "use the heuristic".
+    var vocalIntervals: [AutoMixVocalInterval] = []
+
+    /// First moment the head region rises above the -60 dBFS silence
+    /// threshold (sustained for 3 frames). Nil unless this analysis
+    /// starts at the track's beginning.
+    var leadingSilenceEnd: TimeInterval? {
+        guard regionStart <= 0.01, !loudnessDecibels.isEmpty else { return nil }
+        return Self.silenceBoundary(in: loudnessDecibels, fromStart: true)
+            .map { regionStart + $0 }
+    }
+
+    /// Last moment the tail region is above the silence threshold.
+    /// Nil unless this analysis reaches the track's end (tail region).
+    var trailingSilenceStart: TimeInterval? {
+        guard analyzedRegion == .tail60 || analyzedRegion == .fullTrack,
+              !loudnessDecibels.isEmpty else { return nil }
+        return Self.silenceBoundary(in: loudnessDecibels, fromStart: false)
+            .map { regionStart + $0 }
+    }
+
+    private static func silenceBoundary(
+        in loudness: [Float], fromStart: Bool
+    ) -> TimeInterval? {
+        let threshold: Float = -60
+        let sustain = 3
+        let indices = fromStart
+            ? Array(loudness.indices)
+            : Array(loudness.indices.reversed())
+        var run = 0
+        for index in indices {
+            if loudness[index] > threshold {
+                run += 1
+                if run >= sustain {
+                    let edge = fromStart
+                        ? index - sustain + 1
+                        : index + sustain - 1
+                    return Double(edge) / 50
+                }
+            } else {
+                run = 0
+            }
+        }
+        return nil
+    }
+
+    /// Gated integrated loudness (LUFS) of a window, BS.1770 style:
+    /// 400 ms blocks at 75% overlap over the K-weighted mean square,
+    /// absolute gate -70 LUFS then relative gate -10 LU. Falls back to
+    /// the plain RMS loudness series when no K-weighted data exists.
+    /// Mono analysis, so this reads ~3 LU below a stereo sum; only
+    /// differences between tracks are used for compensation.
+    func integratedLUFS(
+        from start: TimeInterval, duration: TimeInterval
+    ) -> Double? {
+        let startFrame = max(Int(((start - regionStart) * 50).rounded()), 0)
+        let frameCount = max(Int((duration * 50).rounded()), 1)
+        if !kWeightedMeanSquare.isEmpty {
+            let slice = Array(kWeightedMeanSquare.dropFirst(startFrame).prefix(frameCount))
+            return Self.gatedLUFS(meanSquare: slice.map { Double($0) })
+        }
+        let slice = Array(loudnessDecibels.dropFirst(startFrame).prefix(frameCount))
+        guard !slice.isEmpty else { return nil }
+        return Self.gatedLUFS(meanSquare: slice.map {
+            pow(10, Double($0) / 10)
+        })
+    }
+
+    static func gatedLUFS(meanSquare: [Double]) -> Double? {
+        let blockFrames = 20
+        let hopFrames = 5
+        guard meanSquare.count >= 1 else { return nil }
+        var blocks: [Double] = []
+        if meanSquare.count <= blockFrames {
+            blocks = [meanSquare.reduce(0, +) / Double(meanSquare.count)]
+        } else {
+            var start = 0
+            while start + blockFrames <= meanSquare.count {
+                blocks.append(
+                    meanSquare[start..<(start + blockFrames)].reduce(0, +)
+                        / Double(blockFrames))
+                start += hopFrames
+            }
+        }
+        func loudness(_ meanSquare: Double) -> Double {
+            -0.691 + 10 * log10(max(meanSquare, 1e-12))
+        }
+        let absoluteGated = blocks.filter { loudness($0) > -70 }
+        guard !absoluteGated.isEmpty else { return nil }
+        let ungated = loudness(
+            absoluteGated.reduce(0, +) / Double(absoluteGated.count))
+        let relativeGated = absoluteGated.filter {
+            loudness($0) > ungated - 10
+        }
+        let kept = relativeGated.isEmpty ? absoluteGated : relativeGated
+        return loudness(kept.reduce(0, +) / Double(kept.count))
+    }
+
+    /// Lyric-based vocal presence at a time, 0...1 with 150 ms edge
+    /// fades; nil when no lyric intervals are attached.
+    func lyricVocalPresence(at absoluteTime: TimeInterval) -> Double? {
+        guard !vocalIntervals.isEmpty else { return nil }
+        var presence = 0.0
+        for interval in vocalIntervals {
+            if absoluteTime >= interval.start, absoluteTime <= interval.end {
+                let edge = min(
+                    absoluteTime - interval.start,
+                    interval.end - absoluteTime)
+                presence = max(presence, min(max(edge / 0.15, 0.35), 1))
+            }
+        }
+        return presence
+    }
 
     func energy(at absoluteTime: TimeInterval) -> Float {
         value(
@@ -669,6 +797,10 @@ actor AutoMixAudioAnalyzer {
                 features.chromaProfile,
             vocalActivity:
                 features.vocalActivity,
+            kWeightedMeanSquare:
+                features.kWeightedMeanSquare,
+            truePeakDecibels:
+                features.truePeakDecibels,
             featureStatistics:
                 BeatNetFeatureStatistics(
                     values: features.values
@@ -757,6 +889,7 @@ actor AutoMixAudioAnalyzer {
         var modelBeatActivations = weightSums
         var modelDownbeatActivations = weightSums
         var vocalActivity = weightSums
+        var kWeightedMeanSquare = weightSums
 
         var weightedBeats: [(time: TimeInterval, weight: Double)] = []
         var weightedDownbeats: [(time: TimeInterval, weight: Double)] = []
@@ -809,7 +942,8 @@ actor AutoMixAudioAnalyzer {
                 spectralNovelty: &spectralNovelty,
                 modelBeatActivations: &modelBeatActivations,
                 modelDownbeatActivations: &modelDownbeatActivations,
-                vocalActivity: &vocalActivity
+                vocalActivity: &vocalActivity,
+                kWeightedMeanSquare: &kWeightedMeanSquare
             )
 
             let coreStart = coreStarts[index]
@@ -961,7 +1095,9 @@ actor AutoMixAudioAnalyzer {
             vocalActivity: normalizedSeries(vocalActivity),
             phraseAnchorBeatIndex: phraseAnchorBeatIndex,
             analyzedRegion: region,
-            analyzedDuration: regionDuration
+            analyzedDuration: regionDuration,
+            kWeightedMeanSquare: normalizedSeries(kWeightedMeanSquare),
+            truePeakDecibels: sorted.map(\.truePeakDecibels).max() ?? -120
         )
     }
 
@@ -984,7 +1120,8 @@ actor AutoMixAudioAnalyzer {
         spectralNovelty: inout [Float],
         modelBeatActivations: inout [Float],
         modelDownbeatActivations: inout [Float],
-        vocalActivity: inout [Float]
+        vocalActivity: inout [Float],
+        kWeightedMeanSquare: inout [Float]
     ) {
         let frameLimit = min(
             segment.normalizedEnergy.count,
@@ -1024,6 +1161,8 @@ actor AutoMixAudioAnalyzer {
                 w * value(segment.modelDownbeatActivations, at: offset)
             vocalActivity[frame] +=
                 w * value(segment.vocalActivity, at: offset)
+            kWeightedMeanSquare[frame] +=
+                w * value(segment.kWeightedMeanSquare, at: offset)
         }
     }
 
@@ -1475,6 +1614,8 @@ nonisolated enum BeatNetTemporalDecoder {
         spectralNovelty: [Float],
         chromaProfile: [Float] = [],
         vocalActivity: [Float] = [],
+        kWeightedMeanSquare: [Float] = [],
+        truePeakDecibels: Double = -120,
         featureStatistics: BeatNetFeatureStatistics,
         finalAllZeroSegmentCount: Int,
         analyzedSegmentCount: Int,
@@ -1597,7 +1738,9 @@ nonisolated enum BeatNetTemporalDecoder {
             vocalActivity: vocalActivity,
             phraseAnchorBeatIndex:
                 downbeatFrames.isEmpty ? -1 : downbeatPhase,
-            analyzedDuration: analyzedDuration
+            analyzedDuration: analyzedDuration,
+            kWeightedMeanSquare: kWeightedMeanSquare,
+            truePeakDecibels: truePeakDecibels
         )
     }
 

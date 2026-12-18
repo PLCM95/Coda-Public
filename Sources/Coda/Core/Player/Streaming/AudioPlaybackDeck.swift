@@ -36,6 +36,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
     /// The three-band EQ AutoMix moves during a hand-over; flat otherwise.
     private let autoMixEqualizer = AutoMixEqualizerProcessor()
+    private let autoMixEcho = AutoMixEchoProcessor()
 
     var hasCurrentItem: Bool { itemID != nil }
     var sourceURL: URL? { source }
@@ -127,6 +128,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
         autoMixEqualizer.attach(to: player)
+        autoMixEcho.attach(to: player)
         if spectrumTapEnabled, let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
         }
@@ -178,6 +180,18 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 
     func resetAutoMixEqualizer() { setAutoMixEqualizer(lowGain: 0, midGain: 0, highGain: 0) }
 
+    /// Arms the echo-out tail: tempo-synced delay plus a short reverb,
+    /// both bypassed until `setAutoMixEchoWetMix` opens them.
+    func prepareAutoMixEcho(delaySeconds: TimeInterval) {
+        autoMixEcho.prepare(delaySeconds: delaySeconds)
+    }
+
+    func setAutoMixEchoWetMix(_ wetMix: Float) {
+        autoMixEcho.setWetMix(wetMix)
+    }
+
+    func resetAutoMixEcho() { autoMixEcho.reset() }
+
     func pause() {
         wantsPlayback = false
         // A muted initial load or seek keeps decoding until it can settle at the requested sample.
@@ -224,6 +238,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         error = nil
         startingID = nil
         resetAutoMixEqualizer()
+        resetAutoMixEcho()
         loadContinuation?.resume(returning: false)
         loadContinuation = nil
         transition(to: .idle)
@@ -360,4 +375,51 @@ final class AutoMixEqualizerProcessor {
             band.bypass = abs(gain) < 0.01
         }
     }
+}
+
+
+/// Echo-out tail for AutoMix hand-overs: a tempo-synced feedback delay
+/// into a short reverb, serial after the EQ in the deck's node chain.
+/// Bypassed (zero wet) outside echo-out transitions, so normal playback
+/// pays nothing. The wet mix is driven by the transition envelope; the
+/// dry signal is pulled down by the deck gain, leaving the tail to
+/// decay on the beat while the incoming track enters.
+@MainActor
+final class AutoMixEchoProcessor {
+    private var delay: AVAudioUnitDelay?
+    private var reverb: AVAudioUnitReverb?
+
+    func attach(to player: AudioPlayer) {
+        let delay = AVAudioUnitDelay()
+        delay.wetDryMix = 0
+        delay.feedback = 38
+        delay.lowPassCutoff = 6_000
+        delay.bypass = true
+        let reverb = AVAudioUnitReverb()
+        reverb.loadFactoryPreset(.mediumHall)
+        reverb.wetDryMix = 0
+        reverb.bypass = true
+        self.delay = delay
+        self.reverb = reverb
+        player.attach(nodes: [delay, reverb])
+    }
+
+    func prepare(delaySeconds: TimeInterval) {
+        guard let delay else { return }
+        delay.delayTime = min(max(delaySeconds, 0.05), 2)
+        delay.feedback = 38
+        delay.lowPassCutoff = 6_000
+    }
+
+    func setWetMix(_ wetMix: Float) {
+        let clamped = min(max(wetMix, 0), 1)
+        let isOff = clamped < 0.001
+        delay?.bypass = isOff
+        reverb?.bypass = isOff
+        // AVAudioUnitDelay/Reverb wetDryMix is 0...100 percent.
+        delay?.wetDryMix = clamped * 100
+        reverb?.wetDryMix = clamped * 45
+    }
+
+    func reset() { setWetMix(0) }
 }

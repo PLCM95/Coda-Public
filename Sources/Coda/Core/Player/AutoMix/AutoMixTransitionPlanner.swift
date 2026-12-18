@@ -21,6 +21,16 @@ nonisolated enum AutoMixKeyCompatibility: String, Sendable, Equatable {
     case unknown
 }
 
+/// How the hand-over is performed. `.blend` is the beat-matched overlap;
+/// `.echoOut` is the DJ escape hatch for pairs that should not overlap
+/// long (clashing key, wide tempo gap, dual vocals): the outgoing deck
+/// feeds a tempo-synced delay/reverb tail and is pulled down while the
+/// incoming track enters on the phrase.
+nonisolated enum AutoMixTransitionStyle: String, Sendable, Equatable {
+    case blend
+    case echoOut
+}
+
 struct AutoMixTransitionPlan: Equatable, Sendable {
     let kind: AutoMixTransitionKind
     let outgoingStartTime: TimeInterval
@@ -39,6 +49,16 @@ struct AutoMixTransitionPlan: Equatable, Sendable {
     /// the transition so neither deck steps in level.
     let outgoingGainDecibels: Double
     let incomingGainDecibels: Double
+    var style: AutoMixTransitionStyle = .blend
+    var eqProfile: AutoMixEQProfile = .staggered
+    /// Delay time for the echo-out tail (3/4 beat of the outgoing
+    /// tempo); 0 for blends.
+    var echoDelaySeconds: TimeInterval = 0
+    /// Extra midpoint attenuation (<= 0 dB) keeping the predicted
+    /// overlap true peak under the -1 dBTP ceiling.
+    var limiterDecibels: Double = 0
+    /// Why this style was chosen, for the diagnostics log.
+    var styleReason: String = "blend"
 }
 
 enum AutoMixTransitionPlanner {
@@ -100,6 +120,10 @@ enum AutoMixTransitionPlanner {
             return smartPlan
         }
 
+        // Even when smart planning failed, analysis silence bounds keep
+        // the fallback from overlapping two silences into a hole.
+        let incomingTrim = analysis?.incoming.leadingSilenceEnd ?? 0
+        let outgoingTrimEnd = analysis?.outgoing.trailingSilenceStart
         switch configuration.fallbackBehavior {
         case .crossfade:
             return fixedPlan(
@@ -110,7 +134,9 @@ enum AutoMixTransitionPlanner {
                 fadeCurve: configuration.fadeCurve,
                 outgoingEndOffset: estimatedTailCutDuration(
                     bars: configuration.tailCutBars
-                )
+                ),
+                incomingStartTime: incomingTrim,
+                outgoingEndTimeCap: outgoingTrimEnd
             )
         case .shortCrossfade:
             return fixedPlan(
@@ -121,7 +147,9 @@ enum AutoMixTransitionPlanner {
                 fadeCurve: configuration.fadeCurve,
                 outgoingEndOffset: estimatedTailCutDuration(
                     bars: configuration.tailCutBars
-                )
+                ),
+                incomingStartTime: incomingTrim,
+                outgoingEndTimeCap: outgoingTrimEnd
             )
         case .normal:
             return nil
@@ -167,7 +195,7 @@ enum AutoMixTransitionPlanner {
         )
         let outgoingSecondsPerBeat = 60 / analysis.outgoing.bpm
         let secondsPerBar = outgoingSecondsPerBeat * 4
-        let desiredOutgoingEnd = min(
+        var desiredOutgoingEnd = min(
             max(
                 outgoingDuration
                     - Double(configuration.tailCutBars) * secondsPerBar,
@@ -175,6 +203,13 @@ enum AutoMixTransitionPlanner {
             ),
             outgoingDuration
         )
+        // Trailing silence is not music: end the blend where the sound
+        // ends instead of fading through dead air.
+        if let trailingSilence = analysis.outgoing.trailingSilenceStart,
+           trailingSilence > outgoingDuration * 0.5,
+           trailingSilence < desiredOutgoingEnd {
+            desiredOutgoingEnd = max(trailingSilence, 1)
+        }
         let averageOutgoingRate = (1 + tempo.outgoingEndRate) / 2
         let averageIncomingRate = (tempo.incomingStartRate + 1) / 2
         let maximumDuration = min(
@@ -195,6 +230,37 @@ enum AutoMixTransitionPlanner {
             desiredDuration = min(
                 desiredDuration,
                 Self.clashingKeyMaximumDuration
+            )
+        }
+        // Style: pairs that should not overlap long exit through an
+        // echo tail instead of a shortened, still-clashing blend.
+        let vocalConflict = Self.vocalConflict(
+            outgoing: analysis.outgoing,
+            incoming: analysis.incoming,
+            desiredOutgoingEnd: desiredOutgoingEnd
+        )
+        let style: AutoMixTransitionStyle
+        let styleReason: String
+        if keyCompatibility == .clashing {
+            style = .echoOut
+            styleReason = "key-clash"
+        } else if !tempo.isExactMatch,
+                  tempo.maximumDuration <= Self.shortFadeDuration {
+            style = .echoOut
+            styleReason = "tempo-gap"
+        } else if vocalConflict {
+            style = .echoOut
+            styleReason = "dual-vocal"
+        } else {
+            style = .blend
+            styleReason = tempo.isExactMatch ? "beat-match" : "tempo-split"
+        }
+        if style == .echoOut {
+            // ~1.5 bars: long enough for the tail to speak, short
+            // enough that the clash never sustains.
+            desiredDuration = min(
+                max(1.5 * secondsPerBar, Self.shortFadeDuration),
+                5
             )
         }
         let transitionDuration = min(
@@ -228,17 +294,35 @@ enum AutoMixTransitionPlanner {
             incomingStartRate: tempo.incomingStartRate,
             transitionDuration: transitionDuration
         )
+        let limiter = limiterDecibels(
+            outgoing: analysis.outgoing,
+            incoming: analysis.incoming,
+            gains: gains
+        )
         return AutoMixTransitionPlan(
             kind: .smart,
             outgoingStartTime: candidate.outgoingStartTime,
             duration: transitionDuration,
             incomingStartTime: candidate.incomingStartTime,
-            outgoingEndPlaybackRate: tempo.outgoingEndRate,
-            incomingStartPlaybackRate: tempo.incomingStartRate,
+            outgoingEndPlaybackRate: style == .echoOut ? 1 : tempo.outgoingEndRate,
+            incomingStartPlaybackRate: style == .echoOut ? 1 : tempo.incomingStartRate,
             fadeCurve: configuration.fadeCurve,
             confidence: confidence,
             outgoingGainDecibels: gains.outgoing,
-            incomingGainDecibels: gains.incoming
+            incomingGainDecibels: gains.incoming,
+            style: style,
+            eqProfile: eqProfile(
+                style: style,
+                keyCompatibility: keyCompatibility,
+                outgoing: analysis.outgoing,
+                outgoingStart: candidate.outgoingStartTime,
+                incoming: analysis.incoming,
+                incomingStart: candidate.incomingStartTime
+            ),
+            echoDelaySeconds: style == .echoOut
+                ? outgoingSecondsPerBeat * 0.75 : 0,
+            limiterDecibels: limiter,
+            styleReason: styleReason
         )
     }
 
@@ -396,47 +480,105 @@ enum AutoMixTransitionPlanner {
             startRate: incomingStartRate,
             endRate: 1
         )
-        guard let outgoingDecibels = meanLoudnessDecibels(
-                  of: outgoing,
-                  from: outgoingStart,
-                  duration: outgoingContent
-              ),
-              let incomingDecibels = meanLoudnessDecibels(
-                  of: incoming,
-                  from: incomingStart,
-                  duration: incomingContent
-              ) else {
+        guard let outgoingDecibels = outgoing.integratedLUFS(
+                  from: outgoingStart, duration: outgoingContent),
+              let incomingDecibels = incoming.integratedLUFS(
+                  from: incomingStart, duration: incomingContent) else {
             return (0, 0)
         }
         let difference = outgoingDecibels - incomingDecibels
-        guard abs(difference) >= 1 else {
+        // Common offset toward the -16 LUFS reference (Sound Check
+        // target), capped at ±3 dB so the seam does not swell or dip
+        // against the tracks' native levels outside the overlap.
+        let mean = (outgoingDecibels + incomingDecibels) / 2
+        let common = min(max(-16 - mean, -3), 3)
+        guard abs(difference) >= 1 || abs(common) >= 1 else {
             return (0, 0)
         }
         let correction = min(
             max(difference, -2 * Self.maximumGainCompensationDecibels),
             2 * Self.maximumGainCompensationDecibels
         )
-        return (-correction / 2, correction / 2)
+        let limit = Self.maximumGainCompensationDecibels
+        return (
+            min(max(-correction / 2 + common, -limit), limit),
+            min(max(correction / 2 + common, -limit), limit)
+        )
     }
 
-    private static func meanLoudnessDecibels(
-        of analysis: AutoMixTrackAnalysis,
-        from start: TimeInterval,
-        duration: TimeInterval
-    ) -> Double? {
-        let sampleCount = max(Int((duration / 0.25).rounded()), 1)
-        var powerSum = 0.0
-        var usableCount = 0
-        for sampleIndex in 0...sampleCount {
-            let time = start
-                + duration * Double(sampleIndex) / Double(sampleCount)
-            let decibels = Double(analysis.loudness(at: time))
-            guard decibels.isFinite, decibels > -60 else { continue }
-            powerSum += pow(10, decibels / 10)
-            usableCount += 1
+    /// Midpoint attenuation keeping the predicted overlap peak under
+    /// -1 dBTP. Each deck's region true peak is raised by its
+    /// compensation gain; coherent kick alignment at the midpoint can
+    /// add ~3 dB over the louder deck alone. Unknown peaks (-120)
+    /// assume a mastered -0.3 dBTP ceiling, the common case.
+    static func limiterDecibels(
+        outgoing: AutoMixTrackAnalysis,
+        incoming: AutoMixTrackAnalysis,
+        gains: (outgoing: Double, incoming: Double)
+    ) -> Double {
+        func peak(_ analysis: AutoMixTrackAnalysis, _ gain: Double) -> Double {
+            let base = analysis.truePeakDecibels > -60
+                ? analysis.truePeakDecibels : -0.3
+            return base + gain
         }
-        guard usableCount > 0 else { return nil }
-        return 10 * log10(powerSum / Double(usableCount))
+        let predicted = max(
+            peak(outgoing, gains.outgoing),
+            peak(incoming, gains.incoming)
+        ) + 3
+        let ceiling = -1.0
+        return min(max(ceiling - predicted, -6), 0)
+    }
+
+    /// Both sides singing through the overlap window: lyric intervals
+    /// when attached, vocal-activity series otherwise.
+    private static func vocalConflict(
+        outgoing: AutoMixTrackAnalysis,
+        incoming: AutoMixTrackAnalysis,
+        desiredOutgoingEnd: TimeInterval
+    ) -> Bool {
+        func meanPresence(
+            _ analysis: AutoMixTrackAnalysis,
+            from start: TimeInterval, duration: TimeInterval
+        ) -> Double {
+            let samples = 12
+            var total = 0.0
+            for index in 0...samples {
+                let time = start + duration * Double(index) / Double(samples)
+                if let lyric = analysis.lyricVocalPresence(at: time) {
+                    total += lyric
+                } else {
+                    total += Double(analysis.vocalActivity(at: time))
+                }
+            }
+            return total / Double(samples + 1)
+        }
+        let outgoingPresence = meanPresence(
+            outgoing, from: max(desiredOutgoingEnd - 8, 0), duration: 8)
+        let incomingStart = incoming.leadingSilenceEnd ?? 0
+        let incomingPresence = meanPresence(
+            incoming, from: incomingStart, duration: 8)
+        return outgoingPresence > 0.55 && incomingPresence > 0.55
+    }
+
+    private static func eqProfile(
+        style: AutoMixTransitionStyle,
+        keyCompatibility: AutoMixKeyCompatibility,
+        outgoing: AutoMixTrackAnalysis,
+        outgoingStart: TimeInterval,
+        incoming: AutoMixTrackAnalysis,
+        incomingStart: TimeInterval
+    ) -> AutoMixEQProfile {
+        if style == .echoOut || keyCompatibility == .clashing {
+            return .endBassSwap
+        }
+        let outgoingEnergy = Double(AutoMixTransitionSignalMetrics.meanEnergy(
+            from: outgoingStart, duration: 2, analysis: outgoing))
+        let incomingEnergy = Double(AutoMixTransitionSignalMetrics.meanEnergy(
+            from: incomingStart, duration: 2, analysis: incoming))
+        if incomingEnergy > outgoingEnergy + 0.25 {
+            return .centerBassSwap
+        }
+        return .staggered
     }
 
     private static func fixedPlan(
@@ -445,16 +587,27 @@ enum AutoMixTransitionPlanner {
         outgoingDuration: TimeInterval,
         incomingDuration: TimeInterval,
         fadeCurve: AutoMixFadeCurve,
-        outgoingEndOffset: TimeInterval = 0
+        outgoingEndOffset: TimeInterval = 0,
+        incomingStartTime: TimeInterval = 0,
+        outgoingEndTimeCap: TimeInterval? = nil
     ) -> AutoMixTransitionPlan? {
-        let outgoingEndTime = min(
+        var outgoingEndTime = min(
             max(outgoingDuration - max(outgoingEndOffset, 0), 1),
             outgoingDuration
+        )
+        if let outgoingEndTimeCap,
+           outgoingEndTimeCap > outgoingDuration * 0.5,
+           outgoingEndTimeCap < outgoingEndTime {
+            outgoingEndTime = max(outgoingEndTimeCap, 1)
+        }
+        let incomingStart = min(
+            max(incomingStartTime, 0),
+            max(incomingDuration - 2, 0)
         )
         let duration = min(
             max(requestedDuration, 1),
             outgoingEndTime,
-            max(incomingDuration - 1, 1)
+            max(incomingDuration - incomingStart - 1, 1)
         )
         guard duration >= 1 else {
             return nil
@@ -463,7 +616,7 @@ enum AutoMixTransitionPlanner {
             kind: kind,
             outgoingStartTime: max(outgoingEndTime - duration, 0),
             duration: duration,
-            incomingStartTime: 0,
+            incomingStartTime: incomingStart,
             outgoingEndPlaybackRate: 1,
             incomingStartPlaybackRate: 1,
             fadeCurve: fadeCurve,

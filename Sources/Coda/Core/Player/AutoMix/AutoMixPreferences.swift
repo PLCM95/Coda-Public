@@ -148,7 +148,18 @@ final class AutoMixPreferences: ObservableObject {
         static let minimumAnalysisConfidence = "autoMix.minimumAnalysisConfidence"
         static let analyzesStreamingTracks = "autoMix.analyzesStreamingTracks"
         static let fallbackBehavior = "autoMix.fallbackBehavior"
+        static let defaultsMigrationVersion = "autoMix.defaultsMigrationVersion"
     }
+
+    /// One-time migration to the Apple-style restrained defaults
+    /// (4 bars / tail-cut 2 / 8% tempo). A stored value migrates only
+    /// when it still equals the old default, so anything the listener
+    /// deliberately changed away from the old default is kept. Runs
+    /// once; afterwards the old values may be chosen again freely.
+    static let currentDefaultsMigrationVersion = 1
+    private static let legacyTransitionBars = 8
+    private static let legacyTailCutBars = 4
+    private static let legacyMaximumTempoAdjustmentPercent = 5.0
 
     @Published var mode: AutoMixMode { didSet { defaults.set(mode.rawValue, forKey: Key.mode) } }
     @Published var transitionBars: AutoMixTransitionBars {
@@ -210,6 +221,7 @@ final class AutoMixPreferences: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        Self.migrateLegacyDefaults(defaults)
         mode = AutoMixMode(rawValue: defaults.string(forKey: Key.mode) ?? "") ?? Self.defaultMode
         transitionBars = AutoMixTransitionBars(rawValue: defaults.integer(forKey: Key.transitionBars))
             ?? Self.defaultTransitionBars
@@ -234,6 +246,31 @@ final class AutoMixPreferences: ObservableObject {
             ?? Self.defaultAnalyzesStreamingTracks
         fallbackBehavior = AutoMixFallbackBehavior(rawValue: defaults.string(forKey: Key.fallbackBehavior) ?? "")
             ?? Self.defaultFallbackBehavior
+    }
+
+    private static func migrateLegacyDefaults(_ defaults: UserDefaults) {
+        guard defaults.integer(forKey: Key.defaultsMigrationVersion)
+                < currentDefaultsMigrationVersion else { return }
+        if defaults.object(forKey: Key.transitionBars) != nil,
+           defaults.integer(forKey: Key.transitionBars) == legacyTransitionBars {
+            defaults.set(
+                defaultTransitionBars.rawValue, forKey: Key.transitionBars)
+        }
+        if defaults.object(forKey: Key.tailCutBars) != nil,
+           defaults.integer(forKey: Key.tailCutBars) == legacyTailCutBars {
+            defaults.set(
+                defaultTailCutBars.rawValue, forKey: Key.tailCutBars)
+        }
+        if let stored = defaults.object(
+            forKey: Key.maximumTempoAdjustmentPercent) as? Double,
+           abs(stored - legacyMaximumTempoAdjustmentPercent) < 0.001 {
+            defaults.set(
+                defaultMaximumTempoAdjustmentPercent,
+                forKey: Key.maximumTempoAdjustmentPercent)
+        }
+        defaults.set(
+            currentDefaultsMigrationVersion,
+            forKey: Key.defaultsMigrationVersion)
     }
 
     func reset() {

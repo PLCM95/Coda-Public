@@ -18,6 +18,10 @@ nonisolated struct BeatNetFeatures: Sendable {
     /// Per-frame vocal-activity proxy in 0...1 (mid-band share + novelty,
     /// gated by energy); see `makeVocalActivity`.
     var vocalActivity: [Float] = []
+    /// Per-frame K-weighted mean square (BS.1770) at 50 fps, mono.
+    var kWeightedMeanSquare: [Float] = []
+    /// Estimated true peak in dBTP; -120 for silence.
+    var truePeakDecibels: Double = -120
 }
 
 nonisolated enum BeatNetFeatureExtractorError: Error {
@@ -317,6 +321,7 @@ nonisolated final class BeatNetFeatureExtractor {
                     normalizedEnergy
             )
         let chromaTotal = chroma.reduce(0, +)
+        let loudness = Self.kWeightedLoudness(samples: samples)
         return BeatNetFeatures(
             values: featureValues,
             normalizedEnergy: normalizedEnergy,
@@ -339,7 +344,9 @@ nonisolated final class BeatNetFeatureExtractor {
                     vocalBandShares: vocalBandShares,
                     normalizedEnergy: normalizedEnergy,
                     spectralNovelty: spectralNovelty
-                )
+                ),
+            kWeightedMeanSquare: loudness.meanSquare,
+            truePeakDecibels: loudness.truePeakDecibels
         )
     }
 
@@ -643,6 +650,101 @@ nonisolated final class BeatNetFeatureExtractor {
                 max(upperBound - lowerBound, 1)
             )
         }
+    }
+
+    /// BS.1770 K-weighting over the mono window: the pre-filter high
+    /// shelf (f0 1681.97 Hz, +4 dB) cascaded with the RLB high-pass
+    /// (f0 38.135 Hz), coefficients from the RBJ biquad formulas at this
+    /// sample rate. Returns per-frame (50 fps) mean square of the
+    /// filtered signal and an estimated true peak: sample peak plus a
+    /// parabolic inter-sample overshoot allowance, capped at +1 dB.
+    static func kWeightedLoudness(
+        samples: [Float]
+    ) -> (meanSquare: [Float], truePeakDecibels: Double) {
+        func biquad(
+            shelf: Bool
+        ) -> (b0: Double, b1: Double, b2: Double, a1: Double, a2: Double) {
+            let sampleRate = Double(Self.sampleRate)
+            if shelf {
+                let frequency = 1_681.974_450_955_533
+                let gain = pow(10.0, 3.999_843_853_973_347 / 20)
+                let q = 0.707_175_236_955_419_6
+                let omega = 2 * Double.pi * frequency / sampleRate
+                let alpha = sin(omega) / (2 * q)
+                let cosOmega = cos(omega)
+                let sqrtGain = sqrt(gain)
+                let a0 = (gain + 1) - (gain - 1) * cosOmega
+                    + 2 * sqrtGain * alpha
+                return (
+                    ((gain + 1) + (gain - 1) * cosOmega
+                        + 2 * sqrtGain * alpha) / a0,
+                    (-2 * ((gain - 1) + (gain + 1) * cosOmega)) / a0,
+                    ((gain + 1) + (gain - 1) * cosOmega
+                        - 2 * sqrtGain * alpha) / a0,
+                    (2 * ((gain - 1) - (gain + 1) * cosOmega)) / a0,
+                    ((gain + 1) - (gain - 1) * cosOmega
+                        - 2 * sqrtGain * alpha) / a0
+                )
+            }
+            let frequency = 38.135_470_876_024_44
+            let q = 0.500_327_037_323_877_3
+            let omega = 2 * Double.pi * frequency / sampleRate
+            let alpha = sin(omega) / (2 * q)
+            let cosOmega = cos(omega)
+            let a0 = 1 + alpha
+            return (
+                1 / a0, -2 / a0, 1 / a0,
+                (-2 * cosOmega) / a0,
+                (1 - alpha) / a0
+            )
+        }
+        let shelf = biquad(shelf: true)
+        let rlb = biquad(shelf: false)
+        var meanSquare = [Float](repeating: 0, count: Self.frameCount)
+        var shelfState = (x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0)
+        var rlbState = (x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0)
+        var peak = 0.0
+        var previous: Float = 0
+        var beforePrevious: Float = 0
+        var overshoot = 0.0
+        for (index, sample) in samples.enumerated() {
+            let input = Double(sample)
+            let shelfOut = shelf.b0 * input + shelf.b1 * shelfState.x1
+                + shelf.b2 * shelfState.x2
+                - shelf.a1 * shelfState.y1 - shelf.a2 * shelfState.y2
+            shelfState = (input, shelfState.x1, shelfOut, shelfState.y1)
+            let filtered = rlb.b0 * shelfOut + rlb.b1 * rlbState.x1
+                + rlb.b2 * rlbState.x2
+                - rlb.a1 * rlbState.y1 - rlb.a2 * rlbState.y2
+            rlbState = (shelfOut, rlbState.x1, filtered, rlbState.y1)
+            let frame = min(index / Self.hopSize, Self.frameCount - 1)
+            meanSquare[frame] += Float(filtered * filtered / Double(Self.hopSize))
+            let magnitude = abs(input)
+            if magnitude > peak { peak = magnitude }
+            // Parabolic peak between samples around a local maximum.
+            let center = abs(previous)
+            if center >= abs(beforePrevious), center >= magnitude, center > 0 {
+                let denominator = Double(beforePrevious) - 2 * Double(previous)
+                    + input
+                if denominator != 0 {
+                    let offset = 0.5 * (Double(beforePrevious) - input)
+                        / denominator
+                    if abs(offset) <= 0.5 {
+                        let interpolated = abs(
+                            Double(previous)
+                                - 0.25 * (Double(beforePrevious) - input) * offset)
+                        overshoot = max(overshoot, interpolated)
+                    }
+                }
+            }
+            beforePrevious = previous
+            previous = sample
+        }
+        let truePeak = max(peak, min(overshoot, peak * 1.122))
+        return (
+            meanSquare,
+            truePeak > 0 ? 20 * log10(truePeak) : -120
+        )
     }
 
     private static func decibels(

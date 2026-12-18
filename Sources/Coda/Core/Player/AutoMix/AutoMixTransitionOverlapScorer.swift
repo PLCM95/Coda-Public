@@ -225,6 +225,13 @@ nonisolated enum AutoMixTransitionOverlapScorer {
             max(Double(analysis.vocalActivity(at: time)), 0),
             1
         )
+        // Timed lyrics are ground truth: a sung line is a vocal, a gap
+        // between lines is not, whatever the mid-band heuristic says.
+        // The heuristic stays as a low floor for ad-libs the lyrics
+        // sheet does not carry.
+        if let lyric = analysis.lyricVocalPresence(at: time) {
+            return max(lyric, proxy * 0.3)
+        }
         return max(analyzed, proxy)
     }
 

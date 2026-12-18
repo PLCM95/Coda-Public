@@ -2768,7 +2768,10 @@ final class PlayerService: ObservableObject {
                 guard let self else { throw CancellationError() }
                 return try await self.resolveAutoMixSource(for: track)
             },
-            discard: { [weak self] incoming in self?.discardAutoMixSource(incoming) })
+            discard: { [weak self] incoming in self?.discardAutoMixSource(incoming) },
+            vocalIntervals: { [weak self] track in
+                await self?.autoMixVocalIntervals(for: track) ?? []
+            })
         autoMix.onTransitionBegan = { [weak self] context, plan in
             guard let self, context.outgoingTrackID == self.currentTrack?.id else { return }
             PlaybackDiagnostics.note("automix begin \(context.outgoingTrackID)->\(context.incoming.id) "
@@ -2802,6 +2805,35 @@ final class PlayerService: ObservableObject {
         let index = currentIndex + 1
         if index < activeQueue.count { return activeQueue[index] }
         return repeatMode == .all && source.qishuiFeed == nil ? activeQueue.first : nil
+    }
+
+    /// Sung intervals from timed lyrics for AutoMix vocal avoidance.
+    /// The outgoing song uses its already-loaded lyrics; the incoming
+    /// song only uses lyrics stored locally with its download/cache —
+    /// a transition never triggers a network lyrics fetch.
+    private func autoMixVocalIntervals(for track: Track) async -> [AutoMixVocalInterval] {
+        let parsed: ParsedLyrics?
+        if currentTrack?.id == track.id {
+            parsed = lyrics
+        } else if let stored = await OfflineMetadataStore.shared.lyrics(
+            trackID: track.id, scope: DownloadManager.scope),
+                  let response = stored.response {
+            parsed = LyricsParser.parse(response, track: track)
+        } else {
+            parsed = nil
+        }
+        guard let parsed, !parsed.isInstrumental else { return [] }
+        let lines = parsed.lines.filter {
+            !$0.text.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        return lines.enumerated().compactMap { index, line in
+            let wordEnd = line.words?.map(\.end).max()
+            let nextStart = index + 1 < lines.count
+                ? lines[index + 1].time : line.time + 6
+            let end = min(wordEnd ?? nextStart, line.time + 8)
+            guard end > line.time else { return nil }
+            return AutoMixVocalInterval(start: line.time, end: end)
+        }
     }
 
     private func prepareAutoMixIfNeeded() {

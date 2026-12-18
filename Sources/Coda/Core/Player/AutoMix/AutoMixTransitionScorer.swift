@@ -109,9 +109,15 @@ nonisolated enum AutoMixTransitionScorer {
                 }.suffix(16)
         }
 
+        // Silence trim: never start the incoming deck inside its
+        // leading silence when the listener asked to skip quiet
+        // openings; the first audible moment is the floor.
+        let incomingFloor = skipsQuietOpening
+            ? min(incoming.leadingSilenceEnd ?? 0, latestIncomingStart)
+            : 0
         var incomingCandidates =
             incomingBeats.filter {
-                $0.time >= 0
+                $0.time >= incomingFloor - 0.08
                     && $0.time
                         <= latestIncomingStart + 0.08
             }
@@ -119,7 +125,7 @@ nonisolated enum AutoMixTransitionScorer {
            latestIncomingStart >= 0 {
             incomingCandidates = [
                 AutoMixBeatCandidate(
-                    time: 0,
+                    time: incomingFloor,
                     index: 0
                 )
             ]
