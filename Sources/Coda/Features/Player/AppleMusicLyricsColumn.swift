@@ -74,6 +74,13 @@ struct AppleMusicLyricsColumn: View {
     /// Bumped whenever an anchor settle is superseded (leaving the page,
     /// manual scrolling, a newer trigger) so its deferred passes stand down.
     @State private var anchorSettleGeneration = 0
+    /// Entry-sync completion waiting for the settle to confirm the current
+    /// line is actually centred. Reporting prepared right after the first
+    /// `scrollTo` revealed lyrics that had landed rows short of the anchor
+    /// (all dim, no highlight) until the next line change jumped them into
+    /// place. Kept across superseding settles (overlay-height changes
+    /// restart the passes mid-entry) so the report is not lost.
+    @State private var pendingPrepared: (() -> Void)?
 
     /// Current line sits at about 57% of the *visible* lyrics region
     /// (mid-lower screen, per user screenshot 2026-12-18). The column extends under
@@ -331,6 +338,7 @@ struct AppleMusicLyricsColumn: View {
                 }
                 .onDisappear {
                     cancelAnchorSettle(clearGrace: true)
+                    pendingPrepared = nil
                     seekFeedback = nil
                     movement = nil
                 }
@@ -357,13 +365,12 @@ struct AppleMusicLyricsColumn: View {
                         // still playing: the scroll offset may be stale (manual
                         // browsing before leaving, a lazy-stack estimate that
                         // landed short), and no line change may come for a while.
-                        // Report prepared here too, not only on fresh mount:
-                        // the column stays alive across artwork toggles, so
-                        // after a track change the prepared marker still names
-                        // the previous song and the entrance held the lyrics
-                        // hidden for its full unprepared delay (a blank
-                        // no-lyrics beat) even though this sync had already
-                        // centred the current line.
+                        // Report prepared from here too, not only on fresh
+                        // mount: the column stays alive across artwork
+                        // toggles, and the marker is cleared on leaving, so
+                        // every return re-centres before the entrance reveals
+                        // the lyrics. The report itself waits for the settle
+                        // to confirm centring (see `pendingPrepared`).
                         syncToCurrentLineOnEntry(proxy: proxy, height: viewport.size.height,
                                                  requirePresented: true) {
                             #if os(iOS)
@@ -372,6 +379,7 @@ struct AppleMusicLyricsColumn: View {
                         }
                     } else {
                         cancelAnchorSettle(clearGrace: true)
+                        pendingPrepared = nil
                         seekFeedback = nil
                         movement = nil
                     }
@@ -529,6 +537,7 @@ struct AppleMusicLyricsColumn: View {
     ) {
         cancelAnchorSettle()
         let generation = anchorSettleGeneration
+        pendingPrepared = onPrepared
         seekFeedback = nil
         movement = nil
         // Entry is an explicit request to see the current line; a browsing
@@ -549,9 +558,9 @@ struct AppleMusicLyricsColumn: View {
             // Read the target now, not at entry: lyrics/cursor may only
             // have caught up during the deferred tick.
             follow(cursor.activeIndex, proxy: proxy, height: height, animated: false)
-            if let onPrepared {
-                DispatchQueue.main.async { onPrepared() }
-            }
+            // `pendingPrepared` fires from the settle once the row is
+            // confirmed centred (or the passes run out); the entrance's
+            // unprepared deadline remains the fallback reveal.
             startAnchorSettle(proxy: proxy, height: height,
                               requirePresented: requirePresented)
         }
@@ -599,6 +608,32 @@ struct AppleMusicLyricsColumn: View {
         if clearGrace { scrollGeometry.anchorGraceUntil = .distantPast }
     }
 
+    private func firePendingPrepared() {
+        guard let pendingPrepared else { return }
+        self.pendingPrepared = nil
+        pendingPrepared()
+    }
+
+    /// Correct an off-anchor landing by the measured error. Repeating the
+    /// identical `scrollTo` is a no-op once the lazy stack believes its
+    /// estimated destination is already reached — the row can sit rows
+    /// short of the anchor for seconds. Shifting the anchor unit point by
+    /// error/free forces a genuinely different destination each pass, so
+    /// the passes converge on the measured centre instead.
+    private func correctAnchor(index: Int, error: CGFloat, proxy: ScrollViewProxy, height: CGFloat) {
+        guard lyrics.lines.indices.contains(index) else { return }
+        let row = scrollGeometry.measured[index]?.height ?? 60
+        let free = height + overscan - row
+        guard free > 1 else { return }
+        let base = scrollAnchor(for: index, height: height)
+        let anchor = UnitPoint(x: 0.5, y: min(max(base.y - error / free, 0), 1))
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(lyrics.lines[index].id, anchor: anchor)
+        }
+    }
+
     private func settleAnchor(
         generation: Int, target: Int?, proxy: ScrollViewProxy, height: CGFloat,
         requirePresented: Bool, delays: [TimeInterval], elapsed: TimeInterval,
@@ -621,6 +656,9 @@ struct AppleMusicLyricsColumn: View {
                 )
             } else if generation == anchorSettleGeneration {
                 scrollGeometry.anchorSettleActive = false
+                // Never confirmed centred; reveal anyway rather than hold
+                // the entrance past its own fallback.
+                firePendingPrepared()
             }
             return
         }
@@ -629,6 +667,9 @@ struct AppleMusicLyricsColumn: View {
             guard !isUserScrolling, seekFeedback == nil,
                   !requirePresented || isPresented else {
                 scrollGeometry.anchorSettleActive = false
+                // Browsing/seek took ownership while presented: reveal.
+                // Leaving the page drops the report instead.
+                if isPresented { firePendingPrepared() } else { pendingPrepared = nil }
                 return
             }
             let now = elapsed + delay
@@ -656,13 +697,19 @@ struct AppleMusicLyricsColumn: View {
             // `follow(nil)`; word-timed lines centre `cursor.activeIndex`,
             // the same primary line normal following uses.
             let checkIndex = target ?? 0
-            let centred = scrollGeometry.frames[checkIndex].flatMap { frame in
+            // Signed distance of the row centre from the anchor; the
+            // mounted frame is authoritative, a stale measured frame
+            // still estimates the error when the row is unmounted.
+            let anchorError = (scrollGeometry.frames[checkIndex]
+                ?? scrollGeometry.measured[checkIndex]).flatMap { frame in
                 scrollGeometry.offset.map {
-                    abs(frame.minY + frame.height / 2 + $0
-                        - anchorY(height: liveHeight)) <= 2
+                    frame.minY + frame.height / 2 + $0 - anchorY(height: liveHeight)
                 }
-            } ?? false
+            }
+            let centred = scrollGeometry.frames[checkIndex] != nil
+                && anchorError.map { abs($0) <= 2 } == true
             if centred {
+                firePendingPrepared()
                 if stableHeight == liveHeight, stableOverlay == liveOverlay {
                     confirmedPasses += 1
                 } else {
@@ -679,7 +726,12 @@ struct AppleMusicLyricsColumn: View {
                 stableHeight = nil
                 stableOverlay = nil
                 if now >= correctionNotBefore {
-                    follow(target, proxy: proxy, height: liveHeight, animated: false)
+                    if let anchorError, abs(anchorError) > 2 {
+                        correctAnchor(index: checkIndex, error: anchorError,
+                                      proxy: proxy, height: liveHeight)
+                    } else {
+                        follow(target, proxy: proxy, height: liveHeight, animated: false)
+                    }
                 }
             }
             settleAnchor(

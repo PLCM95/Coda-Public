@@ -596,6 +596,11 @@ struct NowPlayingView: View {
                 portraitLyricsExitStartedAt = .now
                 portraitLyricsEntrancePresented = false
                 portraitLyricsEntranceStartedAt = nil
+                // The column keeps its scroll position behind the artwork
+                // while the song moves on, so a prepared marker from the
+                // last visit would reveal a stale, dim position on return.
+                // Re-entry must re-centre before the lyrics are shown.
+                portraitPreparedLyricsTrackID = nil
             } else {
                 // Reversing an unfinished exit continues immediately.
                 let reversesExit = portraitLyricsExitStartedAt.map {
