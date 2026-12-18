@@ -597,9 +597,8 @@ final class AutoMixPlaybackCoordinator {
         return AnalysisOutcome(fallbackReason: reason, forcesShortFade: forcesShortFade)
     }
 
-    /// Waits, briefly, for the playing song to stop starving. Mirrors the
-    /// fix18 prefetch gate from public state only: buffering, or a stream
-    /// cache under 80% with less than 45 s of lead over the playhead.
+    /// Waits, briefly, for the playing song to stop starving, judged by
+    /// the shared `PlaybackBandwidthGate` from public state only.
     /// Returns false when the seam is too close to keep waiting.
     private func waitForPlaybackHeadroom(outgoingID: Int, outgoingDuration: TimeInterval,
                                          outgoingProgress: TimeInterval) async -> Bool {
@@ -607,14 +606,9 @@ final class AutoMixPlaybackCoordinator {
         while true {
             if Task.isCancelled { return false }
             guard let snapshot = Self.playerSnapshot(forOutgoingID: outgoingID) else { return true }
-            let starved: Bool
-            if snapshot.isBuffering {
-                starved = true
-            } else if let progress = snapshot.cacheProgress, progress > 0, progress < 0.8 {
-                starved = progress * outgoingDuration - outgoingProgress < 45
-            } else {
-                starved = false
-            }
+            let starved = PlaybackBandwidthGate.isStarved(
+                isBuffering: snapshot.isBuffering, cacheProgress: snapshot.cacheProgress,
+                duration: outgoingDuration, playhead: outgoingProgress)
             if !starved { return true }
             let remaining = outgoingDuration - outgoingProgress
                 - Date().timeIntervalSince(startedAt)

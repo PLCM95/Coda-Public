@@ -418,7 +418,7 @@ public final class GitHubSourceSubscriptionStore: ObservableObject {
 
     /// Provenance identity of one script in one subscription. Owner/repo
     /// are case-insensitive on GitHub; branch and path are not.
-    static func origin(owner: String, repo: String, branch: String, path: String) -> String {
+    nonisolated static func origin(owner: String, repo: String, branch: String, path: String) -> String {
         "github:\(owner.lowercased())/\(repo.lowercased())@\(branch)/\(path)"
     }
 

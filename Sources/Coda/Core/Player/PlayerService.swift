@@ -412,18 +412,6 @@ final class PlayerService: ObservableObject {
     // the playing song. Resolve opens at 50% cached, download at 80% cached
     // or 45 s of lead over the playhead; local/cached songs open both, and
     // the lead opens resolve too so an address is ready when download opens.
-    private enum PrefetchGate {
-        static let resolveProgress = 0.5
-        static let downloadProgress = 0.8
-        static let leadSeconds = 45.0
-        /// Continuous stable playback that opens the gate for a stream with
-        /// no cache progress to read (encrypted or trial sources).
-        static let fallbackStableSeconds = 20.0
-        static let fallbackWakeMarginSeconds = 0.5
-        /// Low-water reports arriving this soon after a seek are treated as
-        /// stale (queued before it); a genuine one re-reports within 250 ms.
-        static let staleLowWaterGraceSeconds = 0.5
-    }
     private var prefetchLowWaterClosed = false
     private var prefetchGateTrackID: Int?
     private var prefetchSeekGeneration = 0
@@ -2806,11 +2794,9 @@ final class PlayerService: ObservableObject {
     private func autoMixTarget() -> Track? {
         guard !isTrial, repeatMode != .one, !isFMMode, !usesOfflineQueue, pendingQishuiScene == nil,
               sleepTimer.state != .endOfCurrentTrack else { return nil }
-        if let next = playNextList.first { return next }
-        guard !activeQueue.isEmpty, currentIndex >= 0 else { return nil }
-        let index = currentIndex + 1
-        if index < activeQueue.count { return activeQueue[index] }
-        return repeatMode == .all && source.qishuiFeed == nil ? activeQueue.first : nil
+        // No queue position and nothing inserted: there is no "next" yet.
+        guard currentIndex >= 0 || !playNextList.isEmpty else { return nil }
+        return nextCandidates(limit: 1).first?.track
     }
 
     /// Sung intervals from timed lyrics for AutoMix vocal avoidance.
@@ -2980,15 +2966,18 @@ final class PlayerService: ObservableObject {
     /// Moves the queue onto `track` the way an automatic advance would,
     /// without loading anything. False when `track` is no longer next.
     private func advanceQueueForAutoMix(to track: Track) -> Bool {
-        if let next = playNextList.first {
-            guard next.id == track.id else { return false }
-            playNextList.removeFirst()
-            return true
+        guard let next = nextCandidates(limit: 1).first, next.track.id == track.id else {
+            return false
         }
-        guard !activeQueue.isEmpty, currentIndex >= 0 else { return false }
-        let index = currentIndex + 1 < activeQueue.count ? currentIndex + 1 : (repeatMode == .all ? 0 : -1)
-        guard index >= 0, activeQueue[index].id == track.id else { return false }
-        currentIndex = index
+        switch next.origin {
+        case .inserted:
+            playNextList.removeFirst()
+        case .queue(let index):
+            guard currentIndex >= 0 else { return false }
+            currentIndex = index
+        case .fm:
+            return false
+        }
         return true
     }
 
@@ -3092,9 +3081,13 @@ final class PlayerService: ObservableObject {
     private var offlineAccountScope: String? { AccountStore.shared.offlineScope }
     private var usesOfflineQueue: Bool { networkState.isKnown && !networkState.connected }
 
-    private func nextCandidates() -> [PlaybackQueueCandidate] {
+    /// The upcoming order, derived once in `PlaybackQueuePlan` — prefetch,
+    /// AutoMix targeting and the AutoMix queue hand-over all read it here
+    /// instead of re-deriving "what is next" their own way.
+    private func nextCandidates(limit: Int = .max) -> [PlaybackQueueCandidate] {
         PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
-                               fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all && source.qishuiFeed == nil)
+                               fm: fmUpcoming, isFM: isFMMode,
+                               repeatAll: repeatMode == .all && source.qishuiFeed == nil, limit: limit)
     }
 
     /// Everything the prefetch window depends on. `@Published` fires before
@@ -3195,23 +3188,15 @@ final class PlayerService: ObservableObject {
         let progress = currentTrackCacheProgress
         let isLocal = localAudioPlaybackKind != nil
         let fallbackOpen = prefetchFallbackOpen(current: current, progress: progress, isLocal: isLocal)
-        let leadSeconds: Double = if let progress, duration > 0 {
-            (progress - min(max(livePlaybackTime / duration, 0), 1)) * duration
-        } else { -1 }
-        // The lead opens both stages: download opening at 45 s of lead must
-        // not be emptied by a resolve gate still waiting for 50% cached.
-        let resolveOpen = isLocal || fallbackOpen
-            || (progress ?? 0) >= PrefetchGate.resolveProgress
-            || leadSeconds >= PrefetchGate.leadSeconds
-        let downloadOpen = isLocal || fallbackOpen
-            || (progress ?? 0) >= PrefetchGate.downloadProgress
-            || leadSeconds >= PrefetchGate.leadSeconds
+        let leadSeconds = PlaybackBandwidthGate.leadSeconds(
+            progress: progress, duration: duration, playhead: livePlaybackTime)
         // Repeat-one's next song is this one, already playing: its draining
         // ring must not hold the gate, and the restart seek clears any
         // closure an earlier mode left behind.
         let lowWaterHeld = prefetchLowWaterClosed && repeatMode != .one
-        let resolveHeld = isBuffering || lowWaterHeld || !resolveOpen
-        let downloadHeld = isBuffering || lowWaterHeld || !downloadOpen
+        let (downloadHeld, resolveHeld) = PlaybackBandwidthGate.prefetchHeld(
+            isLocal: isLocal, fallbackOpen: fallbackOpen, progress: progress,
+            leadSeconds: leadSeconds, isBuffering: isBuffering, lowWaterHeld: lowWaterHeld)
         let logState = "resolve=\(!resolveHeld) download=\(!downloadHeld)"
         if logState != prefetchGateLogState {
             prefetchGateLogState = logState
@@ -3240,7 +3225,7 @@ final class PlayerService: ObservableObject {
            fallback.trackID == current.id,
            fallback.seekGeneration == prefetchSeekGeneration,
            fallback.loadID == loadID {
-            return now - fallback.stableSince >= PrefetchGate.fallbackStableSeconds
+            return now - fallback.stableSince >= PlaybackBandwidthGate.fallbackStableSeconds
         }
         resetPrefetchFallback()
         let fallback = PrefetchFallback(trackID: current.id,
@@ -3248,8 +3233,8 @@ final class PlayerService: ObservableObject {
                                         loadID: loadID, stableSince: now)
         prefetchFallback = fallback
         prefetchFallbackTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(PrefetchGate.fallbackStableSeconds
-                                                 + PrefetchGate.fallbackWakeMarginSeconds))
+            try? await Task.sleep(for: .seconds(PlaybackBandwidthGate.fallbackStableSeconds
+                                                 + PlaybackBandwidthGate.fallbackWakeMarginSeconds))
             guard let self, !Task.isCancelled,
                   self.prefetchFallback?.trackID == fallback.trackID,
                   self.prefetchFallback?.seekGeneration == fallback.seekGeneration,
@@ -3289,7 +3274,7 @@ final class PlayerService: ObservableObject {
         case let .lowWater(buffered):
             guard repeatMode != .one, !prefetchLowWaterClosed else { return }
             if let seekAt = lastPrefetchSeekAt,
-               ProcessInfo.processInfo.systemUptime - seekAt < PrefetchGate.staleLowWaterGraceSeconds {
+               ProcessInfo.processInfo.systemUptime - seekAt < PlaybackBandwidthGate.staleLowWaterGraceSeconds {
                 return
             }
             prefetchLowWaterClosed = true
