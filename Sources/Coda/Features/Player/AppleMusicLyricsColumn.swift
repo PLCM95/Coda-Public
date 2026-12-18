@@ -110,7 +110,12 @@ struct AppleMusicLyricsColumn: View {
     }
 
     private func scroll(_ proxy: ScrollViewProxy, to index: Int, height: CGFloat, transaction: Transaction) {
-        let measured = overscan == 0 || scrollGeometry.mounted.contains(index)
+        // An unmounted target row has no measured height yet, so the anchor
+        // above used the 60pt estimate and can land off-centre (wrapped
+        // rows especially). One repeat next tick, after the row mounts and
+        // measures, re-issues the identical destination with the real
+        // height. Fixed single repeat, no error feedback: it cannot loop.
+        let measured = scrollGeometry.mounted.contains(index)
         withTransaction(transaction) {
             proxy.scrollTo(lyrics.lines[index].id, anchor: scrollAnchor(for: index, height: height))
         }
@@ -120,6 +125,46 @@ struct AppleMusicLyricsColumn: View {
             guard scrollGeometry.followedIndex == index, lyrics.lines.indices.contains(index) else { return }
             withTransaction(transaction) {
                 proxy.scrollTo(lyrics.lines[index].id, anchor: scrollAnchor(for: index, height: height))
+            }
+        }
+    }
+
+    /// Entry positioning, upstream-shaped: the same unanimated `follow`
+    /// issued twice, one runloop apart, then prepared is reported.
+    ///
+    /// Why twice: the first pass scrolls to a row that may be unmounted,
+    /// so its anchor uses the estimated row height and the lazy stack's
+    /// estimated offsets; by the second pass the row has mounted and
+    /// measured, and the identical destination lands on the real anchor.
+    /// Reporting prepared only after the second pass keeps the entrance
+    /// gate closed until the column is actually centred, instead of
+    /// revealing a stale/dim position or waiting out the fallback.
+    ///
+    /// Why this cannot oscillate: the pass count is fixed at two, the
+    /// destination is the same idempotent anchor formula both times, and
+    /// nothing measures the resulting offset to decide another pass.
+    /// There is no settle loop, no correction, and no wave suppression.
+    /// A generation counter cancels the second pass if the page is left
+    /// or the user starts browsing in between; the target is read live
+    /// from the cursor, so a line change mid-entry is followed, not
+    /// fought.
+    private func positionOnEntry(proxy: ScrollViewProxy, height: CGFloat) {
+        scrollGeometry.entryGeneration &+= 1
+        let generation = scrollGeometry.entryGeneration
+        DispatchQueue.main.async {
+            guard isPresented, !isUserScrolling,
+                  scrollGeometry.entryGeneration == generation else { return }
+            displayedActiveIndices = cursor.activeIndices
+            activeIndex = cursor.activeIndex
+            follow(cursor.activeIndex, proxy: proxy, height: height, animated: false)
+            DispatchQueue.main.async {
+                guard isPresented, !isUserScrolling,
+                      scrollGeometry.entryGeneration == generation else { return }
+                displayedActiveIndices = cursor.activeIndices
+                follow(cursor.activeIndex, proxy: proxy, height: height, animated: false)
+                #if os(iOS)
+                onInitialFocusPrepared?()
+                #endif
             }
         }
     }
@@ -268,6 +313,7 @@ struct AppleMusicLyricsColumn: View {
                     if browsing {
                         seekFeedback = nil
                         movement = nil
+                        scrollGeometry.entryGeneration &+= 1
                     }
                 }
                 .onDisappear {
@@ -276,21 +322,19 @@ struct AppleMusicLyricsColumn: View {
                 }
                 .onChange(of: isPresented) { visible in
                     seekFeedback = nil
+                    movement = nil
                     if visible {
-                        movement = nil
-                        guard activeIndex != cursor.activeIndex || displayedActiveIndices != cursor.activeIndices else {
-                            return
-                        }
-                        // Defer one tick so frame 1 of the artwork shrink animation
-                        // stays free of synchronous lyrics list layout work.
-                        DispatchQueue.main.async {
-                            guard isPresented else { return }
-                            displayedActiveIndices = cursor.activeIndices
-                            activeIndex = cursor.activeIndex
-                            follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
-                        }
+                        // Always re-centre and report prepared on entry,
+                        // even when the active line did not change while
+                        // hidden: the scroll position may be stale, and
+                        // the entrance gate waits for prepared. Skipping
+                        // this when indices matched was the occasional
+                        // blank/dim entry. Deferred one tick inside
+                        // positionOnEntry, so frame 1 of the artwork
+                        // shrink stays free of list layout work.
+                        positionOnEntry(proxy: proxy, height: viewport.size.height)
                     } else {
-                        movement = nil
+                        scrollGeometry.entryGeneration &+= 1
                     }
                 }
                 .onChange(of: cursor.activeIndices) { indices in
@@ -306,12 +350,14 @@ struct AppleMusicLyricsColumn: View {
                     displayedActiveIndices = cursor.activeIndices
                     scrollGeometry.followedIndex = cursor.activeIndex
                     scrollGeometry.handledRevision = cursor.seekRevision
-                    // Wait for the scroll view to lay out before restoring position.
-                    DispatchQueue.main.async {
-                        follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
-                        #if os(iOS)
-                        DispatchQueue.main.async { onInitialFocusPrepared?() }
-                        #endif
+                    if isPresented {
+                        positionOnEntry(proxy: proxy, height: viewport.size.height)
+                    } else {
+                        // Pre-centre behind the artwork; prepared is only
+                        // reported for a visible entry.
+                        DispatchQueue.main.async {
+                            follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                        }
                     }
                 }
                 .onChange(of: cursor.activeIndex) { index in
@@ -348,7 +394,11 @@ struct AppleMusicLyricsColumn: View {
                 }
                 .onChange(of: lyrics) { _ in
                     seekFeedback = nil
-                    follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                    if isPresented {
+                        positionOnEntry(proxy: proxy, height: viewport.size.height)
+                    } else {
+                        follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                    }
                 }
                 #if os(macOS)
                 .task(id: viewport.size) {
@@ -571,6 +621,9 @@ private final class LyricScrollGeometry: ObservableObject {
     /// Read back within one update, where `@State` may still hold the old value.
     var followedIndex: Int?
     var handledRevision: UInt?
+    /// Cancels a pending entry-positioning pass when the page is left or
+    /// browsing starts. Plain stored value: bumping it must not re-render.
+    var entryGeneration = 0
     var offset: CGFloat?
     #if os(iOS)
     @Published var movingOffset: CGFloat?
