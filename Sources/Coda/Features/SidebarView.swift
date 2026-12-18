@@ -492,6 +492,7 @@ private struct PlaylistEditAnimation<ID: Hashable>: ViewModifier {
 struct AccountDetailsView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
+    @ObservedObject private var listeningLog = ListeningLog.shared
     @Environment(\.openLogin) private var openLogin
     @Environment(\.openDestination) private var openDestination
     private var layout = ProfileDetailLayout()
@@ -500,8 +501,6 @@ struct AccountDetailsView: View {
     @State private var displayedRecordsKey = ""
     @State private var statisticsRevision = 0
     @State private var week = true
-    /// The period of a platform with its own ranking periods (`PlatformRankingPeriods`).
-    @State private var rankPeriod = 2
     @State private var records: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
     @State private var recordError: String?
@@ -512,7 +511,7 @@ struct AccountDetailsView: View {
 
     var body: some View {
         Group {
-            if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
+            if rankingOnly || aggregate.hasLibrary {
                 #if os(iOS)
                 let backdropURL = rankingOnly
                     ? account.profile?.avatarUrl
@@ -528,23 +527,17 @@ struct AccountDetailsView: View {
                             .padding(.top, Theme.Spacing.component)
                             .accessibilityIdentifier("accountPageHeader")
                     }
-                    #if os(iOS)
-                    if rankingOnly, account.provider.supports(.playRanking) {
+                    // Local ranking: always available, no platform support needed.
+                    if rankingOnly {
                         rankingHeader.padding(.horizontal, layout.contentInset)
                         rankingSongs
                     }
-                    #else
-                    if account.provider.supports(.playRanking) {
-                        rankingHeader.padding(.horizontal, layout.contentInset)
-                        rankingSongs
-                    }
-                    #endif
                     if !rankingOnly {
                         AggregateLibrarySections(sectionSpacing: layout.sectionSpacing)
                     }
                     PlayerClearanceSpacer()
                 }
-                .id(rankingOnly ? account.profile.map { String($0.userId) } : libraryEntries.map(\.provider.rawValue).joined())
+                .id(rankingOnly ? "local-ranking" : libraryEntries.map(\.provider.rawValue).joined())
                 .accessibilityIdentifier("accountProfileScroll")
             } else {
                 #if os(iOS)
@@ -583,7 +576,7 @@ struct AccountDetailsView: View {
             // Playback reports invalidate statistics even inside their normal cache lifetime.
             statisticsRevision += 1
         }
-        .panelRefresh(key: "account:\(week):\(rankPeriod):\(account.libraryRevision):\(statisticsRevision)") { force in
+        .panelRefresh(key: "account:\(week):\(account.libraryRevision):\(statisticsRevision):\(listeningLog.events.count)") { force in
             if displayedAccount != MusicProviderContext.shared.authenticationKey {
                 displayedAccount = MusicProviderContext.shared.authenticationKey
                 records = []
@@ -656,8 +649,8 @@ struct AccountDetailsView: View {
     }
 
     private var iosLibraryMenuExtras: [LibraryShortcut] {
-        guard aggregate.providers.contains(where: { $0.supports(.playRanking) }) else { return [] }
-        return [
+        [
+
             LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
                 openDestination(.playRanking)
             }
@@ -670,11 +663,9 @@ struct AccountDetailsView: View {
                 openDestination(.cloud)
             }
         ]
-        if aggregate.providers.contains(where: { $0.supports(.playRanking) }) {
-            extras.append(LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
-                openDestination(.playRanking)
-            })
-        }
+        extras.append(LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
+            openDestination(.playRanking)
+        })
         extras.append(LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
             openDestination(.listeningReport)
         })
@@ -710,9 +701,7 @@ struct AccountDetailsView: View {
                     }
                 }
                 Button { openDestination(.downloaded) } label: { Label("下载", systemImage: "arrow.down.circle") }
-                if hasProfile && account.provider.supports(.playRanking) {
-                    Button { openDestination(.playRanking) } label: { Label("播放排行", systemImage: "chart.bar") }
-                }
+                Button { openDestination(.playRanking) } label: { Label("播放排行", systemImage: "chart.bar") }
                 Button { openDestination(.listeningReport) } label: { Label("听歌报告", systemImage: "chart.pie") }
             } label: { PlaylistMoreLabel() }
             .accessibilityLabel("账户选项")
@@ -743,35 +732,20 @@ struct AccountDetailsView: View {
         }
     }
 
-    /// A platform's own ranking periods; a plugin platform without any has none.
-    private var ownRankingPeriods: (any PlatformRankingPeriods)? {
-        (account.provider.platform as? any PlatformRankingPeriods).flatMap { $0.rankingPeriods.isEmpty ? nil : $0 }
-    }
-
     @ViewBuilder
     private var rankingPeriodPicker: some View {
-        if let ranking = ownRankingPeriods {
-            Picker("排行时间", selection: $rankPeriod) {
-                ForEach(ranking.rankingPeriods, id: \.value) { period in
-                    Text(period.title).tag(period.value)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 180)
-        } else {
-            Picker("排行时间", selection: $week) {
-                Text("最近一周").tag(true)
-                Text("全部时间").tag(false)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 180)
+        Picker("排行时间", selection: $week) {
+            Text("最近一周").tag(true)
+            Text("全部时间").tag(false)
         }
+        .pickerStyle(.segmented)
+        .frame(width: 180)
     }
 
     /// Fades between periods and between the spinner and the loaded ranking.
     private var rankingSongs: some View {
         rankingSongsContent
-            .contentCrossfade(on: "\(week)|\(rankPeriod)|\(isLoadingRecords)|\(recordError != nil)|\(records.isEmpty)")
+            .contentCrossfade(on: "\(week)|\(isLoadingRecords)|\(recordError != nil)|\(records.isEmpty)")
     }
 
     @ViewBuilder
@@ -783,7 +757,7 @@ struct AccountDetailsView: View {
             ErrorStateView(message: recordError) { Task { await loadRecords() } }
                 .frame(maxWidth: .infinity, minHeight: 220)
         } else if records.isEmpty {
-            EmptyStateView(icon: "chart.bar.xaxis", title: "暂无听歌排行")
+            EmptyStateView(icon: "chart.bar.xaxis", title: "暂无本地听歌排行", subtitle: "在本机听满 30 秒的歌曲会进入排行")
                 .frame(maxWidth: .infinity, minHeight: 220)
         } else {
             let playCounts = Dictionary(records.map { ($0.song.id, $0.playCount) },
@@ -798,38 +772,12 @@ struct AccountDetailsView: View {
 
     @MainActor
     private func loadRecords(force: Bool = true) async {
-        guard account.provider.supports(.playRanking), account.isLoggedIn, let uid = account.profile?.userId else {
-            isLoadingRecords = false
-            return
-        }
-        let requestedWeek = week
-        let period = rankPeriod
-        let binding = MusicProviderContext.shared.authenticationKey
-        let key = "\(binding ?? "guest"):\(uid):\(week):\(period)"
-        guard let ticket = recordsRefresh.begin(key: "\(key):\(SidebarResources.playbackRevision):\(statisticsRevision)", lifetime: 300, force: force) else { return }
-        if displayedRecordsKey != key { records = []; displayedRecordsKey = key }
+        // Local ranking from the listening log; no account or platform support needed.
+        isLoadingRecords = !listeningLog.isLoaded
+        await listeningLog.load()
+        records = listeningLog.playRanking(week: week)
         recordError = nil
-        isLoadingRecords = records.isEmpty
-        var success = false
-        defer {
-            if recordsRefresh.isCurrent(ticket) { isLoadingRecords = false }
-            recordsRefresh.finish(ticket, success: success)
-        }
-        do {
-            let ranking = ownRankingPeriods
-            let fetched = try await (ranking != nil ? ranking!.listeningRank(period: period)
-                : MusicLibrary.playRecords(uid: uid, week: requestedWeek))
-            guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, rankPeriod == period else { return }
-            records = fetched
-            success = true
-            isLoadingRecords = false
-        } catch is CancellationError {
-            isLoadingRecords = false
-        } catch {
-            guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, rankPeriod == period else { return }
-            recordError = "听歌排行加载失败，请重试"
-            isLoadingRecords = false
-        }
+        isLoadingRecords = false
     }
 }
 

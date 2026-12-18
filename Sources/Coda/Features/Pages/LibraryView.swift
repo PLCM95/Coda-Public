@@ -125,10 +125,9 @@ struct LibraryView: View {
 
     #if os(iOS)
     private var profileMenuExtras: [LibraryShortcut] {
-        guard aggregate.providers.contains(where: { $0.supports(.playRanking) }) else { return [] }
-        return [
+        [
             LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
-                openPhoneShortcut(.playRanking)
+                openPhoneShortcut(.playRanking, requiresLogin: false)
             }
         ]
     }

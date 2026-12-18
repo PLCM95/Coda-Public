@@ -380,3 +380,27 @@ enum ListeningLogSync {
         return result
     }
 }
+
+// MARK: - Local play ranking
+
+extension ListeningLog {
+    /// Most-played songs from this device's (and synced devices') listening log,
+    /// newest window first when `week` is set. A play counts once a listen
+    /// reaches `ListeningEvent.countsAsPlay` (30 seconds, or half a short song),
+    /// so skipping through a queue cannot inflate the ranking.
+    func playRanking(week: Bool, now: Date = .now, limit: Int = 100) -> [PlayRecordItem] {
+        let cutoff = week ? now.addingTimeInterval(-7 * 24 * 3600) : .distantPast
+        var plays: [Int: Int] = [:]
+        var seconds: [Int: TimeInterval] = [:]
+        for event in events where event.startedAt >= cutoff && tracks[event.trackID] != nil {
+            if event.countsAsPlay { plays[event.trackID, default: 0] += 1 }
+            seconds[event.trackID, default: 0] += event.seconds
+        }
+        return plays.compactMap { id, count in
+            tracks[id].map { (item: PlayRecordItem(song: $0, playCount: count), seconds: seconds[id] ?? 0) }
+        }
+        .sorted { ($0.item.playCount, $0.seconds) > ($1.item.playCount, $1.seconds) }
+        .prefix(limit)
+        .map(\.item)
+    }
+}
