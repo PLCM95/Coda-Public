@@ -293,7 +293,14 @@ struct AppleMusicLyricsColumn: View {
                         return
                     }
                     do { try await Task.sleep(for: .seconds(current.duration + 0.4)) } catch { return }
-                    if movement?.id == current.id { movement = nil }
+                    guard movement?.id == current.id else { return }
+                    // The native spring can outlast the computed duration
+                    // (or a correction interrupted it): clearing here
+                    // snapped any residual row offset to zero in one
+                    // frame. Decay the remainder like a browsing freeze
+                    // instead; the frozen branch above ticks it to zero.
+                    let residual = current.maximumResidualOffset(at: scrollGeometry.offset)
+                    movement = residual > 0.5 ? current.frozen(at: scrollGeometry.offset) : nil
                     #endif
                 }
                 .onPreferenceChange(LyricsScrollOffset.self) { offset in
@@ -855,6 +862,26 @@ struct AppleMusicLyricsColumn: View {
                 scrollGeometry.anchorSettleActive = false
                 return
             }
+            // Never judge or correct while a wave (or its frozen decay)
+            // still displaces rows: the measured frame is the layout
+            // position, so mid-wave the anchor error is mostly the wave
+            // itself, and correcting it issued a second scroll that fought
+            // the spring — the jump and double-line ghost after a manual
+            // drag returned. The fixed waits (0.4/0.45s) are shorter than
+            // a full wave (~0.7–1.1s), so wait for the movement itself.
+            // Passes keep running; the wave always ends first.
+            if movement != nil {
+                settleAnchor(
+                    generation: generation, target: target, proxy: proxy,
+                    height: height, silent: silent,
+                    delays: Array(delays.dropFirst()), elapsed: elapsed + delay,
+                    confirmedPasses: 0, stableHeight: nil, stableOverlay: nil,
+                    correctionNotBefore: correctionNotBefore,
+                    extensionsRemaining: extensionsRemaining,
+                    animatedCorrection: animatedCorrection
+                )
+                return
+            }
             let now = elapsed + delay
             var target = target
             var confirmedPasses = confirmedPasses
@@ -1161,6 +1188,11 @@ private struct LyricScrollMovement {
 
     func containsRow(_ index: Int) -> Bool {
         rows[index] != nil
+    }
+
+    /// Largest row displacement still applied at this scroll offset.
+    func maximumResidualOffset(at scrollOffset: CGFloat?) -> CGFloat {
+        rows.keys.map { abs(offset(for: $0, scrollOffset: scrollOffset)) }.max() ?? 0
     }
 
     private let origin: CGFloat
@@ -1654,16 +1686,20 @@ private struct AppleMusicLyricRow: View, Equatable {
             // Karaoke glyphs carry their own glow; blurring the whole row again
             // on every wipe frame drops frames.
             .shadow(color: .white.opacity(glows ? 0.14 : 0), radius: glows ? 12 : 0)
-            .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18)
-                .delay(isBrowsing ? 0 : Double(min(abs(distance), 6)) * 0.04),
+            // Style changes are immediate, with no per-distance delay: the
+            // cascade lives in the row offsets alone (as in the original
+            // implementation). Delaying opacity/blur/scale by distance made
+            // the old line linger as a pale ghost next to the new one, and
+            // re-armed those delays when browsing ended, so the return
+            // showed two differently-styled copies of the transition.
+            .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
                        value: opacity)
-            .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 16)
-                .delay(isBrowsing ? 0 : Double(min(abs(distance), 6)) * 0.04),
+            .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 16),
                        value: isActive)
             .blur(radius: blur)
             // Drop blur instantly when a transition starts; ease it back afterwards.
-            .animation(reduceMotion || blurGate.suppressed ? nil : .timingCurve(0.33, 0, 0.2, 0.1, duration: 0.12)
-                .delay(isBrowsing ? 0 : Double(min(abs(distance), 6)) * 0.04), value: blur)
+            .animation(reduceMotion || blurGate.suppressed ? nil : .timingCurve(0.33, 0, 0.2, 0.1, duration: 0.12),
+                       value: blur)
             .contentShape(Rectangle())
         }
         .buttonStyle(LyricPressButtonStyle(isSeekTarget: isSeekTarget))
