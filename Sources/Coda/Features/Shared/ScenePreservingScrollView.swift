@@ -32,28 +32,7 @@ struct ScenePreservingScrollView<Content: View>: View {
             && iPadChrome == .legacy && (mainColumnGeometry?.layout.leadingInset ?? 0) > 0
     }
 
-    /// iOS 16 drops a finger tap inside a nested horizontal scroll view when
-    /// the touch's contact radius (about 30pt on iPad) reaches past the scroll
-    /// view's top or bottom edge; a Pencil tap has no radius and still works.
-    /// Transparent room inside the scroll view, cancelled by the same negative
-    /// padding outside, keeps the layout while every finger contact on the
-    /// content fits within the scroll view.
-    ///
-    /// The clearance makes the scroll view's frame reach 44pt past its laid
-    /// out edges, over whatever sits next to it: the section header above a
-    /// shelf ("推荐歌单 >"), a search field above keyword chips. The scroll
-    /// view is drawn later, so it wins every tap in that band and the
-    /// header's Button never fires (iOS 16 only). Whatever sits directly
-    /// above a horizontal scroller must use `aboveHorizontalScroller()`.
-    /// Restricting the scroll view with `contentShape` is not a fix: on
-    /// iOS 16 it makes the scroll view swallow its own rows' taps.
-    private var fingerTouchClearance: CGFloat {
-        guard axes == .horizontal else { return 0 }
-        if #available(iOS 17.0, *) { return 0 }
-        return 44
-    }
-
-    private var verticalClearance: CGFloat { fingerTouchClearance }
+    private var verticalClearance: CGFloat { 0 }
     #endif
 
     /// Leading edge of this scroll view's laid-out frame, in window space.
@@ -122,7 +101,7 @@ private struct ChromeOverflowMinXReader: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if enabled {
-            content.compatOnGeometryChange(for: CGFloat?.self) { geometry in
+            content.onGeometryChange(for: CGFloat?.self) { geometry in
                 geometry.frame(in: .global).minX
             } action: { layoutMinX = $0 }
         } else {
@@ -149,22 +128,6 @@ private struct DesktopScrollOverflow: ViewModifier {
 #endif
 
 #if os(iOS)
-/// Only wrap horizontal iOS 16 scroll views in negative padding; wrapping a
-/// vertical `ScrollView` in `.padding(.vertical, 0)` prevents it from extending
-/// behind the top safe area for iOS 26 Liquid Glass scroll-edge blur.
-private struct FingerTouchClearancePadding: ViewModifier {
-    let clearance: CGFloat
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if clearance > 0 {
-            content.padding(.vertical, -clearance)
-        } else {
-            content
-        }
-    }
-}
-
 private struct HidesTopScrollEdgeGlassKey: EnvironmentKey {
     static let defaultValue = false
 }
@@ -201,7 +164,7 @@ private struct TopScrollEdgeGlass: ViewModifier {
     @ViewBuilder
     private func baseContent(_ content: Content) -> some View {
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *), enabled {
+        if enabled {
             if hidesTopScrollEdgeGlass {
                 content.scrollEdgeEffectHidden(true, for: .top)
             } else {
@@ -428,7 +391,7 @@ private struct IPadScrollOverflow: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, *), enabled {
+        if enabled {
             content.scrollClipDisabled()
         } else {
             content
@@ -439,11 +402,9 @@ private struct IPadScrollOverflow: ViewModifier {
 
 extension View {
     /// Draws this view above a following horizontal `ScenePreservingScrollView`
-    /// sibling. On iOS 16 that scroll view's frame reaches 44pt above its
-    /// layout (`fingerTouchClearance`) and takes every tap there, so a section
-    /// header or field right above a shelf cannot be tapped. Apply it to the
-    /// stack child above the shelf (or inside the header's own body); the
-    /// z-order trait must reach the stack that holds both.
+    /// sibling, so a section header or field right above a shelf stays
+    /// tappable. Apply it to the stack child above the shelf (or inside the
+    /// header's own body); the z-order trait must reach the stack that holds both.
     func aboveHorizontalScroller() -> some View {
         zIndex(1)
     }
@@ -645,7 +606,7 @@ private struct SceneScrollProbe: UIViewRepresentable {
         }
 
         private func registerPrimaryScrollView(_ scroll: UIScrollView) {
-            guard #available(iOS 26.0, *), isPrimaryContent,
+            guard isPrimaryContent,
                   UIDevice.current.userInterfaceIdiom == .phone else { return }
             var responder: UIResponder? = self
             var contentController: UIViewController?

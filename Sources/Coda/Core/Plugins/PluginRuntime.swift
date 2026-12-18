@@ -931,7 +931,7 @@ final class PluginRuntime: @unchecked Sendable {
         for (key, value) in http?.allHeaderFields ?? [:] { headers[String(describing: key).lowercased()] = String(describing: value) }
         var setCookies: [String] = []
         if let http, let url = http.url ?? request.url {
-            if #available(iOS 13.0, macOS 10.15, *), let raw = http.value(forHTTPHeaderField: "Set-Cookie") {
+            if let raw = http.value(forHTTPHeaderField: "Set-Cookie") {
                 setCookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": raw], for: url).map { "\($0.name)=\($0.value)" }
             }
             if useCookies { cookies.store(from: http, url: url) }

@@ -156,7 +156,7 @@ struct LibraryAccountHeader: View {
             wideBody
             #endif
         }
-        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         #if os(iOS)
         .onAppear {
             if !entries.isEmpty { stableEntries = entries }
@@ -391,16 +391,16 @@ struct LibraryAccountHeader: View {
         .foregroundStyle(.primary)
         // `minWidth: 0` keeps a wide row from stretching the width it is chosen by.
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { shortcutsWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shortcutsWidth = $0 }
         .background { shortcutRulers }
     }
 
     private var shortcutRulers: some View {
         ZStack {
             labeledRowRuler(includingExtras: true)
-                .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { fullRowWidth = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { fullRowWidth = $0 }
             labeledRowRuler(includingExtras: false)
-                .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { mainRowWidth = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { mainRowWidth = $0 }
         }
         .hidden()
         .allowsHitTesting(false)
@@ -622,7 +622,7 @@ private struct CenteredCircularAvatarPicker: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: showsSpread ? Self.spreadHeight : Self.stackedHeight)
-        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { containerWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { containerWidth = $0 }
         .onChange(of: isExpanded) { expanded in
             if !expanded {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.82)) {

@@ -255,9 +255,6 @@ struct DetailArtworkBackground: ViewModifier {
             .preference(key: AppPageBackgroundKey.self,
                         value: usesArtworkBackground ? palette.background(for: systemScheme) : nil)
             .environment(\.colorScheme, usesArtworkBackground ? resolvedForegroundScheme : systemScheme)
-            #if os(iOS)
-            .modifier(LegacyBarColorScheme(scheme: usesArtworkBackground ? resolvedForegroundScheme : systemScheme))
-            #endif
             .task(id: "\(artworkURL ?? ""):\(usesArtworkBackground)") {
                 guard usesArtworkBackground,
                       let url = artworkURL.flatMap(URL.init(string:)) else { return }
@@ -361,22 +358,3 @@ struct PreblurredArtworkView: View {
         }
     }
 }
-
-#if os(iOS)
-/// Before iOS 26 the bars follow the artwork's light/dark verdict. From iOS 26
-/// on they are Liquid Glass, which picks light or dark from what is actually
-/// beneath it; a fixed scheme stops that, and leaves the tab bar at odds with
-/// the mini player above it.
-private struct LegacyBarColorScheme: ViewModifier {
-    let scheme: ColorScheme
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-        } else {
-            content.toolbarColorScheme(scheme, for: .navigationBar, .tabBar)
-        }
-    }
-}
-#endif

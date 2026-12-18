@@ -106,14 +106,9 @@ struct PlaybackLockScreenView: View {
         }
     }
 
-    @ViewBuilder
     private var modeButton: some View {
-        if #available(iOS 17.0, *) {
-            Button(intent: CyclePlaybackModeIntent()) { modeIcon }
-                .buttonStyle(.plain)
-        } else {
-            modeIcon
-        }
+        Button(intent: CyclePlaybackModeIntent()) { modeIcon }
+            .buttonStyle(.plain)
     }
 
     private var modeIcon: some View {
@@ -140,14 +135,9 @@ struct PlaybackLockScreenView: View {
         }
     }
 
-    @ViewBuilder
     private var favoriteButton: some View {
-        if #available(iOS 17.0, *) {
-            Button(intent: ToggleFavoriteIntent()) { favoriteIcon }
-                .buttonStyle(.plain)
-        } else {
-            favoriteIcon
-        }
+        Button(intent: ToggleFavoriteIntent()) { favoriteIcon }
+            .buttonStyle(.plain)
     }
 
     private var favoriteIcon: some View {

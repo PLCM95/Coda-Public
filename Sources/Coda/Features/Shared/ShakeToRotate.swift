@@ -189,7 +189,6 @@ public final class ShakeOrientationController {
     /// only once it has arrived is the orientation pinned, so autorotation
     /// cannot turn it back.
     private func rotate(_ scene: UIWindowScene, to target: UIInterfaceOrientationMask) {
-        guard #available(iOS 16.0, *) else { return }
         geometryObservation = nil
         forcedMask = nil
         updateSupportedOrientations(in: scene)
@@ -215,7 +214,6 @@ public final class ShakeOrientationController {
     }
 
     private func updateSupportedOrientations(in scene: UIWindowScene) {
-        guard #available(iOS 16.0, *) else { return }
         for window in scene.windows {
             var controller = window.rootViewController
             while let current = controller {

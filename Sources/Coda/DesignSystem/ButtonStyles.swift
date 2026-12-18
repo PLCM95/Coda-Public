@@ -321,22 +321,15 @@ extension ButtonStyle where Self == ChipButtonStyle {
 }
 
 
-/// Shared symbol changes, with the same meaning on the iPadOS 16 fallback.
+/// Shared symbol changes for play/pause-style glyph swaps.
 struct PlayerSymbolTransition: ViewModifier {
     let symbol: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            content
-                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(1.6)))
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: symbol)
-        } else {
-            content
-                .contentTransition(reduceMotion ? .identity : .opacity)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: symbol)
-        }
+        content
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(1.6)))
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: symbol)
     }
 }
 
@@ -344,34 +337,11 @@ struct PlayerSymbolTransition: ViewModifier {
 struct PlayerSymbolBounce: ViewModifier {
     let trigger: Int
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var fallbackScale: CGFloat = 1
-    @State private var fallbackTask: Task<Void, Never>?
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            content
-                .symbolEffect(.bounce, options: .speed(1.3), value: trigger)
-                .symbolEffectsRemoved(reduceMotion)
-        } else {
-            content
-                .scaleEffect(reduceMotion ? 1 : fallbackScale)
-                .onChange(of: trigger) { _ in
-                    fallbackTask?.cancel()
-                    guard !reduceMotion else { fallbackScale = 1; return }
-                    fallbackTask = Task { @MainActor in
-                        withAnimation(.easeOut(duration: 0.1)) { fallbackScale = 1.12 }
-                        do { try await Task.sleep(for: .milliseconds(100)) }
-                        catch { return }
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.6)) { fallbackScale = 1 }
-                    }
-                }
-                .onDisappear {
-                    fallbackTask?.cancel()
-                    fallbackTask = nil
-                    fallbackScale = 1
-                }
-        }
+        content
+            .symbolEffect(.bounce, options: .speed(1.3), value: trigger)
+            .symbolEffectsRemoved(reduceMotion)
     }
 }
 

@@ -199,7 +199,6 @@ struct DestinationsModifier: ViewModifier {
     #if os(iOS)
     @Environment(\.sceneScrollPage) private var scrollPage
     @Environment(\.mainColumnGeometry) private var mainColumnGeometry
-    @Environment(\.iPadChrome) private var iPadChrome
     #endif
 
     func body(content: Content) -> some View {
@@ -225,12 +224,7 @@ struct DestinationsModifier: ViewModifier {
                 .navigationBarBackButtonHidden(false)
         } else {
         #if os(iOS)
-        if let mainColumnGeometry, iPadChrome == .legacy {
-            destinationView(for: destination)
-                .navigationBarBackButtonHidden(true)
-                .background(EdgeSwipePopEnabler())
-                .legacyIPadContentClearance(geometry: mainColumnGeometry)
-        } else if let mainColumnGeometry {
+        if let mainColumnGeometry {
             // Pushed pages need their own subscription: NavigationStack can
             // retain the environment captured when the destination was pushed.
             IPadDetailColumnContent(geometry: mainColumnGeometry) {
@@ -322,25 +316,22 @@ extension View {
         #endif
     }
 
-    /// Legacy iPad's canvas owns the shared top edge beside the sidebar.
     func pageHeaderTopPadding(_ defaultPadding: CGFloat) -> some View {
         #if os(iOS)
-        modifier(PageHeaderTopPadding(defaultPadding: defaultPadding))
+        padding(.top, defaultPadding)
         #else
         // Desktop's shared column owns the first content edge.
         self
         #endif
     }
 
+    /// The pre-iOS 26 iPad canvas clearance is gone; this stays a no-op for
+    /// the wide-window root's call site.
     func legacyIPadContentClearance(geometry: MainColumnGeometry) -> some View {
-        #if os(iOS)
-        modifier(LegacyIPadContentClearance(geometry: geometry))
-        #else
         self
-        #endif
     }
 
-    /// Reserves room below the floating top chrome on iPadOS 26+ wide windows
+    /// Reserves room below the floating top chrome on wide iPad windows
     /// while letting scrolling content pass smoothly behind the glass buttons.
     func nativeIPadWideTopClearance() -> some View {
         #if os(iOS)
@@ -371,8 +362,8 @@ extension View {
     }
 
     /// Reserve the dock inside each destination; a split-view-level inset can
-    /// be lost on pushes on iPadOS 16. Keep the scroll viewport full-height so
-    /// the translucent dock can blur the content passing behind it.
+    /// be lost on pushes. Keep the scroll viewport full-height so the
+    /// translucent dock can blur the content passing behind it.
     @ViewBuilder
     func playerContentInset() -> some View {
         #if os(iOS)
@@ -382,7 +373,7 @@ extension View {
             self
         }
         #else
-        // The macOS floating bar and legacy iPhone chrome use explicit trailing
+        // The macOS floating bar uses explicit trailing
         // PlayerClearanceSpacer content instead.
         self
         #endif
@@ -395,17 +386,6 @@ extension View {
 }
 
 #if os(iOS)
-private struct PageHeaderTopPadding: ViewModifier {
-    var phoneLayout = PhonePageLayout()
-    let defaultPadding: CGFloat
-    @Environment(\.iPadChrome) private var chrome
-
-    func body(content: Content) -> some View {
-        content.padding(.top, UIDevice.current.userInterfaceIdiom == .pad && !phoneLayout.isEnabled && chrome == .legacy
-                        ? 0 : defaultPadding)
-    }
-}
-
 private struct IPadPlayerContentInset: ViewModifier {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
 
@@ -421,50 +401,17 @@ private struct IPadPlayerContentInset: ViewModifier {
     }
 }
 
-/// Top clearance for iPadOS 26+ wide windows so scrolled content starts below
+/// Top clearance for wide iPad windows so scrolled content starts below
 /// the floating top glass controls and passes smoothly behind them while scrolling.
 private struct NativeIPadWideTopClearance: ViewModifier {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
-    @Environment(\.iPadChrome) private var chrome
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if UIDevice.current.userInterfaceIdiom == .pad, chrome == .native, !compactWindowLayout {
+        if UIDevice.current.userInterfaceIdiom == .pad, !compactWindowLayout {
             content.safeAreaInset(edge: .top, spacing: 0) {
                 Color.clear.frame(height: 56)
             }
-        } else {
-            content
-        }
-    }
-}
-
-/// Apply to every navigation destination, rather than to NavigationStack:
-/// iPadOS 16 does not reliably forward stack-level safe areas after pushes.
-private struct LegacyIPadContentClearance: ViewModifier {
-    @Environment(\.compactWindowLayout) private var compactWindowLayout
-    @ObservedObject var geometry: MainColumnGeometry
-    @Environment(\.iPadChrome) private var chrome
-    @Environment(\.legacyIPadSystemInsets) private var systemInsets
-    @Environment(\.legacyIPadKeyboardOverlap) private var keyboardOverlap
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if UIDevice.current.userInterfaceIdiom == .pad, chrome == .legacy, !compactWindowLayout {
-            content
-                .environment(\.musicLibraryContentWidth, geometry.layout.width)
-                // Safe-area insets, not padding: padding ends the scroll
-                // viewport at the bars, so rows are cut off in a straight line
-                // there instead of passing behind the floating glass.
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    Color.clear.frame(height: systemInsets.top + 56)
-                        .allowsHitTesting(false)
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    Color.clear.frame(height: systemInsets.bottom + keyboardOverlap)
-                        .allowsHitTesting(false)
-                }
-                .background(LegacyIPadHostingSafeAreaProbe())
         } else {
             content
         }
@@ -688,28 +635,15 @@ final class PlayerChromeState: ObservableObject {
 /// floating player bar.
 struct PlayerClearanceSpacer: View {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
-    @ObservedObject private var player = PlayerChromeState.shared
 
     var body: some View {
         if compactWindowLayout {
             Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         } else {
         #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
-        } else if #available(iOS 26.0, *) {
-            // On iOS 26+, the native TabView bottom accessory automatically
-            // expands the content safe area insets; keep only the breathing margin.
-            Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
-        } else {
-            // On iOS < 26, customTabInterface floats above content and requires
-            // explicit bottom clearance.
-            Color.clear.frame(
-                height: player.hasCurrentTrack
-                    ? Theme.Layout.FloatingChrome.fullChromeClearance
-                    : Theme.Layout.FloatingChrome.tabBarClearance
-            )
-        }
+        // The native TabView bottom accessory automatically expands the
+        // content safe area insets; keep only the breathing margin.
+        Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         #else
         Color.clear.frame(
             height: LandscapeChromeBar.clearance + Theme.Layout.scrollBreathingMargin

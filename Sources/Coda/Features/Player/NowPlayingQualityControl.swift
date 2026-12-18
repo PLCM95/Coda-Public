@@ -3,24 +3,10 @@ import Combine
 
 /// Show the last resolved stream quality until the next stream resolves.
 struct NowPlayingQualityControl: View {
-    /// The scrubber row's coordinate space, in which `visibleFrame` is reported.
-    static let rowSpace = "nowPlayingScrubberRow"
     /// The overlay slot the badge is centred in at the row's bottom edge.
     static let slotSize = CGSize(width: 148, height: 24)
-    private static let openPopoverNotification = Notification.Name("NowPlayingQualityControl.openPopover")
 
-    /// The drawn capsule's frame in `rowSpace`, so the scrubber row's finger
-    /// fallback can match the visible badge exactly.
-    var visibleFrame: Binding<CGRect>? = nil
     var onPopoverPresentationChanged: ((Bool) -> Void)? = nil
-
-    /// Opens the quality popover for the current track; shared with the scrubber
-    /// row's finger fallback (see `NowPlayingScrubber`).
-    @MainActor static func open(player: PlayerService) {
-        guard player.currentTrack != nil, !player.isSwitchingAudioQuality,
-              !player.autoMixStatus.isActive else { return }
-        NotificationCenter.default.post(name: openPopoverNotification, object: nil)
-    }
 
     private enum PopoverPage: Equatable { case quality, sources }
 
@@ -177,11 +163,6 @@ struct NowPlayingQualityControl: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: autoMix.isActive)
-        .onReceive(NotificationCenter.default.publisher(for: Self.openPopoverNotification)) { _ in
-            guard !autoMix.isActive, !title.isEmpty, player.currentTrack != nil,
-                  !player.isSwitchingAudioQuality else { return }
-            showQualityPopover = true
-        }
         .task(id: "\(player.currentTrack?.id ?? 0):\(account.offlineScope):\(player.currentExternalSourceID?.rawValue ?? ""):\(player.pinnedSource?.pin.sourceID ?? "")") {
             await loadQualities()
         }
@@ -234,9 +215,6 @@ struct NowPlayingQualityControl: View {
             }
             .fixedSize(horizontal: true, vertical: false)
             .contentShape(Capsule())
-            .compatOnGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rowSpace)) } action: { frame in
-                visibleFrame?.wrappedValue = frame
-            }
             .frame(maxWidth: .infinity, minHeight: 24)
         }
         .buttonStyle(.plain)
@@ -943,11 +921,7 @@ struct NowPlayingQualityControl: View {
 /// Three flowing strokes identify lossless/high-resolution audio without a
 private struct CompactQualityPopoverPresentation: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(iOS 16.4, macOS 13.3, *) {
-            content.presentationCompactAdaptation(.popover)
-        } else {
-            content
-        }
+        content.presentationCompactAdaptation(.popover)
     }
 }
 
@@ -1377,7 +1351,7 @@ private struct AutoMixStatusPill: View {
 }
 
 /// A thin track the same on every OS; the system linear `ProgressView`
-/// draws differently on macOS and iPadOS 16.
+/// draws differently on macOS.
 private struct AutoMixProgressBar: View {
     let fraction: Double
 
@@ -1393,24 +1367,12 @@ private struct AutoMixProgressBar: View {
     }
 }
 
-/// The waveform's iterative variable-colour pulse (MeloX); on iPadOS 16,
-/// which has no symbol effects, a gentle opacity breath stands in.
+/// The waveform's iterative variable-colour pulse (MeloX).
 private struct AutoMixWaveformPulse: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dimmed = false
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) {
-            content
-                .symbolEffect(.variableColor.iterative, options: .repeating.speed(1.2), isActive: !reduceMotion)
-        } else {
-            content
-                .opacity(reduceMotion ? 1 : (dimmed ? 0.35 : 1))
-                .onAppear {
-                    guard !reduceMotion else { return }
-                    withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) { dimmed = true }
-                }
-        }
+        content
+            .symbolEffect(.variableColor.iterative, options: .repeating.speed(1.2), isActive: !reduceMotion)
     }
 }

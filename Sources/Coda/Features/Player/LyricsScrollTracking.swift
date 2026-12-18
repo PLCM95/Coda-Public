@@ -5,9 +5,7 @@ import SwiftUI
 /// scrolling does not yank the list back mid-read.
 ///
 /// Scroll phases see every input — touch, trackpad, mouse wheel, momentum —
-/// and leave out programmatic `scrollTo` animations. A `DragGesture` only sees
-/// pointer drags, which on macOS never fire for trackpad or wheel scrolling,
-/// so it is kept only as the fallback for iOS 16–17.
+/// and leave out programmatic `scrollTo` animations.
 private struct LyricsScrollTracking: ViewModifier {
     @Binding var isUserScrolling: Bool
     let onResume: () -> Void
@@ -18,35 +16,19 @@ private struct LyricsScrollTracking: ViewModifier {
     private static let holdDuration: Duration = .seconds(3)
 
     func body(content: Content) -> some View {
-        Group {
-            if #available(iOS 18, macOS 15, *) {
-                content.onScrollPhaseChange { _, phase in
-                    switch phase {
-                    case .interacting, .decelerating:
-                        cancelResume()
-                        isUserScrolling = true
-                    case .tracking:
-                        // A touch that may still turn out to be a tap on a
-                        // line, so it only holds a scroll already under way.
-                        if isUserScrolling { cancelResume() }
-                    case .idle, .animating:
-                        if isUserScrolling { scheduleResume() }
-                    @unknown default:
-                        break
-                    }
-                }
-            } else {
-                content.simultaneousGesture(
-                    DragGesture().onChanged { _ in
-                        isUserScrolling = true
-                        // UIScrollView can cancel SwiftUI's gesture after it
-                        // takes over the pan on iOS 16–17. Do not rely on the
-                        // onEnded callback to create the only resume timer.
-                        scheduleResume()
-                    }.onEnded { _ in
-                        scheduleResume()
-                    }
-                )
+        content.onScrollPhaseChange { _, phase in
+            switch phase {
+            case .interacting, .decelerating:
+                cancelResume()
+                isUserScrolling = true
+            case .tracking:
+                // A touch that may still turn out to be a tap on a
+                // line, so it only holds a scroll already under way.
+                if isUserScrolling { cancelResume() }
+            case .idle, .animating:
+                if isUserScrolling { scheduleResume() }
+            @unknown default:
+                break
             }
         }
         .onPreferenceChange(LyricsScrollOffset.self) { _ in

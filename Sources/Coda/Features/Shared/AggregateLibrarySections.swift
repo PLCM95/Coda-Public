@@ -864,7 +864,7 @@ struct AggregateLibrarySections: View {
             #endif
         }
         #if os(iOS)
-        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
         #endif
     }
 
@@ -960,7 +960,7 @@ struct AggregateLibrarySections: View {
             }
         }
         #if os(iOS)
-        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
         #endif
     }
 

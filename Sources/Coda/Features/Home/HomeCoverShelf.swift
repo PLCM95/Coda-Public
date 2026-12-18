@@ -50,7 +50,7 @@ struct HomeCoverShelf<Item: Identifiable, Card: View>: View {
         }
         .compatScrollClipDisabled()
         #if os(iOS)
-        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
         #endif
     }
 }

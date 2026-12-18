@@ -89,7 +89,7 @@ struct ExploreShelves: View {
             .id(activeDimension)
         }
         #if os(iOS)
-        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
         #endif
         .task(id: ExploreCatalog.providers) { await catalog.load() }
     }

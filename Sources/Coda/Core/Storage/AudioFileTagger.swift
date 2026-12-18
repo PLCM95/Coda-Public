@@ -543,23 +543,7 @@ enum AudioFileTagger {
         session.metadata = items
         session.shouldOptimizeForNetworkUse = true
 
-        if #available(iOS 18.0, macOS 15.0, *) {
-            try await session.export(to: outputURL, as: .m4a)
-        } else {
-            session.outputURL = outputURL
-            session.outputFileType = .m4a
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                session.exportAsynchronously {
-                    if let error = session.error {
-                        continuation.resume(throwing: error)
-                    } else if session.status == .completed {
-                        continuation.resume(returning: ())
-                    } else {
-                        continuation.resume(throwing: OfflineAudioError.invalidAudio)
-                    }
-                }
-            }
-        }
+        try await session.export(to: outputURL, as: .m4a)
     }
 
     private static func makeITunesStringItem(_ identifier: AVMetadataIdentifier, value: String) -> AVMetadataItem {

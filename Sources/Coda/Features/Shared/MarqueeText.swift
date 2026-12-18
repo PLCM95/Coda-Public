@@ -462,9 +462,7 @@ private struct MarqueeStripHost<Content: View>: UIViewRepresentable {
             backgroundColor = .clear
             clipsToBounds = true
 
-            if #available(iOS 16.4, *) {
-                hosting.safeAreaRegions = []
-            }
+            hosting.safeAreaRegions = []
             hosting.view.backgroundColor = .clear
             hosting.view.translatesAutoresizingMaskIntoConstraints = true
 

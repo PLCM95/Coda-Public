@@ -907,7 +907,7 @@ struct AccountSwitcherGlassPill: View {
 private struct PopoverOnCompact: ViewModifier {
     func body(content: Content) -> some View {
         #if os(iOS)
-        if #available(iOS 16.4, *) { content.presentationCompactAdaptation(.popover) } else { content }
+        content.presentationCompactAdaptation(.popover)
         #else
         content
         #endif

@@ -86,22 +86,6 @@ struct HTTPHeaderParser: HTTPHeaderParsing {
 
 extension Parser where Self: HTTPHeaderParsing {
     func value(forHTTPHeaderField field: String, in response: HTTPURLResponse) -> String? {
-        if #available(iOS 13.0, *) {
-            return response.value(forHTTPHeaderField: field)
-        } else {
-            if let fields = response.allHeaderFields as? [String: String] {
-                return valueForCaseInsensitiveKey(field, fields: fields)
-            } else {
-                return nil
-            }
-        }
-    }
-
-    private func valueForCaseInsensitiveKey(_ key: String, fields: [String: String]) -> String? {
-        let keyToBeFound = key.lowercased()
-        for (key, value) in fields where key.lowercased() == keyToBeFound {
-            return value
-        }
-        return nil
+        response.value(forHTTPHeaderField: field)
     }
 }

@@ -175,7 +175,7 @@ struct LegacyGlassSurface<S: Shape>: ViewModifier {
                 .background {
                     LegacyGlassInteractiveBackground(shape: shape, hover: hover, press: press)
                 }
-                .compatOnGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
                 .modifier(PressDeformation(active: respondsToPress && !reduceMotion, pressed: pressed, stretch: stretch))
                 .onContinuousHover { phase in
                     switch phase {
@@ -317,9 +317,8 @@ private struct PressDeformation: ViewModifier {
 struct FloatingGlassSurface<S: Shape>: ViewModifier {
     let shape: S
     var interactive = false
-    /// The player bar, which the system zoom lifts into the player. On iOS 18 it goes
-    /// without the drawn shadow: the zoom only takes the glass, so the shadow would stay
-    /// behind as an empty capsule, and a source wrapped around both is not found.
+    /// The player bar, which the system zoom lifts into the player. Kept for
+    /// callers; the native glass path draws the same shadow either way.
     var isZoomSource = false
     @Environment(\.colorScheme) private var colorScheme
 
@@ -343,35 +342,17 @@ struct FloatingGlassSurface<S: Shape>: ViewModifier {
         #endif
     }
 
-    private var isSystemZoomSource: Bool {
-        if #available(iOS 18.0, *) { return isZoomSource }
-        return false
-    }
-
     @ViewBuilder
     private func nativeSurface(_ content: Content) -> some View {
         let shadow = Color.black.opacity(colorScheme == .dark ? 0.22 : 0.09)
         #if os(iOS)
-        if #available(iOS 26.0, *) {
-            if interactive {
-                content.compatGlass(interactive: true, in: shape)
-                    .shadow(color: shadow, radius: 12, y: 4)
-            } else {
-                content.compatGlass(in: shape)
-                    .clipShape(shape)
-                    .shadow(color: shadow, radius: 12, y: 4)
-            }
+        if interactive {
+            content.compatGlass(interactive: true, in: shape)
+                .shadow(color: shadow, radius: 12, y: 4)
         } else {
-            // The legacy glass blurs whatever passes under it, so a shadow
-            // taken from the glass itself was recomputed offscreen on every
-            // frame of every scroll, across the whole sidebar and dock.
-            content.compatGlass(interactive: interactive, in: shape)
+            content.compatGlass(in: shape)
                 .clipShape(shape)
-                .background {
-                    if !isSystemZoomSource {
-                        StaticDropShadow(shape: shape, color: shadow, radius: 12, y: 4)
-                    }
-                }
+                .shadow(color: shadow, radius: 12, y: 4)
         }
         #else
         if #available(macOS 26.0, *), interactive {

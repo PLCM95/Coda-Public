@@ -93,7 +93,7 @@ struct ProfileDetailCoverShelf<Content: View>: View {
                                         cornerRadius: artistCards ? Theme.Radius.artist : (compactWidth != nil ? Theme.Radius.shelfCover : Theme.Radius.cover))
         }
         #if os(iOS)
-        .compatOnGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
         #endif
     }
 }

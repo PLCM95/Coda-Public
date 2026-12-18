@@ -18,7 +18,6 @@ final class CodaIOSUITests: XCTestCase {
     @MainActor
     func testLegacyIPadPlayerSpacingAndDragToDismiss() throws {
         try requireLegacyIPad()
-        if #available(iOS 18.0, *) { throw XCTSkip("This regression targets iPadOS 16/17.") }
         let app = XCUIApplication()
         // Also keeps the automatic update sheet from covering the player.
         app.launchEnvironment["CODA_PLAYER_TRANSITION_DIAGNOSTICS"] = "1"
@@ -287,7 +286,7 @@ final class CodaIOSUITests: XCTestCase {
         guard UIDevice.current.userInterfaceIdiom == .pad else {
             throw XCTSkip("This regression covers the legacy iPad browsing canvas.")
         }
-        if #available(iOS 26.0, *) { throw XCTSkip("Native iPad chrome uses system safe areas.") }
+        throw XCTSkip("Native iPad chrome uses system safe areas.")
     }
 
     @MainActor

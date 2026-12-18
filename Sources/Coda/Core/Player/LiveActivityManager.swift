@@ -26,7 +26,6 @@ public enum LiveActivityBootstrap {
     /// vanish with the app instead of lingering until the stale date.
     public static func endAllActivitiesBeforeTermination() {
         #if os(iOS)
-        guard #available(iOS 16.2, *) else { return }
         let activities = Activity<PlaybackActivityAttributes>.activities
         guard !activities.isEmpty else { return }
         let semaphore = DispatchSemaphore(value: 0)
@@ -88,8 +87,8 @@ final class LiveActivityManager: ObservableObject {
     private var userDismissed = false
 
     #if os(iOS)
-    /// Type-erased `PlaybackActivityController` (iOS 16.1+), created lazily.
-    private var controllerStorage: AnyObject?
+    /// Created lazily on first use.
+    private var controllerStorage: PlaybackActivityController?
     #endif
 
     func attach(to player: PlayerService) {
@@ -172,7 +171,7 @@ final class LiveActivityManager: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Banner buttons (iOS 17+ LiveActivityIntents) perform in this
+        // Banner buttons (LiveActivityIntents) perform in this
         // process and land here.
         LiveActivityIntentActions.handler = { [weak self] action in
             guard let self else { return }
@@ -212,20 +211,18 @@ final class LiveActivityManager: ObservableObject {
 
         // Re-attach to an activity a previous process left running
         // instead of stacking a second one beside it.
-        if #available(iOS 16.2, *) {
-            activityController().adoptExisting()
-            // If the system ends the activity behind our back while
-            // playing (update budget, relevance churn), rebuild it.
-            // A user swipe-dismiss is the opposite: never fight it.
-            activityController().onSystemEnded = { [weak self] in
-                MainActor.assumeIsolated { self?.refresh() }
-            }
-            activityController().onUserDismissed = { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.userDismissed = true
-                    self.statusText = "已手动关闭"
-                }
+        activityController().adoptExisting()
+        // If the system ends the activity behind our back while
+        // playing (update budget, relevance churn), rebuild it.
+        // A user swipe-dismiss is the opposite: never fight it.
+        activityController().onSystemEnded = { [weak self] in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        activityController().onUserDismissed = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.userDismissed = true
+                self.statusText = "已手动关闭"
             }
         }
         refresh()
@@ -234,10 +231,6 @@ final class LiveActivityManager: ObservableObject {
 
     #if os(iOS)
     private func refresh() {
-        guard #available(iOS 16.2, *) else {
-            statusText = "需 iOS 16.2+"
-            return
-        }
         let controller = activityController()
         // Single decision point: the activity exists iff playing.
         // Stop / queue end / disabled end it immediately.
@@ -337,7 +330,7 @@ final class LiveActivityManager: ObservableObject {
                 guard let self else { return }
                 self.pauseEndTask?.cancel()
                 self.pauseEndTask = nil
-                if !self.isPlaying, #available(iOS 16.1, *) {
+                if !self.isPlaying {
                     self.activityController().end { [weak self] in
                         self?.endPauseBackgroundTask()
                     }
@@ -414,9 +407,8 @@ final class LiveActivityManager: ObservableObject {
         return now.addingTimeInterval(min(remaining + 60, 8 * 3600))
     }
 
-    @available(iOS 16.1, *)
     private func activityController() -> PlaybackActivityController {
-        if let controller = controllerStorage as? PlaybackActivityController { return controller }
+        if let controllerStorage { return controllerStorage }
         let controller = PlaybackActivityController()
         controllerStorage = controller
         return controller
@@ -427,11 +419,10 @@ final class LiveActivityManager: ObservableObject {
 #if os(iOS)
 /// Owns the `Activity` handle, the last applied state (for dedupe) and the
 /// per-track artwork cache. Split from the manager so every ActivityKit
-/// type lives behind one availability boundary. Failures are thrown to
+/// type lives in one place. Failures are thrown to
 /// the manager, which surfaces them in the settings page — a start that
 /// cannot succeed must never fail silently.
 @MainActor
-@available(iOS 16.1, *)
 private final class PlaybackActivityController {
     enum ApplyError: Error {
         case activitiesDisabled
@@ -493,7 +484,6 @@ private final class PlaybackActivityController {
         }
     }
 
-    @available(iOS 16.2, *)
     func adoptExisting() {
         guard activity == nil else { return }
         let existing = Activity<PlaybackActivityAttributes>.activities
@@ -509,7 +499,6 @@ private final class PlaybackActivityController {
         }
     }
 
-    @available(iOS 16.2, *)
     func apply(_ state: PlaybackActivityAttributes.ContentState, trackID: Int,
                artworkURL: URL?, staleDate: Date) throws {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
@@ -600,22 +589,16 @@ private final class PlaybackActivityController {
         // a state update) must not survive a pause/disable sweep.
         var targets: [Activity<PlaybackActivityAttributes>] = []
         if let activity { targets.append(activity) }
-        if #available(iOS 16.2, *) {
-            for other in Activity<PlaybackActivityAttributes>.activities
-            where other.id != activity?.id && !endingActivityIDs.contains(other.id) {
-                targets.append(other)
-            }
+        for other in Activity<PlaybackActivityAttributes>.activities
+        where other.id != activity?.id && !endingActivityIDs.contains(other.id) {
+            targets.append(other)
         }
         self.activity = nil
         guard !targets.isEmpty else { completion?(); return }
         for target in targets { endingActivityIDs.insert(target.id) }
         Task { [weak self] in
             for target in targets {
-                if #available(iOS 16.2, *) {
-                    await target.end(nil, dismissalPolicy: .immediate)
-                } else {
-                    await target.end(using: nil, dismissalPolicy: .immediate)
-                }
+                await target.end(nil, dismissalPolicy: .immediate)
             }
             await MainActor.run {
                 for target in targets { self?.endingActivityIDs.remove(target.id) }
@@ -659,9 +642,7 @@ private final class PlaybackActivityController {
                   state.artworkJPEG == nil, let activity = self.activity else { return }
             state.artworkJPEG = jpeg
             self.appliedState = state
-            if #available(iOS 16.2, *) {
-                await activity.update(ActivityContent(state: state, staleDate: self.appliedStaleDate, relevanceScore: 100))
-            }
+            await activity.update(ActivityContent(state: state, staleDate: self.appliedStaleDate, relevanceScore: 100))
         }
     }
 

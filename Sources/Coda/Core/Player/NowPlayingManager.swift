@@ -203,7 +203,7 @@ final class NowPlayingManager {
         #if os(iOS)
         animatedArtworkTask?.cancel()
         animatedArtworkTask = nil
-        if #available(iOS 26.0, *), SettingsManager.shared.motionCoverEnabled {
+        if SettingsManager.shared.motionCoverEnabled {
             startAnimatedArtworkTask(for: track)
         }
         #endif
@@ -303,7 +303,6 @@ final class NowPlayingManager {
     }
 
     #if os(iOS)
-    @available(iOS 26.0, *)
     private func startAnimatedArtworkTask(for track: Track) {
         let supportedKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
         guard supportedKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)

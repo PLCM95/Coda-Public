@@ -16,7 +16,6 @@ import Foundation
 /// Now Playing channel. Artwork travels as JPEG data inside the state, so
 /// no App Group container is required — that keeps the activity working
 /// under re-signing profiles that carry no app-group entitlement.
-@available(iOS 16.1, *)
 struct PlaybackActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         var songTitle: String
@@ -60,7 +59,6 @@ enum LiveActivityIntentActions {
     nonisolated(unsafe) static var handler: (@MainActor @Sendable (LiveActivityAction) async -> Void)?
 }
 
-@available(iOS 17.0, *)
 struct CyclePlaybackModeIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "切换播放模式"
 
@@ -70,7 +68,6 @@ struct CyclePlaybackModeIntent: LiveActivityIntent {
     }
 }
 
-@available(iOS 17.0, *)
 struct ToggleFavoriteIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "收藏/取消收藏"
 

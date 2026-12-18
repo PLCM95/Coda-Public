@@ -142,9 +142,7 @@ struct WideChromeHost<Content: View, TopLeading: View, TopTrailing: View, Bottom
             attach(contentHost, to: view)
 
             for host in [topLeadingHost, topTrailingHost] {
-                if #available(iOS 16.0, *) {
-                    host.sizingOptions = .intrinsicContentSize
-                }
+                host.sizingOptions = .intrinsicContentSize
             }
 
             topLeadingBoundary.backgroundColor = .clear

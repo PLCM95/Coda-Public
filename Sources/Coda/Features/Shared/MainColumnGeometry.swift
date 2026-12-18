@@ -202,12 +202,10 @@ final class SplitColumnGeometryProbe: UIView {
                 self.detailProbe = probe
             }
             var contentBounds = detail.bounds
-            if #available(iOS 26.0, *) {
-                // Keep vertical coordinates unchanged: only horizontal safe
-                // areas identify the space beside the floating sidebar.
-                contentBounds.origin.x += detail.safeAreaInsets.left
-                contentBounds.size.width -= detail.safeAreaInsets.left + detail.safeAreaInsets.right
-            }
+            // Keep vertical coordinates unchanged: only horizontal safe
+            // areas identify the space beside the floating sidebar.
+            contentBounds.origin.x += detail.safeAreaInsets.left
+            contentBounds.size.width -= detail.safeAreaInsets.left + detail.safeAreaInsets.right
             let frame = detail.convert(contentBounds, to: self)
             let visible = frame.intersection(window.convert(window.bounds, to: self))
             guard !visible.isNull, visible.width > 0 else { return }

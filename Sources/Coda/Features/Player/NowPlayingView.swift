@@ -4,7 +4,7 @@ import SwiftUI
 // SPDX-License-Identifier: GPL-3.0-only
 // Motion adapted from youshen2/MeloX at 09713edb847a0f0a3515a34f779cc630d4fe5985:
 // NowPlayingMotionSpec.swift and the shared overlay in NowPlayingView.swift.
-// See ThirdPartyNotices/MeloX.md for iOS 16 and renderer adaptations.
+// See ThirdPartyNotices/MeloX.md for renderer adaptations.
 private enum PortraitPageMotion {
     static func artwork(reduced: Bool) -> Animation? {
         guard !reduced else { return nil }
@@ -26,9 +26,7 @@ private enum PortraitPageMotion {
     }
 
     static func smooth(duration: Double) -> Animation {
-        if #available(iOS 17, *) { return .smooth(duration: duration) }
-        // No-bounce spring fallback for the physical iPad on iPadOS 16.
-        return .spring(response: duration, dampingFraction: 1)
+        .smooth(duration: duration)
     }
 }
 #endif
@@ -762,11 +760,7 @@ struct NowPlayingView: View {
 
     private func portraitInterfaceAnimation(duration: Double, delay: Double = 0) -> Animation? {
         guard !reducePlayerMotion else { return nil }
-        if #available(iOS 17, *) {
-            return .smooth(duration: duration).delay(delay)
-        }
-        // SwiftUI's smooth spring is unavailable on the deployment target.
-        return .timingCurve(0.4, 0, 0.2, 1, duration: duration).delay(delay)
+        return .smooth(duration: duration).delay(delay)
     }
 
     private func registerPortraitControlsActivity() {
@@ -1901,11 +1895,7 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
     @ViewBuilder
     private var lyricsTimingControls: some View {
         #if os(iOS)
-        if #available(iOS 16.4, *) {
-            lyricsTimingButtons.menuActionDismissBehavior(.disabled)
-        } else {
-            lyricsTimingButtons
-        }
+        lyricsTimingButtons.menuActionDismissBehavior(.disabled)
         #else
         VStack(alignment: .leading, spacing: 10) {
             Text("歌词时间调节")
@@ -2036,8 +2026,6 @@ struct NowPlayingScrubber: View {
     @State private var dragTrackID: Int?
     @State private var cancelledDuringGesture = false
     @State private var tick: UInt = 0
-    /// The quality badge's drawn capsule in the row; `.null` when hidden.
-    @State private var qualityBadgeFrame: CGRect = .null
 
     private var updatesContinuously: Bool {
         player.isPlaying && !player.isBuffering && !isDragging && !blurGate.suppressed
@@ -2060,18 +2048,9 @@ struct NowPlayingScrubber: View {
             let fraction = duration.isFinite && duration > 0 ? min(elapsed / duration, 1) : 0
             scrubber(fraction: fraction, elapsed: elapsed, size: geo.size)
                 #if os(iOS)
-                // iOS 16: a finger's ~30pt contact radius on the quality badge
-                // reaches the seek bar right above it, so the touch lands on
-                // the slider (which ignores touches starting outside it) and
-                // the badge's Button never fires; a Pencil tap still works.
-                // This row is not on the badge's hit path, so when the badge
-                // takes the tap itself (Pencil, iOS 17+) this does not run.
-                // Only a tap whose point is on the drawn badge counts.
+                // The row keeps its full hit area, so touches beside the
+                // slider do not fall through to the page behind it.
                 .contentShape(Rectangle())
-                .simultaneousGesture(SpatialTapGesture(coordinateSpace: .named(NowPlayingQualityControl.rowSpace)).onEnded { value in
-                    guard showsQualityControl, qualityBadgeFrame.contains(value.location) else { return }
-                    NowPlayingQualityControl.open(player: player)
-                })
                 #endif
                 .task(id: ScrubberTick(interval: interval, running: updatesContinuously)) {
                     guard updatesContinuously else { return }
@@ -2087,14 +2066,12 @@ struct NowPlayingScrubber: View {
         .overlay(alignment: .bottom) {
             if showsQualityControl {
                 NowPlayingQualityControl(
-                    visibleFrame: $qualityBadgeFrame,
                     onPopoverPresentationChanged: onQualityPopoverChanged
                 )
                     .frame(width: NowPlayingQualityControl.slotSize.width,
                            height: NowPlayingQualityControl.slotSize.height)
             }
         }
-        .coordinateSpace(name: NowPlayingQualityControl.rowSpace)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nowPlayingProgress")
         .onChange(of: player.currentTrack?.id) { _ in
