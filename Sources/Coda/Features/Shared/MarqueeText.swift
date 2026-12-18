@@ -34,8 +34,20 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var containerWidth: CGFloat = 0
-    @State private var primarySize: CGSize = .zero
-    @State private var secondarySize: CGSize = .zero
+    /// Measurements are bound to the reset key they were taken for. After
+    /// a key change the row stays static until its own measurement lands,
+    /// instead of starting a scroll with the previous text's width and
+    /// restarting once the real width arrives.
+    @State private var primaryMeasured: MarqueeMeasuredSize?
+    @State private var secondaryMeasured: MarqueeMeasuredSize?
+
+    private var secondaryKey: String { secondaryResetKey ?? resetKey }
+    private var primarySize: CGSize {
+        primaryMeasured?.key == resetKey ? primaryMeasured!.size : .zero
+    }
+    private var secondarySize: CGSize {
+        secondaryMeasured?.key == secondaryKey ? secondaryMeasured!.size : .zero
+    }
     @State private var cycleAnchorKey: LoopKey?
     @State private var cycleStartTime: CFTimeInterval = CACurrentMediaTime()
     @State private var secondaryAnchorKey: LoopKey?
@@ -130,13 +142,16 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                     ? rowCycleDuration(scrollDuration: primaryScrollDuration)
                     : totalCycleDuration,
                 cycleStartTime: primaryStartTime,
-                onMeasure: { updateSize(&primarySize, to: $0) },
+                onMeasure: { size, key in
+                    guard key == resetKey else { return }
+                    updateMeasured(&primaryMeasured, key: key, size: size)
+                },
                 content: primary
             )
 
             if showsSecondary {
                 marqueeRow(
-                    resetKey: secondaryResetKey ?? resetKey,
+                    resetKey: secondaryKey,
                     overflows: secondaryOverflows,
                     measuredSize: secondarySize,
                     rowScrollDuration: secondaryScrollDuration,
@@ -144,7 +159,10 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                         ? rowCycleDuration(scrollDuration: secondaryScrollDuration)
                         : totalCycleDuration,
                     cycleStartTime: secondaryStartTime,
-                    onMeasure: { updateSize(&secondarySize, to: $0) },
+                    onMeasure: { size, key in
+                        guard key == secondaryKey else { return }
+                        updateMeasured(&secondaryMeasured, key: key, size: size)
+                    },
                     content: secondary
                 )
             }
@@ -180,7 +198,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
         rowScrollDuration: Double,
         totalDuration: Double,
         cycleStartTime: CFTimeInterval,
-        onMeasure: @escaping (CGSize) -> Void,
+        onMeasure: @escaping (CGSize, String) -> Void,
         @ViewBuilder content: () -> RowContent
     ) -> some View {
         let frameAlignment = Alignment(horizontal: alignment, vertical: .center)
@@ -200,10 +218,14 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                     .background {
+                        // Key and size travel together through layout, so a
+                        // measurement can never be paired with the wrong
+                        // text — including a same-size swap, where geometry
+                        // alone would not change.
                         GeometryReader { geo in
                             Color.clear
-                                .onAppear { onMeasure(geo.size) }
-                                .onChange(of: geo.size) { onMeasure($0) }
+                                .preference(key: MarqueeMeasurePreferenceKey.self,
+                                            value: MarqueeMeasuredSize(key: resetKey, size: geo.size))
                         }
                     }
             }
@@ -223,8 +245,14 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                     )
                     MarqueeStripHost(spec: spec, colorScheme: colorScheme) {
                         HStack(spacing: gap) {
+                            // Only the first copy is reachable: the loop
+                            // duplicate must not double VoiceOver elements
+                            // or focusable controls (e.g. artist links on
+                            // the Now Playing page, whose first copy stays
+                            // tappable as before).
                             content().lineLimit(1).fixedSize(horizontal: true, vertical: true)
                             content().lineLimit(1).fixedSize(horizontal: true, vertical: true)
+                                .accessibilityHidden(true)
                         }
                     }
                     .frame(width: containerWidth, height: rowHeight, alignment: .leading)
@@ -233,6 +261,9 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: frameAlignment)
                 }
+            }
+            .onPreferenceChange(MarqueeMeasurePreferenceKey.self) { measured in
+                if let measured { onMeasure(measured.size, measured.key) }
             }
     }
 
@@ -254,10 +285,26 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
         }
     }
 
-    private func updateSize(_ target: inout CGSize, to next: CGSize) {
-        if abs(next.width - target.width) > 0.5 || abs(next.height - target.height) > 0.5 {
-            target = next
+    private func updateMeasured(_ target: inout MarqueeMeasuredSize?, key: String, size: CGSize) {
+        if let current = target, current.key == key,
+           abs(size.width - current.size.width) <= 0.5,
+           abs(size.height - current.size.height) <= 0.5 {
+            return
         }
+        target = MarqueeMeasuredSize(key: key, size: size)
+    }
+}
+
+/// One row's intrinsic size, tagged with the reset key it belongs to.
+private struct MarqueeMeasuredSize: Equatable {
+    let key: String
+    let size: CGSize
+}
+
+private struct MarqueeMeasurePreferenceKey: PreferenceKey {
+    static let defaultValue: MarqueeMeasuredSize? = nil
+    static func reduce(value: inout MarqueeMeasuredSize?, nextValue: () -> MarqueeMeasuredSize?) {
+        if let next = nextValue() { value = next }
     }
 }
 

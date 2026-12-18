@@ -280,9 +280,9 @@ struct IOSMiniPlayerBar: View {
             MiniPlayerSwipeCarousel(
                 current: currentTrackSnapshot,
                 previous: presentation.isInline ? previousTrackSnapshot : nil,
-                next: presentation.isInline ? nextTrackSnapshot : nil,
+                next: presentation.isInline ? nextPrediction.snapshot : nil,
+                nextNeedsTrigger: presentation.isInline && nextPrediction.needsTrigger,
                 isInline: presentation.isInline,
-                isFMMode: player.isFMMode,
                 hasCurrentTrack: player.hasCurrentTrack,
                 artworkSize: artworkSize,
                 accessibilityLabel: nowPlayingAccessibilityLabel,
@@ -317,12 +317,15 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var currentTrackSnapshot: MiniPlayerTrackSnapshot {
-        MiniPlayerTrackSnapshot(
+        let lyric = player.currentLyricLineText
+        return MiniPlayerTrackSnapshot(
             id: player.currentTrack?.id ?? 0,
             name: player.currentTrack?.name ?? String(localized: "未在播放"),
             artistNames: player.currentTrack?.artistNames ?? "Coda",
             picUrl: player.currentTrack?.album.picUrl,
-            lyricText: player.currentLyricLineText
+            lyricText: lyric,
+            showsNameInSubtitle: MiniPlayerSubtitleLatch.showsName(
+                trackID: player.currentTrack?.id ?? 0, hasLyric: lyric != nil)
         )
     }
 
@@ -336,21 +339,58 @@ struct IOSMiniPlayerBar: View {
         return MiniPlayerTrackSnapshot(track: player.activeQueue[idx])
     }
 
-    private var nextTrackSnapshot: MiniPlayerTrackSnapshot? {
-        if let first = player.playNextList.first {
-            return MiniPlayerTrackSnapshot(track: first)
+    /// What a left swipe on the capsule will do, predicted by the same
+    /// `PlaybackAdvancePlan` the player itself follows, so the preview can
+    /// never disagree with the actual advance: FM outranks the queue,
+    /// offline picks the first stored song (unknowable synchronously), and
+    /// a Qishui tail loads more instead of wrapping. Steps whose track is
+    /// not known yet carry no preview slot; the swipe still triggers
+    /// `player.next` and the carousel reconciles when the track lands.
+    private enum NextPrediction {
+        case track(MiniPlayerTrackSnapshot)
+        case triggerOnly
+        case none
+
+        var snapshot: MiniPlayerTrackSnapshot? {
+            if case .track(let snapshot) = self { return snapshot }
+            return nil
         }
-        let nextIndex = player.currentIndex + 1
-        if player.activeQueue.indices.contains(nextIndex) {
-            return MiniPlayerTrackSnapshot(track: player.activeQueue[nextIndex])
+        var needsTrigger: Bool {
+            if case .triggerOnly = self { return true }
+            return false
         }
-        if player.isFMMode, let firstFM = player.fmUpcoming.first {
-            return MiniPlayerTrackSnapshot(track: firstFM)
+    }
+
+    private var nextPrediction: NextPrediction {
+        let network = DownloadManager.shared.network
+        let offline = network.isKnown && !network.connected
+        let offlineHasCandidates = offline && !PlaybackQueuePlan.next(
+            queue: player.activeQueue, currentIndex: player.currentIndex,
+            inserted: player.playNextList, fm: player.fmUpcoming,
+            isFM: player.isFMMode,
+            repeatAll: player.repeatMode == .all && player.source.qishuiFeed == nil,
+            limit: 1).isEmpty
+        // `isLoadingQishuiFeed` only splits load-more from wait-for-batch;
+        // both are trigger-only here, so it need not be exact.
+        let step = PlaybackAdvancePlan.next(
+            queueCount: player.activeQueue.count, currentIndex: player.currentIndex,
+            hasPlayNext: !player.playNextList.isEmpty, isFM: player.isFMMode,
+            offlineHasCandidates: offlineHasCandidates,
+            repeatMode: player.repeatMode, qishuiFeed: player.source.qishuiFeed,
+            isLoadingQishuiFeed: false)
+        switch step {
+        case .offline, .loadMoreQishui, .waitForQishui:
+            return .triggerOnly
+        case .personalFM:
+            return player.fmUpcoming.first.map { .track(MiniPlayerTrackSnapshot(track: $0)) } ?? .triggerOnly
+        case .playNext:
+            return player.playNextList.first.map { .track(MiniPlayerTrackSnapshot(track: $0)) } ?? .none
+        case .queue(let index):
+            guard player.activeQueue.indices.contains(index) else { return .none }
+            return .track(MiniPlayerTrackSnapshot(track: player.activeQueue[index]))
+        case .endOfQueue, .idle:
+            return .none
         }
-        if player.repeatMode == .all, let first = player.activeQueue.first {
-            return MiniPlayerTrackSnapshot(track: first)
-        }
-        return nil
     }
 
     private var artworkSize: CGFloat {
@@ -408,13 +448,18 @@ private struct MiniPlayerTrackSnapshot: Equatable {
     let picUrl: String?
     /// Current lyric line; only the playing track's snapshot carries one.
     let lyricText: String?
+    /// Subtitle carries "name - artist" (latched once the track has shown
+    /// a lyric) instead of the artist alone.
+    let showsNameInSubtitle: Bool
 
-    init(id: Int, name: String, artistNames: String, picUrl: String?, lyricText: String? = nil) {
+    init(id: Int, name: String, artistNames: String, picUrl: String?, lyricText: String? = nil,
+         showsNameInSubtitle: Bool = false) {
         self.id = id
         self.name = name
         self.artistNames = artistNames
         self.picUrl = picUrl
         self.lyricText = lyricText
+        self.showsNameInSubtitle = showsNameInSubtitle
     }
 
     init(track: Track) {
@@ -426,6 +471,30 @@ private struct MiniPlayerTrackSnapshot: Equatable {
     }
 }
 
+/// The subtitle latch, shared by both mini-player forms: once the current
+/// track has shown a lyric, its subtitle stays "name - artist" through
+/// empty/interlude lines instead of flipping back to artist-only (which
+/// also restarted the subtitle marquee). It lives above the forms — in
+/// snapshot construction — because switching presentation can rebuild the
+/// bar, and a per-form `@State` latch would reset mid-track. Only ever
+/// touched from view updates on the main actor; resolving is idempotent
+/// for a given current track, so several mounted bars agree.
+@MainActor
+private enum MiniPlayerSubtitleLatch {
+    private static var latchedTrackID: Int?
+    private static var lastCurrentTrackID: Int?
+
+    static func showsName(trackID: Int, hasLyric: Bool) -> Bool {
+        if trackID != lastCurrentTrackID {
+            lastCurrentTrackID = trackID
+            latchedTrackID = hasLyric ? trackID : nil
+        } else if hasLyric {
+            latchedTrackID = trackID
+        }
+        return latchedTrackID == trackID
+    }
+}
+
 /// Isolated swipe carousel. On iOS inline mode, uses a native UIKit
 /// `UIPanGestureRecognizer` + `CGAffineTransform` carousel so dragging runs at
 /// locked 120Hz with zero SwiftUI or Liquid Glass re-evaluations per frame.
@@ -433,8 +502,10 @@ private struct MiniPlayerSwipeCarousel: View {
     let current: MiniPlayerTrackSnapshot
     let previous: MiniPlayerTrackSnapshot?
     let next: MiniPlayerTrackSnapshot?
+    /// Next exists but has no preview track yet (FM refill, Qishui tail,
+    /// offline pick): a left swipe triggers the advance without a slot.
+    let nextNeedsTrigger: Bool
     let isInline: Bool
-    let isFMMode: Bool
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
     let accessibilityLabel: String
@@ -443,6 +514,8 @@ private struct MiniPlayerSwipeCarousel: View {
     let onPrevious: () -> Void
     let onSwipeUp: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         #if os(iOS)
         if isInline {
@@ -450,7 +523,8 @@ private struct MiniPlayerSwipeCarousel: View {
                 current: current,
                 previous: previous,
                 next: next,
-                isFMMode: isFMMode,
+                nextNeedsTrigger: nextNeedsTrigger,
+                reduceMotion: reduceMotion,
                 hasCurrentTrack: hasCurrentTrack,
                 artworkSize: artworkSize,
                 onTap: onTap,
@@ -474,7 +548,7 @@ private struct MiniPlayerSwipeCarousel: View {
 
     private var expandedSummaryButton: some View {
         Button(action: onTap) {
-            MiniPlayerCurrentRow(track: current, isInline: isInline, artworkSize: artworkSize)
+            MiniPlayerCurrentRow(track: current, artworkSize: artworkSize)
                 .equatable()
                 .contentShape(Rectangle())
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -491,7 +565,8 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
     let current: MiniPlayerTrackSnapshot
     let previous: MiniPlayerTrackSnapshot?
     let next: MiniPlayerTrackSnapshot?
-    let isFMMode: Bool
+    let nextNeedsTrigger: Bool
+    let reduceMotion: Bool
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
     let onTap: () -> Void
@@ -508,9 +583,10 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         view.onNext = onNext
         view.onPrevious = onPrevious
         view.onSwipeUp = onSwipeUp
-        view.isFMMode = isFMMode
         view.hasCurrentTrack = hasCurrentTrack
-        view.update(current: current, previous: previous, next: next, artworkSize: artworkSize)
+        view.reduceMotion = reduceMotion
+        view.update(current: current, previous: previous, next: next,
+                    nextNeedsTrigger: nextNeedsTrigger, artworkSize: artworkSize)
     }
 
     final class CarouselView: UIView, UIGestureRecognizerDelegate {
@@ -518,8 +594,18 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         var onNext: (() -> Void)?
         var onPrevious: (() -> Void)?
         var onSwipeUp: (() -> Void)?
-        var isFMMode = false
         var hasCurrentTrack = false
+        var reduceMotion = false {
+            didSet {
+                guard reduceMotion != oldValue else { return }
+                currentSlot.reduceMotion = reduceMotion
+                // Turning it off re-arms the marquee; on halts it (via the
+                // slot's refresh). Never fight an active drag or commit.
+                if !reduceMotion, dragAxis == nil, pendingCommit == nil {
+                    currentSlot.restartMarquee()
+                }
+            }
+        }
 
         private let trackStrip = UIView()
         private let prevSlot = SlotView(allowsMarquee: false)
@@ -528,15 +614,49 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         private var hasPrev = false
         private var hasNext = false
+        private var canTriggerNext = false
         private var currentSnapshot: MiniPlayerTrackSnapshot?
         private var previousSnapshot: MiniPlayerTrackSnapshot?
         private var nextSnapshot: MiniPlayerTrackSnapshot?
-        private var isCommitting = false
         private var dragAxis: Axis?
+        private var isPanActive = false
+        private var springGeneration = 0
         private let gap: CGFloat = 12
         private let haptic = UIImpactFeedbackGenerator(style: .light)
+        private var foregroundObserver: NSObjectProtocol?
 
         private enum Axis { case horizontal, vertical }
+        private enum Direction { case next, previous }
+
+        /// A swipe the user committed to, from the slide animation until
+        /// SwiftUI's next update reconciles it with what actually plays.
+        /// While one is pending, further pans/taps are ignored, so a rapid
+        /// second swipe can never act on the pre-swipe slots; and an
+        /// external track change mid-commit abandons the commit instead of
+        /// adopting a stale preview and skipping a second track.
+        private struct PendingCommit {
+            enum Phase { case animating, awaitingUpdate }
+            let generation: Int
+            let direction: Direction
+            let fromID: Int
+            /// Preview track being adopted; nil when the advance has no
+            /// known track yet (FM refill / Qishui tail / offline pick).
+            let expectedID: Int?
+            /// Slots as they were when the swipe committed, to spot the
+            /// reconciling update even when the incoming track shares the
+            /// outgoing track's id (adjacent duplicates).
+            let previousAtCommit: MiniPlayerTrackSnapshot?
+            let nextAtCommit: MiniPlayerTrackSnapshot?
+            var phase: Phase
+        }
+        private var pendingCommit: PendingCommit?
+        private var commitGeneration = 0
+        private var reconcileTimeout: DispatchWorkItem?
+        /// Latest state SwiftUI handed us, kept even while a commit is
+        /// pending so reconciliation/timeout can apply the truth.
+        private var latest: (current: MiniPlayerTrackSnapshot, previous: MiniPlayerTrackSnapshot?,
+                             next: MiniPlayerTrackSnapshot?, nextNeedsTrigger: Bool,
+                             artworkSize: CGFloat)?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -557,9 +677,28 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
             tap.require(toFail: pan)
             addGestureRecognizer(tap)
+
+            // CA marquee animations do not survive backgrounding; re-arm on
+            // return instead of leaving the lines frozen mid-scroll.
+            foregroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.dragAxis == nil, !self.isPanActive,
+                      self.pendingCommit == nil else { return }
+                self.currentSlot.restartMarquee()
+            }
         }
 
         required init?(coder: NSCoder) { fatalError() }
+
+        deinit {
+            if let foregroundObserver {
+                NotificationCenter.default.removeObserver(foregroundObserver)
+            }
+            reconcileTimeout?.cancel()
+        }
 
         private var pageWidth: CGFloat {
             max(bounds.width, 120) + gap
@@ -567,7 +706,10 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            guard !isCommitting else { return }
+            // Freeze slot geometry only while the slide animation runs;
+            // once awaiting reconciliation the strip is back at identity
+            // and may relayout (e.g. rotation) freely.
+            guard pendingCommit?.phase != .animating else { return }
             let w = bounds.width
             let h = bounds.height
             let pw = pageWidth
@@ -582,29 +724,119 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             current: MiniPlayerTrackSnapshot,
             previous: MiniPlayerTrackSnapshot?,
             next: MiniPlayerTrackSnapshot?,
+            nextNeedsTrigger: Bool,
             artworkSize: CGFloat
         ) {
-            hasPrev = previous != nil
-            hasNext = next != nil
+            latest = (current, previous, next, nextNeedsTrigger, artworkSize)
 
-            if currentSnapshot != current {
-                currentSnapshot = current
-                currentSlot.configure(track: current, artworkSize: artworkSize)
+            if let pending = pendingCommit {
+                switch pending.phase {
+                case .animating:
+                    // The track changed under the slide (lock-screen skip,
+                    // auto-advance, …): abandon the commit — adopting the
+                    // preview and firing onNext/onPrevious now would skip
+                    // past whatever just started.
+                    if current.id != pending.fromID {
+                        abandonCommit()
+                        currentSlot.unpauseMarquee()
+                        applyLatest()
+                    }
+                    // Same track: lyric/queue updates wait for the commit
+                    // to finish; the captured preview is what slides in.
+                    return
+                case .awaitingUpdate:
+                    // Normally the landing track itself is the signal; the
+                    // slot comparison only covers an incoming track that
+                    // shares the outgoing id, where the id never changes.
+                    // (A queue edit changing a slot mid-advance must not
+                    // release the carousel early.)
+                    let landed = current.id != pending.fromID
+                        || (pending.expectedID == pending.fromID
+                            && (previous != pending.previousAtCommit
+                                || next != pending.nextAtCommit))
+                    if landed {
+                        finishCommit()
+                        currentSlot.unpauseMarquee()
+                        applyLatest()
+                    }
+                    // Otherwise the advance is still resolving (or was a
+                    // no-op); keep the adopted preview until it lands or
+                    // the reconcile timeout reverts to the truth.
+                    return
+                }
             }
-            if previousSnapshot != previous {
-                previousSnapshot = previous
-                prevSlot.isHidden = previous == nil
-                if let previous { prevSlot.configure(track: previous, artworkSize: artworkSize) }
+            applyLatest()
+        }
+
+        private func applyLatest() {
+            guard let latest else { return }
+            hasPrev = latest.previous != nil
+            hasNext = latest.next != nil
+            canTriggerNext = latest.next != nil || latest.nextNeedsTrigger
+
+            if currentSnapshot != latest.current {
+                currentSnapshot = latest.current
+                currentSlot.configure(track: latest.current, artworkSize: latest.artworkSize)
             }
-            if nextSnapshot != next {
-                nextSnapshot = next
-                nextSlot.isHidden = next == nil
-                if let next { nextSlot.configure(track: next, artworkSize: artworkSize) }
+            if previousSnapshot != latest.previous {
+                previousSnapshot = latest.previous
+                prevSlot.isHidden = latest.previous == nil
+                if let previous = latest.previous {
+                    prevSlot.configure(track: previous, artworkSize: latest.artworkSize)
+                }
+            }
+            if nextSnapshot != latest.next {
+                nextSnapshot = latest.next
+                nextSlot.isHidden = latest.next == nil
+                if let next = latest.next {
+                    nextSlot.configure(track: next, artworkSize: latest.artworkSize)
+                }
             }
         }
 
+        /// Drops the pending commit without firing its advance, snapping
+        /// the strip back so `applyLatest` can show the actual track.
+        private func abandonCommit() {
+            commitGeneration += 1
+            pendingCommit = nil
+            reconcileTimeout?.cancel()
+            reconcileTimeout = nil
+            trackStrip.layer.removeAllAnimations()
+            trackStrip.transform = .identity
+            setNeedsLayout()
+        }
+
+        private func finishCommit() {
+            pendingCommit = nil
+            reconcileTimeout?.cancel()
+            reconcileTimeout = nil
+            trackStrip.transform = .identity
+            setNeedsLayout()
+        }
+
+        /// If the advance never lands (end of queue, failed refill/load,
+        /// offline scan found nothing) the adopted preview would show the
+        /// wrong song forever; revert to the latest actual state and
+        /// release the carousel. A load that lands later still arrives
+        /// through `update` and applies then.
+        private func scheduleReconcileTimeout(generation: Int) {
+            reconcileTimeout?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let pending = self.pendingCommit,
+                      pending.generation == generation,
+                      pending.phase == .awaitingUpdate else { return }
+                self.finishCommit()
+                if self.dragAxis == nil, !self.isPanActive {
+                    self.currentSlot.unpauseMarquee()
+                }
+                self.applyLatest()
+            }
+            reconcileTimeout = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        }
+
         @objc private func handleTap() {
-            guard !isCommitting else { return }
+            guard pendingCommit == nil else { return }
             onTap?()
         }
 
@@ -622,12 +854,14 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
 
         @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
-            guard !isCommitting, hasCurrentTrack else { return }
+            guard pendingCommit == nil, hasCurrentTrack else { return }
             let translation = pan.translation(in: self)
             let velocity = pan.velocity(in: self)
 
             switch pan.state {
             case .began:
+                isPanActive = true
+                springGeneration += 1
                 dragAxis = nil
                 haptic.prepare()
                 currentSlot.pauseMarquee()
@@ -647,7 +881,8 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 }
                 trackStrip.transform = CGAffineTransform(translationX: dx, y: 0)
 
-            case .ended, .cancelled, .failed:
+            case .ended:
+                isPanActive = false
                 let axis = dragAxis
                 dragAxis = nil
 
@@ -670,59 +905,135 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 let threshold = pw * 0.28
                 let velocityThreshold: CGFloat = 320
 
-                let triggeredNext = (hasNext && (dx <= -threshold || (dx < -16 && vx <= -velocityThreshold)))
-                    || (!hasNext && isFMMode && (dx <= -36 || vx <= -360))
+                // Velocity triggers all require a minimum displacement, so
+                // a fast flick that barely moved cannot skip a track.
+                let triggeredNext = canTriggerNext && (hasNext
+                    ? (dx <= -threshold || (dx < -16 && vx <= -velocityThreshold))
+                    : (dx <= -36 || (dx < -16 && vx <= -360)))
                 let triggeredPrev = hasPrev && (dx >= threshold || (dx > 16 && vx >= velocityThreshold))
 
                 if (triggeredNext && hasNext) || (triggeredPrev && hasPrev) {
-                    isCommitting = true
+                    commit(direction: triggeredNext ? .next : .previous)
+                } else if triggeredNext {
+                    // No preview slot (FM refill / Qishui tail / offline):
+                    // fire the advance and hold the carousel until the
+                    // landing track reconciles through `update`.
                     haptic.impactOccurred()
-                    let targetX: CGFloat = triggeredNext ? -pw : pw
-                    let incomingSlot = triggeredNext ? nextSlot : prevSlot
-                    let incomingSnapshot = triggeredNext ? nextSnapshot : previousSnapshot
-                    UIView.animate(
-                        withDuration: 0.20,
-                        delay: 0,
-                        options: [.curveEaseOut, .beginFromCurrentState]
-                    ) {
-                        self.trackStrip.transform = CGAffineTransform(translationX: targetX, y: 0)
-                    } completion: { _ in
-                        if let incomingSnapshot {
-                            self.currentSnapshot = incomingSnapshot
-                            self.currentSlot.adopt(from: incomingSlot, track: incomingSnapshot)
-                        }
-                        self.trackStrip.transform = .identity
-                        self.isCommitting = false
-                        if triggeredNext {
-                            self.onNext?()
-                        } else {
-                            self.onPrevious?()
-                        }
-                    }
-                } else if triggeredNext && isFMMode {
-                    haptic.impactOccurred()
-                    onNext?()
+                    beginAwaitingCommit(direction: .next, expectedID: nil)
                     springBack()
                 } else {
                     springBack()
                 }
+
+            case .cancelled, .failed:
+                // An interrupted gesture never changes tracks.
+                isPanActive = false
+                dragAxis = nil
+                springBack()
 
             default:
                 break
             }
         }
 
-        private func springBack() {
+        private func commit(direction: Direction) {
+            guard let from = currentSnapshot else { return }
+            let incomingSlot = direction == .next ? nextSlot : prevSlot
+            let incomingSnapshot = direction == .next ? nextSnapshot : previousSnapshot
+            guard let incomingSnapshot else { return }
+
+            commitGeneration += 1
+            let generation = commitGeneration
+            pendingCommit = PendingCommit(
+                generation: generation, direction: direction, fromID: from.id,
+                expectedID: incomingSnapshot.id,
+                previousAtCommit: previousSnapshot, nextAtCommit: nextSnapshot,
+                phase: .animating)
+            haptic.impactOccurred()
+            let pw = pageWidth
+            let targetX: CGFloat = direction == .next ? -pw : pw
             UIView.animate(
-                withDuration: 0.30,
+                withDuration: reduceMotion ? 0 : 0.20,
                 delay: 0,
-                usingSpringWithDamping: 0.84,
-                initialSpringVelocity: 0.3,
-                options: [.beginFromCurrentState, .allowUserInteraction]
+                options: [.curveEaseOut, .beginFromCurrentState]
             ) {
+                self.trackStrip.transform = CGAffineTransform(translationX: targetX, y: 0)
+            } completion: { [weak self] finished in
+                guard let self, let pending = self.pendingCommit,
+                      pending.generation == generation else { return }
+                guard finished else {
+                    // Interrupted (e.g. the animation was torn down): do
+                    // not adopt and do not advance.
+                    self.abandonCommit()
+                    self.currentSlot.unpauseMarquee()
+                    self.applyLatest()
+                    return
+                }
+                self.currentSnapshot = incomingSnapshot
+                self.currentSlot.adopt(from: incomingSlot, track: incomingSnapshot,
+                                       artworkSize: self.latest?.artworkSize ?? 30)
                 self.trackStrip.transform = .identity
-            } completion: { _ in
+                self.setNeedsLayout()
+                self.pendingCommit?.phase = .awaitingUpdate
+                if direction == .next {
+                    self.onNext?()
+                } else {
+                    self.onPrevious?()
+                }
+                // `update` may already have reconciled reentrantly.
+                if self.pendingCommit?.generation == generation {
+                    self.scheduleReconcileTimeout(generation: generation)
+                }
+            }
+        }
+
+        private func beginAwaitingCommit(direction: Direction, expectedID: Int?) {
+            guard let from = currentSnapshot else {
+                if direction == .next { onNext?() } else { onPrevious?() }
+                return
+            }
+            commitGeneration += 1
+            let generation = commitGeneration
+            pendingCommit = PendingCommit(
+                generation: generation, direction: direction, fromID: from.id,
+                expectedID: expectedID,
+                previousAtCommit: previousSnapshot, nextAtCommit: nextSnapshot,
+                phase: .awaitingUpdate)
+            if direction == .next {
+                onNext?()
+            } else {
+                onPrevious?()
+            }
+            if pendingCommit?.generation == generation {
+                scheduleReconcileTimeout(generation: generation)
+            }
+        }
+
+        private func springBack() {
+            springGeneration += 1
+            let generation = springGeneration
+            let completion: (Bool) -> Void = { [weak self] _ in
+                // A new drag (or commit) may have started meanwhile; only
+                // the spring that still owns the strip resumes the marquee.
+                guard let self, self.springGeneration == generation,
+                      !self.isPanActive, self.dragAxis == nil else { return }
                 self.currentSlot.resumeMarquee()
+            }
+            if reduceMotion {
+                UIView.animate(withDuration: 0.15, delay: 0,
+                               options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction],
+                               animations: { self.trackStrip.transform = .identity },
+                               completion: completion)
+            } else {
+                UIView.animate(
+                    withDuration: 0.30,
+                    delay: 0,
+                    usingSpringWithDamping: 0.84,
+                    initialSpringVelocity: 0.3,
+                    options: [.beginFromCurrentState, .allowUserInteraction],
+                    animations: { self.trackStrip.transform = .identity },
+                    completion: completion
+                )
             }
         }
 
@@ -961,6 +1272,9 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private var loadedURL: URL?
         private var currentArtworkSize: CGFloat = 30
         private var isMarqueePaused = false
+        var reduceMotion = false {
+            didSet { if reduceMotion != oldValue { refreshMarquees() } }
+        }
         private var lastLaidOutTextWidth: CGFloat = 0
 
         init(allowsMarquee: Bool) {
@@ -1023,43 +1337,70 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             setNeedsLayout()
             layoutIfNeeded()
             refreshMarquees()
-
-            let url = track.picUrl?.resizedImageURL(128)
-            if url != loadedURL {
-                loadedURL = url
-                imageTask?.cancel()
-                if let url {
-                    imageTask = Task { @MainActor [weak self] in
-                        let img = await ImageCache.shared.image(for: url)
-                        guard !Task.isCancelled, let self, self.loadedURL == url else { return }
-                        self.imageView.image = img
-                    }
-                } else {
-                    imageView.image = nil
-                }
-            }
+            loadArtwork(url: track.picUrl?.resizedImageURL(128))
         }
 
-        func adopt(from other: SlotView, track: MiniPlayerTrackSnapshot) {
-            imageTask?.cancel()
-            loadedURL = other.loadedURL
-            imageView.image = other.imageView.image
+        func adopt(from other: SlotView, track: MiniPlayerTrackSnapshot, artworkSize: CGFloat) {
+            currentArtworkSize = artworkSize
             applyText(track)
             isMarqueePaused = false
             setNeedsLayout()
             layoutIfNeeded()
             refreshMarquees()
+            if let image = other.imageView.image, other.loadedURL != nil {
+                imageTask?.cancel()
+                imageTask = nil
+                loadedURL = other.loadedURL
+                imageView.image = image
+            } else {
+                // The preview slot had not finished (or never started)
+                // loading its cover; load it here instead of inheriting a
+                // permanently blank image with no task behind it.
+                loadArtwork(url: track.picUrl?.resizedImageURL(128), force: true)
+            }
+        }
+
+        /// Binds the image view to `url`: a changed URL clears the previous
+        /// track's cover immediately (seeded synchronously from the memory
+        /// cache when resident) instead of flashing it until the new cover
+        /// arrives. A same-URL call with no image and no load in flight
+        /// (e.g. after adopting an unloaded preview) starts the load.
+        private func loadArtwork(url: URL?, force: Bool = false) {
+            // Already showing this URL's cover (e.g. same album as the
+            // outgoing track): keep it rather than flashing blank.
+            if url != nil, url == loadedURL, imageView.image != nil { return }
+            guard force || url != loadedURL || (url != nil && imageView.image == nil && imageTask == nil)
+            else { return }
+            loadedURL = url
+            imageTask?.cancel()
+            imageTask = nil
+            guard let url else {
+                imageView.image = nil
+                return
+            }
+            if let cached = ImageCache.shared.cachedImage(for: url) {
+                imageView.image = cached
+                return
+            }
+            imageView.image = nil
+            imageTask = Task { @MainActor [weak self] in
+                let img = await ImageCache.shared.image(for: url)
+                guard !Task.isCancelled, let self, self.loadedURL == url else { return }
+                self.imageView.image = img
+            }
         }
 
         /// Our fix16 semantics on upstream's two-line marquee: the title line
         /// carries the current lyric (track name when there is none) and the
-        /// 10pt subtitle carries "name - artist" with lyrics, artist alone
-        /// without. Prev/next slots have no lyric, so they show name/artist.
+        /// 10pt subtitle carries "name - artist" once the track has shown a
+        /// lyric (latched in the snapshot), artist alone before that.
+        /// Prev/next slots have no lyric, so they show name/artist.
         /// Height budget: title 17 + gap 1 + subtitle 12 = 30, matching the
         /// 30pt artwork inside the 34pt carousel (upstream: 17+1+14=32).
         private func applyText(_ track: MiniPlayerTrackSnapshot) {
             titleLine.text = track.lyricText ?? track.name
-            subtitleLine.text = track.lyricText == nil ? track.artistNames : "\(track.name) - \(track.artistNames)"
+            subtitleLine.text = track.showsNameInSubtitle
+                ? "\(track.name) - \(track.artistNames)" : track.artistNames
         }
 
         func pauseMarquee() {
@@ -1073,31 +1414,51 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             refreshMarquees()
         }
 
+        /// Clears the drag pause without refreshing, for callers about to
+        /// reconfigure the slot (whose refresh then starts the marquee).
+        func unpauseMarquee() {
+            isMarqueePaused = false
+        }
+
+        /// Re-arms the marquee from scratch (foreground return, reduce
+        /// motion turned off): the scheduled signature would otherwise
+        /// make a plain refresh a no-op even though the CA animations
+        /// were torn down while backgrounded.
+        func restartMarquee() {
+            isMarqueePaused = false
+            titleLine.haltMarquee()
+            subtitleLine.haltMarquee()
+            refreshMarquees()
+        }
+
         /// Each line decides for itself whether anything it scrolls has
         /// changed; a new lyric line restarts only the title line, leaving
         /// an unchanged subtitle mid-scroll.
         private func refreshMarquees() {
-            titleLine.refreshMarquee(paused: isMarqueePaused)
-            subtitleLine.refreshMarquee(paused: isMarqueePaused || subtitleLine.isHidden)
+            let paused = isMarqueePaused || reduceMotion
+            titleLine.refreshMarquee(paused: paused)
+            subtitleLine.refreshMarquee(paused: paused || subtitleLine.isHidden)
         }
     }
 
 }
 #endif
 
+/// The expanded (non-inline) mini player's cover + text row. The inline
+/// capsule renders its own UIKit slots instead, so this row only ever
+/// serves the expanded form.
 private struct MiniPlayerCurrentRow: View, Equatable {
     let track: MiniPlayerTrackSnapshot
-    let isInline: Bool
     let artworkSize: CGFloat
 
     var body: some View {
-        HStack(spacing: isInline ? 8 : 9) {
+        HStack(spacing: 9) {
             CachedAsyncImage(url: track.picUrl?.resizedImageURL(128))
                 .frame(width: artworkSize, height: artworkSize)
-                .clipShape(RoundedRectangle(cornerRadius: isInline ? 5 : 6, style: .continuous))
-                .shadow(color: isInline ? .clear : .black.opacity(0.15), radius: isInline ? 0 : 4, y: isInline ? 0 : 1)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
 
-            MiniPlayerMarqueeText(track: track, isInline: isInline)
+            MiniPlayerMarqueeText(track: track)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1106,68 +1467,31 @@ private struct MiniPlayerCurrentRow: View, Equatable {
 
 /// Lyric line over the name/artist subtitle, each scrolling on its own
 /// timeline: a new lyric line restarts only the lyric row, never the
-/// subtitle's marquee. The subtitle latches to "name - artist" once the
-/// track has shown a lyric, so empty/interlude lines don't flip it back
-/// to artist-only (and restart its scroll) mid-track.
+/// subtitle's marquee. Whether the subtitle carries the track name is
+/// latched in the snapshot itself (`MiniPlayerSubtitleLatch`), shared
+/// with the inline capsule.
 private struct MiniPlayerMarqueeText: View {
     let track: MiniPlayerTrackSnapshot
-    let isInline: Bool
-    @State private var lyricLatchedTrackID: Int?
-
-    private var showsNameInSubtitle: Bool {
-        track.lyricText != nil || lyricLatchedTrackID == track.id
-    }
 
     var body: some View {
         SyncedMarqueePair(
-            resetKey: "\(track.id)-lyric-\(track.lyricText ?? track.name)-\(isInline)",
-            secondaryResetKey: "\(track.id)-subtitle-\(showsNameInSubtitle)-\(track.name)-\(track.artistNames)-\(isInline)",
+            resetKey: "\(track.id)-lyric-\(track.lyricText ?? track.name)",
+            secondaryResetKey: "\(track.id)-subtitle-\(track.showsNameInSubtitle)-\(track.name)-\(track.artistNames)",
             spacing: 0,
-            alignment: .leading,
-            showsSecondary: !isInline
+            alignment: .leading
         ) {
             Text(track.lyricText ?? track.name)
-                .font(isInline ? .footnote.weight(.semibold) : .system(size: 13.5, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         } secondary: {
             // Use primary with alpha instead of `.secondary` so iOS 26 Liquid Glass
             // vibrancy does not delay rendering the artist name after dismissing Now Playing.
-            Text(showsNameInSubtitle ? "\(track.name) - \(track.artistNames)" : track.artistNames)
+            Text(track.showsNameInSubtitle ? "\(track.name) - \(track.artistNames)" : track.artistNames)
                 .font(.system(size: 12))
                 .foregroundStyle(.primary.opacity(0.62))
                 .lineLimit(1)
         }
-        .onAppear {
-            if track.lyricText != nil { lyricLatchedTrackID = track.id }
-        }
-        .onChange(of: track.lyricText) { lyric in
-            if lyric != nil { lyricLatchedTrackID = track.id }
-        }
-        .onChange(of: track.id) { _ in
-            lyricLatchedTrackID = track.lyricText != nil ? track.id : nil
-        }
-    }
-}
-
-private struct MiniPlayerAdjacentRow: View, Equatable {
-    let track: MiniPlayerTrackSnapshot
-    let artworkSize: CGFloat
-
-    var body: some View {
-        HStack(spacing: 8) {
-            CachedAsyncImage(url: track.picUrl?.resizedImageURL(128), animated: false)
-                .frame(width: artworkSize, height: artworkSize)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
-            Text(track.name)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .allowsHitTesting(false)
     }
 }
 
