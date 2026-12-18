@@ -11,15 +11,15 @@ enum AutoMixMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .smart: String(localized: "智能混音")
-        case .fixed: String(localized: "固定交叉淡化")
+        case .smart: String(localized: "智能过渡")
+        case .fixed: String(localized: "固定淡化")
         }
     }
 
     var description: String {
         switch self {
-        case .smart: String(localized: "在设备上分析整曲的节拍、段落变化、能量与频谱，联合选择前后两首的自然衔接位置。")
-        case .fixed: String(localized: "不分析歌曲，按固定时长重叠播放前后两首歌曲。")
+        case .smart: String(localized: "只分析上一首结尾和下一首开头各 60 秒的节拍、调性、人声与响度，找自然衔接点；调性相冲或速度差太大时改用回声收尾，不硬叠。专辑顺序播放和全景声不做过渡，手动切歌直接切。")
+        case .fixed: String(localized: "不分析歌曲，每次按固定时长重叠淡化。简单可预期，但可能掐掉结尾或前奏。")
         }
     }
 }
@@ -30,7 +30,7 @@ enum AutoMixTransitionBars: Int, CaseIterable, Identifiable, Sendable {
     case sixteen = 16
 
     var id: Int { rawValue }
-    var title: String { String(localized: "\(rawValue) 小节") }
+    var title: String { String(localized: "\(rawValue) 小节（约 \(rawValue * 2) 秒）") }
 }
 
 enum AutoMixTailCutBars: Int, CaseIterable, Identifiable, Sendable {
@@ -42,7 +42,7 @@ enum AutoMixTailCutBars: Int, CaseIterable, Identifiable, Sendable {
     var id: Int { rawValue }
 
     var title: String {
-        rawValue == 0 ? String(localized: "播放到结尾") : String(localized: "提前 \(rawValue) 小节")
+        rawValue == 0 ? String(localized: "唱到结尾") : String(localized: "提前 \(rawValue) 小节结束")
     }
 }
 
@@ -55,7 +55,7 @@ enum AutoMixFadeCurve: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .equalPower: String(localized: "等功率")
+        case .equalPower: String(localized: "等功率（推荐）")
         case .smooth: String(localized: "平滑")
         case .linear: String(localized: "线性")
         }
@@ -79,18 +79,106 @@ enum AutoMixFallbackBehavior: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .crossfade: String(localized: "固定交叉淡化")
-        case .shortCrossfade: String(localized: "短交叉淡化")
-        case .normal: String(localized: "普通切歌")
+        case .crossfade: String(localized: "按固定时长淡化")
+        case .shortCrossfade: String(localized: "短淡化 3 秒（推荐）")
+        case .normal: String(localized: "不做过渡")
         }
     }
 
     var description: String {
         switch self {
-        case .crossfade: String(localized: "分析失败或置信度不足时，仍按设定时长重叠播放，并遵守上一首的提前结束位置。")
-        case .shortCrossfade: String(localized: "分析失败时只进行 3 秒重叠，并遵守上一首的提前结束位置。")
-        case .normal: String(localized: "分析失败时等待当前歌曲结束，再开始下一首。")
+        case .crossfade: String(localized: "没法智能分析时，按下面设定的固定时长重叠淡化。")
+        case .shortCrossfade: String(localized: "没法智能分析时只淡化 3 秒，最接近自然播完再接下一首。")
+        case .normal: String(localized: "没法智能分析时等当前歌曲播完再开始下一首。加密音源等特殊情况仍会短淡化。")
         }
+    }
+}
+
+/// One-tap bundles over the individual smart-transition settings, so
+/// most listeners never touch bars/tempo/fallback separately. A preset
+/// is derived, not stored: it matches when the underlying values equal
+/// the bundle, and any manual tweak reads back as `.custom`.
+enum AutoMixStylePreset: String, CaseIterable, Identifiable, Sendable {
+    case restrained
+    case standard
+    case dj
+    case custom
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .restrained: String(localized: "克制（推荐）")
+        case .standard: String(localized: "标准")
+        case .dj: String(localized: "DJ 感")
+        case .custom: String(localized: "自定义")
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .restrained:
+            String(localized: "约 8 秒过渡、提前 2 小节结束，尽量让歌唱完再自然衔接。")
+        case .standard:
+            String(localized: "约 16 秒过渡，衔接感更明显，仍不吃前奏。")
+        case .dj:
+            String(localized: "约 32 秒长混音、提前 4 小节结束，适合电子乐连播。")
+        case .custom:
+            String(localized: "已手动调整下面的细节设置。")
+        }
+    }
+
+    /// The bundle a preset applies; nil for `.custom`, which changes
+    /// nothing when selected.
+    var bundle: (transitionBars: AutoMixTransitionBars,
+                 tailCutBars: AutoMixTailCutBars,
+                 fallbackBehavior: AutoMixFallbackBehavior)? {
+        switch self {
+        case .restrained: (.four, .two, .shortCrossfade)
+        case .standard: (.eight, .two, .shortCrossfade)
+        case .dj: (.sixteen, .four, .crossfade)
+        case .custom: nil
+        }
+    }
+}
+
+/// How sure the analysis must be before a smart transition is trusted,
+/// in listener terms instead of a bare confidence percentage. Stored
+/// through the existing `minimumAnalysisConfidence` key.
+enum AutoMixStrictness: String, CaseIterable, Identifiable, Sendable {
+    case relaxed
+    case standard
+    case strict
+    case custom
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .relaxed: String(localized: "宽松")
+        case .standard: String(localized: "标准（推荐）")
+        case .strict: String(localized: "严格")
+        case .custom: String(localized: "自定义")
+        }
+    }
+
+    var confidence: Double? {
+        switch self {
+        case .relaxed: 0.30
+        case .standard: AutoMixPreferences.defaultMinimumAnalysisConfidence
+        case .strict: 0.60
+        case .custom: nil
+        }
+    }
+
+    static func matching(_ confidence: Double) -> AutoMixStrictness {
+        for level in [AutoMixStrictness.relaxed, .standard, .strict] {
+            if let value = level.confidence,
+               abs(value - confidence) < 0.001 {
+                return level
+            }
+        }
+        return .custom
     }
 }
 
@@ -133,7 +221,7 @@ final class AutoMixPreferences: ObservableObject {
     static let defaultMinimumAnalysisConfidence = 0.42
     static let minimumAnalysisConfidenceRange = 0.2...0.8
     static let defaultAnalyzesStreamingTracks = true
-    static let defaultFallbackBehavior: AutoMixFallbackBehavior = .crossfade
+    static let defaultFallbackBehavior: AutoMixFallbackBehavior = .shortCrossfade
 
     private enum Key {
         static let mode = "autoMix.mode"
@@ -156,7 +244,7 @@ final class AutoMixPreferences: ObservableObject {
     /// when it still equals the old default, so anything the listener
     /// deliberately changed away from the old default is kept. Runs
     /// once; afterwards the old values may be chosen again freely.
-    static let currentDefaultsMigrationVersion = 1
+    static let currentDefaultsMigrationVersion = 2
     private static let legacyTransitionBars = 8
     private static let legacyTailCutBars = 4
     private static let legacyMaximumTempoAdjustmentPercent = 5.0
@@ -198,6 +286,37 @@ final class AutoMixPreferences: ObservableObject {
     }
     @Published var fallbackBehavior: AutoMixFallbackBehavior {
         didSet { defaults.set(fallbackBehavior.rawValue, forKey: Key.fallbackBehavior) }
+    }
+
+    /// The style preset the current values amount to.
+    var stylePreset: AutoMixStylePreset {
+        for preset in [AutoMixStylePreset.restrained, .standard, .dj] {
+            guard let bundle = preset.bundle else { continue }
+            if transitionBars == bundle.transitionBars,
+               tailCutBars == bundle.tailCutBars,
+               fallbackBehavior == bundle.fallbackBehavior,
+               tempoMatchingEnabled {
+                return preset
+            }
+        }
+        return .custom
+    }
+
+    func applyStylePreset(_ preset: AutoMixStylePreset) {
+        guard let bundle = preset.bundle else { return }
+        transitionBars = bundle.transitionBars
+        tailCutBars = bundle.tailCutBars
+        fallbackBehavior = bundle.fallbackBehavior
+        tempoMatchingEnabled = true
+    }
+
+    var strictness: AutoMixStrictness {
+        AutoMixStrictness.matching(minimumAnalysisConfidence)
+    }
+
+    func applyStrictness(_ strictness: AutoMixStrictness) {
+        guard let confidence = strictness.confidence else { return }
+        minimumAnalysisConfidence = confidence
     }
 
     var configuration: AutoMixConfiguration {
@@ -249,8 +368,27 @@ final class AutoMixPreferences: ObservableObject {
     }
 
     private static func migrateLegacyDefaults(_ defaults: UserDefaults) {
-        guard defaults.integer(forKey: Key.defaultsMigrationVersion)
-                < currentDefaultsMigrationVersion else { return }
+        let version = defaults.integer(forKey: Key.defaultsMigrationVersion)
+        guard version < currentDefaultsMigrationVersion else { return }
+        // v2 (settings semantics alignment): the old fallback default was
+        // a long fixed crossfade, which reintroduced the cut-off feel the
+        // smart logic avoids; a stored value still equal to that old
+        // default moves to the 3 s short fade. Deliberate choices of the
+        // other behaviors are untouched. Idempotent: the version stamp
+        // below makes every step run at most once, and v1 steps are
+        // skipped for installs that already took them.
+        if version >= 1 {
+            if defaults.string(forKey: Key.fallbackBehavior)
+                == AutoMixFallbackBehavior.crossfade.rawValue {
+                defaults.set(
+                    defaultFallbackBehavior.rawValue,
+                    forKey: Key.fallbackBehavior)
+            }
+            defaults.set(
+                currentDefaultsMigrationVersion,
+                forKey: Key.defaultsMigrationVersion)
+            return
+        }
         if defaults.object(forKey: Key.transitionBars) != nil,
            defaults.integer(forKey: Key.transitionBars) == legacyTransitionBars {
             defaults.set(
@@ -267,6 +405,12 @@ final class AutoMixPreferences: ObservableObject {
             defaults.set(
                 defaultMaximumTempoAdjustmentPercent,
                 forKey: Key.maximumTempoAdjustmentPercent)
+        }
+        if defaults.string(forKey: Key.fallbackBehavior)
+            == AutoMixFallbackBehavior.crossfade.rawValue {
+            defaults.set(
+                defaultFallbackBehavior.rawValue,
+                forKey: Key.fallbackBehavior)
         }
         defaults.set(
             currentDefaultsMigrationVersion,

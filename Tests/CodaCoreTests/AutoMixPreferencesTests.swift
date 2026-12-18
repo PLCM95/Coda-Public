@@ -25,7 +25,7 @@ import Testing
         #expect(configuration.skipsQuietOpening)
         #expect(configuration.minimumAnalysisConfidence == 0.42)
         #expect(configuration.analyzesStreamingTracks)
-        #expect(configuration.fallbackBehavior == .crossfade)
+        #expect(configuration.fallbackBehavior == .shortCrossfade)
     }
 
     @Test func persistsAndClampsChoices() {
@@ -78,6 +78,53 @@ import Testing
         #expect(configuration.transitionBars == 16)
         #expect(configuration.tailCutBars == 0)
         #expect(configuration.maximumTempoAdjustmentPercent == 3)
+    }
+
+    /// v2 migration: a stored fallback still equal to the old default
+    /// (long fixed crossfade) moves to the 3 s short fade, once;
+    /// deliberate other choices survive, and the migrated value can be
+    /// chosen again afterwards.
+    @Test func fallbackDefaultMigratesOnce() {
+        let defaults = makeDefaults()
+        defaults.set(1, forKey: "autoMix.defaultsMigrationVersion")
+        defaults.set("crossfade", forKey: "autoMix.fallbackBehavior")
+        #expect(AutoMixPreferences(defaults: defaults).fallbackBehavior
+            == .shortCrossfade)
+
+        let preferences = AutoMixPreferences(defaults: defaults)
+        preferences.fallbackBehavior = .crossfade
+        #expect(AutoMixPreferences(defaults: defaults).fallbackBehavior
+            == .crossfade)
+
+        let deliberate = makeDefaults()
+        deliberate.set(1, forKey: "autoMix.defaultsMigrationVersion")
+        deliberate.set("normal", forKey: "autoMix.fallbackBehavior")
+        #expect(AutoMixPreferences(defaults: deliberate).fallbackBehavior
+            == .normal)
+    }
+
+    @Test func stylePresetIsDerivedFromValues() {
+        let preferences = AutoMixPreferences(defaults: makeDefaults())
+        #expect(preferences.stylePreset == .restrained)
+        preferences.applyStylePreset(.dj)
+        #expect(preferences.transitionBars == .sixteen)
+        #expect(preferences.tailCutBars == .four)
+        #expect(preferences.fallbackBehavior == .crossfade)
+        #expect(preferences.stylePreset == .dj)
+        preferences.transitionBars = .four
+        #expect(preferences.stylePreset == .custom)
+        preferences.applyStylePreset(.custom)
+        #expect(preferences.transitionBars == .four)
+    }
+
+    @Test func strictnessMapsToConfidence() {
+        let preferences = AutoMixPreferences(defaults: makeDefaults())
+        #expect(preferences.strictness == .standard)
+        preferences.applyStrictness(.strict)
+        #expect(preferences.minimumAnalysisConfidence == 0.60)
+        #expect(preferences.strictness == .strict)
+        preferences.minimumAnalysisConfidence = 0.5
+        #expect(preferences.strictness == .custom)
     }
 
     /// The analyzer looks the compiled model up in the package's resource bundle.

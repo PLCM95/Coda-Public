@@ -425,9 +425,12 @@ final class AutoMixPlaybackCoordinator {
         guard configuration.mode == .smart else {
             return AnalysisOutcome(fallbackReason: "fixed-mode")
         }
-        guard configuration.analyzesStreamingTracks || (outgoingSourceIsLocal && incomingSource.isLocal) else {
-            return AnalysisOutcome(fallbackReason: "streaming-analysis-off")
-        }
+        // `analyzesStreamingTracks` no longer gates analysis outright:
+        // analysis only ever reads files already on disk, so an online
+        // song with a cache/prefetch copy (or a persisted analysis) is
+        // analyzable either way. The setting now controls effort: on
+        // waits briefly for a copy still landing, off uses only what
+        // is already here. See the acquisition loop below.
         if let failure = analysisFailures[attempt],
            Date().timeIntervalSince(failure.at) < Tuning.failureCooldown {
             PlaybackDiagnostics.note("automix analysis \(attempt.outgoingTrackID)->\(attempt.incomingTrackID) "
@@ -463,27 +466,61 @@ final class AutoMixPlaybackCoordinator {
             return AnalysisOutcome(fallbackReason: "buffering-yield")
         }
 
+        // Acquire an on-disk copy of each side. With streaming analysis
+        // on, a copy that is still landing (queue prefetch, or the
+        // playing song's own stream cache completing) is waited for,
+        // bounded by the same seam deadline as the buffering yield;
+        // with it off, only copies already on disk count. Either way
+        // nothing is downloaded for analysis.
         var leases: [UUID] = []
         defer { for lease in leases { Task { try? await AudioCache.shared.release(lease) } } }
-        guard let outgoingFile = await Self.localAnalysisFile(
-                trackID: outgoing.id, source: outgoingSource, nominalQuality: outgoingQuality,
-                leases: &leases),
-              let incomingFile = await Self.localAnalysisFile(
-                trackID: incoming.id, source: incomingSource.source, nominalQuality: incomingQuality,
-                leases: &leases) else {
-            // No completed local copy: analyzing would mean downloading a
-            // whole track a second time, which is exactly what this layer
-            // must not do. The queue prefetcher normally lands the incoming
-            // song in the audio cache well before this point.
-            PlaybackDiagnostics.note("automix analysis \(outgoing.id)->\(incoming.id) "
-                + "skipped reason=no-local-file outLocal=\(outgoingSourceIsLocal) inLocal=\(incomingSource.isLocal)")
+        let acquisitionStartedAt = Date()
+        var acquired: (outgoing: LocalAnalysisFile, incoming: LocalAnalysisFile)?
+        while acquired == nil {
+            var attemptLeases: [UUID] = []
+            let outgoingFile = await Self.localAnalysisFile(
+                trackID: outgoing.id, source: outgoingSource,
+                nominalQuality: outgoingQuality, leases: &attemptLeases)
+            let incomingFile = outgoingFile == nil ? nil
+                : await Self.localAnalysisFile(
+                    trackID: incoming.id, source: incomingSource.source,
+                    nominalQuality: incomingQuality, leases: &attemptLeases)
+            if let outgoingFile, let incomingFile {
+                leases = attemptLeases
+                acquired = (outgoingFile, incomingFile)
+                break
+            }
+            for lease in attemptLeases {
+                Task { try? await AudioCache.shared.release(lease) }
+            }
             // An encrypted stream has no analyzable copy by construction;
-            // that degrades to the short fade, once, under the cooldown.
+            // that degrades to the short fade, once, under the cooldown,
+            // and waiting would not change it.
             if ContentDecryption.isEncrypted(outgoingSource.url)
                 || ContentDecryption.isEncrypted(incomingSource.source.url) {
+                PlaybackDiagnostics.note("automix analysis \(outgoing.id)->\(incoming.id) "
+                    + "skipped reason=encrypted-source")
                 return recordFailure(attempt: attempt, reason: "encrypted-source",
                                      forcesShortFade: true)
             }
+            let remaining = outgoingDuration - outgoingProgress
+                - Date().timeIntervalSince(acquisitionStartedAt)
+            guard configuration.analyzesStreamingTracks,
+                  remaining > Tuning.yieldDeadlineRemaining + 5,
+                  !Task.isCancelled else {
+                PlaybackDiagnostics.note("automix analysis \(outgoing.id)->\(incoming.id) "
+                    + "skipped reason=no-local-file outLocal=\(outgoingSourceIsLocal) "
+                    + "inLocal=\(incomingSource.isLocal) "
+                    + "streamingAnalysis=\(configuration.analyzesStreamingTracks ? "on" : "cache-only")")
+                return AnalysisOutcome(fallbackReason: "no-local-file")
+            }
+            if Date().timeIntervalSince(acquisitionStartedAt) < 2 {
+                PlaybackDiagnostics.note("automix analysis \(outgoing.id)->\(incoming.id) "
+                    + "waiting reason=copy-landing remaining=\(Int(remaining))")
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        guard let (outgoingFile, incomingFile) = acquired else {
             return AnalysisOutcome(fallbackReason: "no-local-file")
         }
 
