@@ -27,27 +27,18 @@ jobs:
 
       - name: Build unsigned iOS IPA
         run: |
-          set -o pipefail
-          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
-            -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
-          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
-          mkdir -p "$RUNNER_TEMP/payload/Payload" dist
-          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
-          rm -rf "$RUNNER_TEMP/payload/Payload/CodaIOS.app/_CodeSignature"
-          rm -f "$RUNNER_TEMP/payload/Payload/CodaIOS.app/embedded.mobileprovision"
-          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Coda-unsigned.ipa" Payload)
-          unzip -l dist/Coda-unsigned.ipa > "$RUNNER_TEMP/ipa-listing.txt"
-          head -n 50 "$RUNNER_TEMP/ipa-listing.txt"
-          ls -la dist/
+          bash Scripts/build-unsigned-ipa.sh \
+            --derived-data "$RUNNER_TEMP/ios-dd" \
+            --output-dir dist \
+            --log "$RUNNER_TEMP/xcodebuild.log"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Coda-unsigned-ipa
-          path: dist/Coda-unsigned.ipa
+          name: Coda-unsigned-${{ github.sha }}
+          path: |
+            dist/Coda-unsigned-*.ipa
+            dist/Coda-unsigned-*.ipa.sha256
 
       - name: Upload build log
         if: always()
