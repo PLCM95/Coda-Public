@@ -43,6 +43,12 @@ final class StorageSpaceModel: ObservableObject {
         return temporary
             + at(.library, support, "playlists", "platform-catalog.json")
             + at(.networkCache, network, "Cache.db", "Cache.db-shm", "Cache.db-wal", "fsCachedData")
+            // AutoMix writes its analysis snapshots to Caches/automix-analysis;
+            // support/Analysis is the legacy location, kept so old data still
+            // counts here and clears with it. Deleting snapshots is safe while
+            // an analysis runs: results live in memory, loads tolerate missing
+            // files, and the next store recreates the folder.
+            + at(.analysis, network, "automix-analysis")
             + at(.analysis, support, "Analysis")
             + at(.models, support, "Models")
             + at(.diagnostics, support, "Diagnostics", "seamtraces", "taps", "automix-feedback.jsonl")
