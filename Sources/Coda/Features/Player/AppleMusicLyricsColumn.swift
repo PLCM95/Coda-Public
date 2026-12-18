@@ -357,8 +357,19 @@ struct AppleMusicLyricsColumn: View {
                         // still playing: the scroll offset may be stale (manual
                         // browsing before leaving, a lazy-stack estimate that
                         // landed short), and no line change may come for a while.
+                        // Report prepared here too, not only on fresh mount:
+                        // the column stays alive across artwork toggles, so
+                        // after a track change the prepared marker still names
+                        // the previous song and the entrance held the lyrics
+                        // hidden for its full unprepared delay (a blank
+                        // no-lyrics beat) even though this sync had already
+                        // centred the current line.
                         syncToCurrentLineOnEntry(proxy: proxy, height: viewport.size.height,
-                                                 requirePresented: true)
+                                                 requirePresented: true) {
+                            #if os(iOS)
+                            onInitialFocusPrepared?()
+                            #endif
+                        }
                     } else {
                         cancelAnchorSettle(clearGrace: true)
                         seekFeedback = nil

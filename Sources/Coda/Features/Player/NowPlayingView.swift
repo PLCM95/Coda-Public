@@ -621,7 +621,14 @@ struct NowPlayingView: View {
             guard !showsArtwork, !portraitLyricsEntrancePresented else { return }
             await Task.yield()
             let start = portraitLyricsEntranceStartedAt ?? .now
-            let deadline = start.advanced(by: .seconds(reducePlayerMotion ? 0 : lyricsPrepared ? 0.07 : 0.35))
+            // Prepared means the column has centred the current line; reveal
+            // almost immediately so the fade runs with the artwork travel
+            // instead of after it (the old 0.07s hold read as a brief
+            // no-lyrics beat). 0.02s still lets the entry sync's deferred
+            // follow land before the first visible frame. The unprepared
+            // 0.35s is only a fallback: entry sync now reports prepared as
+            // soon as it centres, which restarts this task past deadline.
+            let deadline = start.advanced(by: .seconds(reducePlayerMotion ? 0 : lyricsPrepared ? 0.02 : 0.35))
             do {
                 let remaining = ContinuousClock.now.duration(to: deadline)
                 if remaining > .zero { try await Task.sleep(for: remaining) }
