@@ -6,29 +6,52 @@ import SwiftUI
 // NowPlayingMotionSpec.swift and the shared overlay in NowPlayingView.swift.
 // See ThirdPartyNotices/MeloX.md for renderer adaptations.
 private enum PortraitPageMotion {
-    /// One clock for the whole artwork <-> lyrics switch, both directions:
-    /// every element's position/opacity is a function of the same 0.38s
-    /// curve (Apple Music's measured switch), so the velocity profile is a
-    /// single bell instead of six staggered start/stop times.
+    /// Apple Music's measured artwork travel: ~0.37s both directions.
+    /// The other elements are deliberately NOT on this clock — Apple
+    /// sequences them around the cover (see below), which is what keeps
+    /// the header from flying across the lyrics.
     static func pageSwitch(reduced: Bool) -> Animation? {
-        reduced ? nil : .smooth(duration: 0.38)
+        reduced ? nil : .smooth(duration: 0.37)
     }
 
     static func smooth(duration: Double) -> Animation {
         .smooth(duration: duration)
     }
 
-    /// The mini header is the one exception to the shared clock: on
-    /// lyrics -> artwork it must vanish fast (Apple fades it out well
-    /// before the cover finishes expanding), otherwise the title and
-    /// buttons fly across the lyrics for the whole switch. Coming back
-    /// it fades in slightly late so it does not overlap the artwork's
-    /// own title block.
-    static func headerSwitch(showsArtwork: Bool, reduced: Bool) -> Animation? {
+    /// Mini header, Apple timing. Lyrics -> artwork: it rides the
+    /// expanding cover's bottom edge down ~128pt and is fully faded
+    /// within ~0.10s, long before the cover lands. Artwork -> lyrics:
+    /// no travel at all — the offset snaps back while invisible and
+    /// the header fades in place once the cover has nearly finished
+    /// shrinking, so it never overlaps the artwork title block.
+    static func headerOffset(showsArtwork: Bool, reduced: Bool) -> Animation? {
+        guard !reduced, showsArtwork else { return nil }
+        return .easeOut(duration: 0.10)
+    }
+
+    static func headerOpacity(showsArtwork: Bool, reduced: Bool) -> Animation? {
         guard !reduced else { return nil }
         return showsArtwork
-            ? .easeOut(duration: 0.15)
-            : .smooth(duration: 0.30).delay(0.06)
+            ? .easeOut(duration: 0.10)
+            : .easeOut(duration: 0.10).delay(0.28)
+    }
+
+    /// Lyrics panel, Apple timing. Exit: pushed down faster and
+    /// farther than the header (~0.13s), so the header never crosses
+    /// visible lyrics. Entry: zero displacement — the offset snaps
+    /// back while invisible, then the panel fades in place starting
+    /// ~0.15s into the cover shrink, overlapping its tail so the
+    /// lyrics do not read as late.
+    static func lyricsOffset(showsArtwork: Bool, reduced: Bool) -> Animation? {
+        guard !reduced, showsArtwork else { return nil }
+        return .easeOut(duration: 0.13)
+    }
+
+    static func lyricsOpacity(showsArtwork: Bool, reduced: Bool) -> Animation? {
+        guard !reduced else { return nil }
+        return showsArtwork
+            ? .easeOut(duration: 0.13)
+            : .easeOut(duration: 0.23).delay(0.15)
     }
 }
 
@@ -511,10 +534,17 @@ struct NowPlayingView: View {
             // its native text hosts during the transition stalls the first frames.
             VStack(spacing: isNarrow ? Theme.Spacing.small : Theme.Spacing.component) {
                 singleColumnTrackHeader(width: contentWidth)
-                // No travel at all: fade in place, never fly across lyrics.
-                .opacity(showsArtwork ? 0 : 1)
-                .animation(PortraitPageMotion.headerSwitch(showsArtwork: showsArtwork,
+                // Apple: rides the cover's bottom edge down and fades
+                // within 0.10s on exit; snaps back invisible and fades
+                // in place on entry. Offset/opacity animate separately
+                // so the entry snap is not itself animated.
+                .offset(y: showsArtwork && !reducePlayerMotion ? 128 : 0)
+                .animation(PortraitPageMotion.headerOffset(showsArtwork: showsArtwork,
                                                            reduced: reducePlayerMotion),
+                           value: showsArtwork)
+                .opacity(showsArtwork ? 0 : 1)
+                .animation(PortraitPageMotion.headerOpacity(showsArtwork: showsArtwork,
+                                                            reduced: reducePlayerMotion),
                            value: showsArtwork)
 
                 // Pages crossfade only while the panel is on screen; a page
@@ -552,11 +582,17 @@ struct NowPlayingView: View {
                     }
                     .layoutPriority(-1)
                     // No scale on the panel: scaling the lyric text stack
-                    // re-rasterises every row each frame. Opacity plus a
-                    // small offset on the shared switch clock is enough.
-                    .offset(y: lyricsVisible || reducePlayerMotion ? 0 : 24)
+                    // re-rasterises every row each frame. Apple timing:
+                    // exit pushes down fast, entry is a delayed fade in
+                    // place (offset snaps back while invisible).
+                    .offset(y: showsArtwork && !reducePlayerMotion ? 300 : 0)
+                    .animation(PortraitPageMotion.lyricsOffset(showsArtwork: showsArtwork,
+                                                               reduced: reducePlayerMotion),
+                               value: showsArtwork)
                     .opacity(lyricsVisible ? 1 : 0)
-                    .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion), value: lyricsVisible)
+                    .animation(PortraitPageMotion.lyricsOpacity(showsArtwork: showsArtwork,
+                                                                reduced: reducePlayerMotion),
+                               value: lyricsVisible)
             }
             .frame(width: contentWidth)
             .allowsHitTesting(!showsArtwork)
@@ -629,7 +665,7 @@ struct NowPlayingView: View {
             if !showsArtwork { portraitPageBehindArtwork = contentPage }
         }
         .onChange(of: showsArtwork) { expanded in
-            // Blur/fluid unload outlasts the 0.38s switch (0.45s), so blur
+            // Blur/fluid unload outlasts the 0.37s switch (0.45s), so blur
             // restoration lands after the motion, never in its tail.
             LyricBlurGate.shared.beginArtworkTransition()
             portraitArtworkWasShown = expanded
