@@ -24,17 +24,12 @@ private enum PortraitPageMotion {
     /// no travel at all — the offset snaps back while invisible and
     /// the header fades in place once the cover has nearly finished
     /// shrinking, so it never overlaps the artwork title block.
-    static func headerOffset(showsArtwork: Bool, reduced: Bool) -> Animation? {
-        guard !reduced, showsArtwork else { return nil }
-        return .easeOut(duration: 0.10)
-    }
-
-    static func headerOpacity(showsArtwork: Bool, reduced: Bool) -> Animation? {
-        guard !reduced else { return nil }
-        return showsArtwork
-            ? .easeOut(duration: 0.10)
-            : .easeOut(duration: 0.10).delay(0.28)
-    }
+    // Header/panel offset+opacity are state-driven with explicit
+    // withAnimation drives (see drivePortraitPageMotion), never implicit
+    // .animation modifiers: stacked implicit animations share one update,
+    // so the outer opacity animation (delayed fade-in) also animated the
+    // offset's entry snap-back — lyrics visibly sat 300pt low while
+    // fading in, and the header ghosted over them (fix35 screenshot).
 
     /// Lyrics panel, Apple timing. Exit: pushed down faster and
     /// farther than the header (~0.13s), so the header never crosses
@@ -42,16 +37,15 @@ private enum PortraitPageMotion {
     /// back while invisible, then the panel fades in place starting
     /// ~0.15s into the cover shrink, overlapping its tail so the
     /// lyrics do not read as late.
-    static func lyricsOffset(showsArtwork: Bool, reduced: Bool) -> Animation? {
-        guard !reduced, showsArtwork else { return nil }
-        return .easeOut(duration: 0.13)
-    }
-
-    static func lyricsOpacity(showsArtwork: Bool, reduced: Bool) -> Animation? {
+    /// Artwork metadata row (title/favorite/…): Apple fades it out in
+    /// ~0.10s as it rides up, and in near the end of the expansion.
+    /// On the shared 0.37s clock it lingered mid-screen as a second
+    /// copy beside the mini header.
+    static func artworkOpacity(showsArtwork: Bool, reduced: Bool) -> Animation? {
         guard !reduced else { return nil }
         return showsArtwork
-            ? .easeOut(duration: 0.13)
-            : .easeOut(duration: 0.23).delay(0.15)
+            ? .easeOut(duration: 0.13).delay(0.24)
+            : .easeOut(duration: 0.10)
     }
 }
 
@@ -107,6 +101,12 @@ struct NowPlayingView: View {
     /// The artwork state before the current update; onChange refreshes it
     /// after the render, so a switch away from the artwork still reads true.
     @State private var portraitArtworkWasShown = false
+    // Explicitly driven page-switch presentation (see PortraitPageMotion).
+    @State private var portraitHeaderOffsetY: CGFloat = 0
+    @State private var portraitHeaderOpacity: Double = 1
+    @State private var portraitPanelOffsetY: CGFloat = 0
+    @State private var portraitPanelOpacity: Double = 1
+    @State private var portraitArtworkOpacity: Double = 0
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     #endif
     @State private var showLyricsOnMobile = false
@@ -538,14 +538,8 @@ struct NowPlayingView: View {
                 // within 0.10s on exit; snaps back invisible and fades
                 // in place on entry. Offset/opacity animate separately
                 // so the entry snap is not itself animated.
-                .offset(y: showsArtwork && !reducePlayerMotion ? 128 : 0)
-                .animation(PortraitPageMotion.headerOffset(showsArtwork: showsArtwork,
-                                                           reduced: reducePlayerMotion),
-                           value: showsArtwork)
-                .opacity(showsArtwork ? 0 : 1)
-                .animation(PortraitPageMotion.headerOpacity(showsArtwork: showsArtwork,
-                                                            reduced: reducePlayerMotion),
-                           value: showsArtwork)
+                .offset(y: portraitHeaderOffsetY)
+                .opacity(portraitHeaderOpacity)
 
                 // Pages crossfade only while the panel is on screen; a page
                 // chosen from the artwork is in place before the panel appears.
@@ -585,14 +579,8 @@ struct NowPlayingView: View {
                     // re-rasterises every row each frame. Apple timing:
                     // exit pushes down fast, entry is a delayed fade in
                     // place (offset snaps back while invisible).
-                    .offset(y: showsArtwork && !reducePlayerMotion ? 300 : 0)
-                    .animation(PortraitPageMotion.lyricsOffset(showsArtwork: showsArtwork,
-                                                               reduced: reducePlayerMotion),
-                               value: showsArtwork)
-                    .opacity(lyricsVisible ? 1 : 0)
-                    .animation(PortraitPageMotion.lyricsOpacity(showsArtwork: showsArtwork,
-                                                                reduced: reducePlayerMotion),
-                               value: lyricsVisible)
+                    .offset(y: portraitPanelOffsetY)
+                    .opacity(portraitPanelOpacity)
             }
             .frame(width: contentWidth)
             .allowsHitTesting(!showsArtwork)
@@ -600,10 +588,12 @@ struct NowPlayingView: View {
 
             portraitArtworkContent(width: width, availableHeight: availableHeight, controlsHeight: controlsHeight, coverSize: expandedCoverSize)
                 .offset(y: showsArtwork || reducePlayerMotion ? 0 : -300)
-                .opacity(showsArtwork ? 1 : 0)
+                .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion), value: showsArtwork)
+                // Opacity outside the offset's animation scope, state-driven
+                // on Apple's fast fade (see PortraitPageMotion).
+                .opacity(portraitArtworkOpacity)
                 .allowsHitTesting(showsArtwork)
                 .accessibilityHidden(!showsArtwork)
-                .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion), value: showsArtwork)
 
             // One controls tree remains in place for both content presentations.
             Group {
@@ -663,8 +653,13 @@ struct NowPlayingView: View {
         .onAppear {
             portraitArtworkWasShown = showsArtwork
             if !showsArtwork { portraitPageBehindArtwork = contentPage }
+            syncPortraitPageMotion(showsArtwork: showsArtwork, lyricsVisible: lyricsVisible)
+        }
+        .onChange(of: lyricsVisible) { visible in
+            drivePortraitPanelOpacity(visible: visible)
         }
         .onChange(of: showsArtwork) { expanded in
+            drivePortraitPageMotion(showsArtwork: expanded)
             // Blur/fluid unload outlasts the 0.37s switch (0.45s), so blur
             // restoration lands after the motion, never in its tail.
             LyricBlurGate.shared.beginArtworkTransition()
@@ -712,6 +707,59 @@ struct NowPlayingView: View {
             portraitLyricsEntrancePresented = true
         }
         .accessibilityIdentifier("portraitNowPlaying")
+    }
+
+    /// Explicit drives for the page-switch presentation state. Entry
+    /// offsets animate back in 0.10s while their opacity fades are still
+    /// in their delay (panel 0.15s, header 0.28s), so the return travel
+    /// is invisible and rapid reversals retarget smoothly instead of
+    /// snapping mid-fade.
+    private func drivePortraitPageMotion(showsArtwork: Bool) {
+        if reducePlayerMotion {
+            portraitHeaderOffsetY = 0
+            portraitPanelOffsetY = 0
+            portraitHeaderOpacity = showsArtwork ? 0 : 1
+            portraitArtworkOpacity = showsArtwork ? 1 : 0
+            return
+        }
+        if showsArtwork {
+            withAnimation(.easeOut(duration: 0.10)) {
+                portraitHeaderOffsetY = 128
+                portraitHeaderOpacity = 0
+            }
+            withAnimation(.easeOut(duration: 0.13)) {
+                portraitPanelOffsetY = 300
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.10)) {
+                portraitHeaderOffsetY = 0
+                portraitPanelOffsetY = 0
+            }
+            withAnimation(.easeOut(duration: 0.10).delay(0.28)) {
+                portraitHeaderOpacity = 1
+            }
+        }
+        withAnimation(PortraitPageMotion.artworkOpacity(showsArtwork: showsArtwork, reduced: false)) {
+            portraitArtworkOpacity = showsArtwork ? 1 : 0
+        }
+    }
+
+    private func drivePortraitPanelOpacity(visible: Bool) {
+        if reducePlayerMotion {
+            portraitPanelOpacity = visible ? 1 : 0
+            return
+        }
+        withAnimation(visible ? .easeOut(duration: 0.23).delay(0.15) : .easeOut(duration: 0.13)) {
+            portraitPanelOpacity = visible ? 1 : 0
+        }
+    }
+
+    private func syncPortraitPageMotion(showsArtwork: Bool, lyricsVisible: Bool) {
+        portraitHeaderOffsetY = showsArtwork && !reducePlayerMotion ? 128 : 0
+        portraitHeaderOpacity = showsArtwork ? 0 : 1
+        portraitPanelOffsetY = showsArtwork && !reducePlayerMotion ? 300 : 0
+        portraitPanelOpacity = lyricsVisible ? 1 : 0
+        portraitArtworkOpacity = showsArtwork ? 1 : 0
     }
 
     /// Artwork occupies the space above metadata and the same playback controls.
