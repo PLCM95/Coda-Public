@@ -178,12 +178,6 @@ struct NowPlayingQualityControl: View {
         return false
     }
 
-    private var isCurrentTrackCached: Bool {
-        if player.localAudioPlaybackKind == .cached { return true }
-        if let currentQuality, cachedQualities.contains(currentQuality) { return true }
-        return false
-    }
-
     private var qualityMenu: some View {
         Button {
             showQualityPopover.toggle()
@@ -193,9 +187,6 @@ struct NowPlayingQualityControl: View {
                     ProgressView().controlSize(.mini).tint(.white)
                 } else if isCurrentTrackDownloaded {
                     Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                } else if isCurrentTrackCached {
-                    Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 10, weight: .semibold))
                 } else if let badgeQuality,
                           [AudioQuality.lossless, .hires, .jyeffect, .sky, .jymaster].contains(badgeQuality) {
