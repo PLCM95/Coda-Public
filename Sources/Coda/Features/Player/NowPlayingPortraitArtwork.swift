@@ -15,11 +15,6 @@ struct NowPlayingPortraitArtwork: View {
     /// travels this view with a scale transform, so the mini size passes a
     /// compensated radius whose scaled result matches the header's 5pt.
     let cornerRadius: CGFloat
-    /// True while the shared artwork is travelling between the expanded
-    /// frame and the header; the play bounce waits for it to land.
-    let isTravelling: Bool
-
-    @State private var bounceScale: CGFloat = 1
 
     var body: some View {
         // The rectangle sets the (square) bounds; the cover fills it from an
@@ -40,37 +35,14 @@ struct NowPlayingPortraitArtwork: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .scaleEffect(bounceScale)
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
-        .task(id: shouldBounce) { await animateBounce() }
-        .onChange(of: reduceMotion) { reduced in
-            if reduced { resetBounce() }
-        }
     }
 
-    private var shouldBounce: Bool { isArtworkPage && isPlaying && !isTravelling && !reduceMotion }
     private var shadowOpacity: Double { isArtworkPage ? (isPlaying ? 0.34 : 0.18) : 0 }
     private var shadowRadius: CGFloat { isPlaying ? 26 : 14 }
     private var shadowOffset: CGFloat { isPlaying ? 15 : 8 }
 
-    private func resetBounce() {
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { bounceScale = 1 }
-    }
-
-    private func animateBounce() async {
-        resetBounce()
-        guard shouldBounce else { return }
-        await Task.yield()
-        guard !Task.isCancelled else { return }
-        withAnimation(.easeOut(duration: 0.17)) { bounceScale = 1.055 }
-        do { try await Task.sleep(for: .milliseconds(170)) }
-        catch { return }
-        guard !Task.isCancelled else { return }
-        withAnimation(.spring(duration: 0.42, bounce: 0.24)) { bounceScale = 1 }
-    }
 }
 
 struct PortraitArtworkFrameKey: PreferenceKey {

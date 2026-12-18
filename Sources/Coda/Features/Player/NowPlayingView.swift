@@ -6,23 +6,12 @@ import SwiftUI
 // NowPlayingMotionSpec.swift and the shared overlay in NowPlayingView.swift.
 // See ThirdPartyNotices/MeloX.md for renderer adaptations.
 private enum PortraitPageMotion {
-    static func artwork(reduced: Bool) -> Animation? {
-        guard !reduced else { return nil }
-        return smooth(duration: 0.30)
-    }
-
-    static func lyricsSpatial(reduced: Bool) -> Animation? {
-        guard !reduced else { return nil }
-        return .interpolatingSpring(mass: 1, stiffness: 350, damping: 40, initialVelocity: 0)
-    }
-
-    static func opacity(reduced: Bool) -> Animation? {
-        reduced ? nil : .timingCurve(0.42, 0, 0.58, 1, duration: 0.18)
-    }
-
-    static func header(presented: Bool, reduced: Bool) -> Animation? {
-        guard !reduced else { return nil }
-        return smooth(duration: presented ? 0.40 : 0.24).delay(presented ? 0.08 : 0)
+    /// One clock for the whole artwork <-> lyrics switch, both directions:
+    /// every element's position/opacity is a function of the same 0.38s
+    /// curve (Apple Music's measured switch), so the velocity profile is a
+    /// single bell instead of six staggered start/stop times.
+    static func pageSwitch(reduced: Bool) -> Animation? {
+        reduced ? nil : .smooth(duration: 0.38)
     }
 
     static func smooth(duration: Double) -> Animation {
@@ -68,10 +57,6 @@ struct NowPlayingView: View {
     @StateObject private var motionCover = MotionCoverModel()
     @ObservedObject private var blurGate = LyricBlurGate.shared
     @State private var portraitLyricsEntrancePresented = true
-    @State private var portraitArtworkTravelling = false
-    /// Bumped on every artwork toggle so rapid reversals restart the
-    /// travel timer; a Bool task id does not change true -> true.
-    @State private var portraitArtworkTravelGeneration = 0
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
     @State private var portraitPreparedLyricsTrackID: Int?
     @State private var portraitControlsCollapsed = false
@@ -515,7 +500,7 @@ struct NowPlayingView: View {
                 singleColumnTrackHeader(width: contentWidth)
                 .offset(y: showsArtwork && !reducePlayerMotion ? 40 : 0)
                 .opacity(showsArtwork ? 0 : 1)
-                .animation(PortraitPageMotion.header(presented: !showsArtwork, reduced: reducePlayerMotion),
+                .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion),
                            value: showsArtwork)
 
                 // Pages crossfade only while the panel is on screen; a page
@@ -552,13 +537,12 @@ struct NowPlayingView: View {
                         }
                     }
                     .layoutPriority(-1)
-                    // Entrance gate on the panel, not the whole column:
-                    // the header has its own artwork animation and must
-                    // not dim on a panel return.
-                    .scaleEffect(!lyricsVisible && !reducePlayerMotion ? 0.90 : 1)
-                    .animation(PortraitPageMotion.lyricsSpatial(reduced: reducePlayerMotion), value: lyricsVisible)
+                    // No scale on the panel: scaling the lyric text stack
+                    // re-rasterises every row each frame. Opacity plus a
+                    // small offset on the shared switch clock is enough.
+                    .offset(y: lyricsVisible || reducePlayerMotion ? 0 : 24)
                     .opacity(lyricsVisible ? 1 : 0)
-                    .animation(PortraitPageMotion.opacity(reduced: reducePlayerMotion), value: lyricsVisible)
+                    .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion), value: lyricsVisible)
             }
             .frame(width: contentWidth)
             .allowsHitTesting(!showsArtwork)
@@ -569,8 +553,7 @@ struct NowPlayingView: View {
                 .opacity(showsArtwork ? 1 : 0)
                 .allowsHitTesting(showsArtwork)
                 .accessibilityHidden(!showsArtwork)
-                .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(
-                    duration: showsArtwork ? 0.22 : 0.24).delay(showsArtwork ? 0.07 : 0), value: showsArtwork)
+                .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion), value: showsArtwork)
 
             // One controls tree remains in place for both content presentations.
             Group {
@@ -632,34 +615,23 @@ struct NowPlayingView: View {
             if !showsArtwork { portraitPageBehindArtwork = contentPage }
         }
         .onChange(of: showsArtwork) { expanded in
+            // Blur/fluid unload outlasts the 0.38s switch (0.45s), so blur
+            // restoration lands after the motion, never in its tail.
             LyricBlurGate.shared.beginArtworkTransition()
-            portraitArtworkTravelling = true
-            portraitArtworkTravelGeneration &+= 1
             portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
-            if !expanded { portraitPageBehindArtwork = contentPage }
-            if expanded {
-                portraitLyricsEntrancePresented = false
+            if !expanded {
+                portraitPageBehindArtwork = contentPage
+                // No entrance gate on the artwork <-> lyrics switch: the
+                // column is resident and re-centres itself on entry within
+                // the first runloops, while the panel is still fading in
+                // on the shared clock. Gating here started the lyrics'
+                // motion mid-travel — the second velocity bump. The gate
+                // remains for reopening now-playing and returning from
+                // queue/comments, where no switch motion covers the entry.
+                portraitLyricsEntrancePresented = true
                 portraitLyricsEntranceStartedAt = nil
-                // The column keeps its scroll position behind the artwork
-                // while the song moves on, so a prepared marker from the
-                // last visit would reveal a stale, dim position on return.
-                // Re-entry must re-centre before the lyrics are shown.
-                portraitPreparedLyricsTrackID = nil
-            } else {
-                // No fast-reverse or reduce-motion bypass: the column
-                // re-centres on every return and prepared confirms it
-                // (usually within a frame or two when reversing), so the
-                // reveal never shows a stale, dim position.
-                portraitLyricsEntrancePresented = false
-                portraitLyricsEntranceStartedAt = .now
             }
-        }
-        .task(id: portraitArtworkTravelGeneration) {
-            // The bounce waits for the 0.30s travel to land.
-            guard portraitArtworkTravelling else { return }
-            try? await Task.sleep(for: .milliseconds(340))
-            if !Task.isCancelled { portraitArtworkTravelling = false }
         }
         .task(id: showsArtwork) {
             guard showsArtwork, portraitPageBehindArtwork != .lyrics else { return }
@@ -740,19 +712,18 @@ struct NowPlayingView: View {
                 image: artworkImage,
                 isArtworkPage: expanded,
                 isPlaying: player.isPlaying,
-                cornerRadius: expanded ? 12 : 5 / travelScale,
-                isTravelling: portraitArtworkTravelling
+                cornerRadius: expanded ? 12 : 5 / travelScale
             )
                 .frame(width: expandedFrame.width, height: expandedFrame.height)
                 .scaleEffect(travelScale)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
-                .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
+                .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion), value: expanded)
                 .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
                            value: player.isPlaying)
                 // The motion cover takes over the page; the still cover comes
                 // back as it travels to the lyrics header.
                 .opacity(expanded && motionReady ? 0 : 1)
-                .animation(.easeInOut(duration: 0.35), value: expanded && motionReady)
+                .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion), value: expanded && motionReady)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
