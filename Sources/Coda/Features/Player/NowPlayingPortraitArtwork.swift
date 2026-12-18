@@ -11,6 +11,13 @@ struct NowPlayingPortraitArtwork: View {
     let image: PlatformImage?
     let isArtworkPage: Bool
     let isPlaying: Bool
+    /// Radius in the view's own (expanded-size) coordinate space. The parent
+    /// travels this view with a scale transform, so the mini size passes a
+    /// compensated radius whose scaled result matches the header's 5pt.
+    let cornerRadius: CGFloat
+    /// True while the shared artwork is travelling between the expanded
+    /// frame and the header; the play bounce waits for it to land.
+    let isTravelling: Bool
 
     @State private var bounceScale: CGFloat = 1
 
@@ -32,7 +39,7 @@ struct NowPlayingPortraitArtwork: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: isArtworkPage ? 12 : 5, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .scaleEffect(bounceScale)
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
@@ -42,10 +49,10 @@ struct NowPlayingPortraitArtwork: View {
         }
     }
 
-    private var shouldBounce: Bool { isArtworkPage && isPlaying && !reduceMotion }
+    private var shouldBounce: Bool { isArtworkPage && isPlaying && !isTravelling && !reduceMotion }
     private var shadowOpacity: Double { isArtworkPage ? (isPlaying ? 0.34 : 0.18) : 0 }
-    private var shadowRadius: CGFloat { isArtworkPage ? (isPlaying ? 26 : 14) : 0 }
-    private var shadowOffset: CGFloat { isArtworkPage ? (isPlaying ? 15 : 8) : 0 }
+    private var shadowRadius: CGFloat { isPlaying ? 26 : 14 }
+    private var shadowOffset: CGFloat { isPlaying ? 15 : 8 }
 
     private func resetBounce() {
         var transaction = Transaction(animation: nil)

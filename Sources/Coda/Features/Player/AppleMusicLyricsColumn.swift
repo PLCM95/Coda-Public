@@ -1138,6 +1138,12 @@ final class LyricBlurGate: ObservableObject {
 
     func beginArtworkTransition(duration: TimeInterval = 0.45) {
         beginTransition(duration: duration)
+        // Also hold the full unload for the travel: `transitioning` alone
+        // only suppresses lyric blur, leaving the fluid background rendering
+        // and the motion cover decoding while the artwork scales — the
+        // compositor then transforms layers over two live GPU streams.
+        hold("artwork-transition")
+        release("artwork-transition", after: duration)
     }
 
     private func beginTransition(duration: TimeInterval = 0.70) {

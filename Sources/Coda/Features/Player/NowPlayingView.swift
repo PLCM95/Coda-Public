@@ -58,6 +58,7 @@ struct NowPlayingView: View {
     @StateObject private var motionCover = MotionCoverModel()
     @ObservedObject private var blurGate = LyricBlurGate.shared
     @State private var portraitLyricsEntrancePresented = true
+    @State private var portraitArtworkTravelling = false
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
     @State private var portraitPreparedLyricsTrackID: Int?
@@ -587,6 +588,7 @@ struct NowPlayingView: View {
         }
         .onChange(of: showsArtwork) { expanded in
             LyricBlurGate.shared.beginArtworkTransition()
+            portraitArtworkTravelling = true
             portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
             if !expanded { portraitPageBehindArtwork = contentPage }
@@ -602,6 +604,12 @@ struct NowPlayingView: View {
                 portraitLyricsEntrancePresented = reversesExit || reducePlayerMotion
                 portraitLyricsEntranceStartedAt = .now
             }
+        }
+        .task(id: portraitArtworkTravelling) {
+            // The bounce waits for the 0.30s travel to land.
+            guard portraitArtworkTravelling else { return }
+            try? await Task.sleep(for: .milliseconds(340))
+            if !Task.isCancelled { portraitArtworkTravelling = false }
         }
         .task(id: showsArtwork) {
             guard showsArtwork, portraitPageBehindArtwork != .lyrics else { return }
@@ -662,8 +670,21 @@ struct NowPlayingView: View {
             let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             let motionReady = motionCover.isReady(for: player.currentTrack)
-            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
-                .frame(width: displayedFrame.width, height: displayedFrame.height)
+            // Travel as a pure layer transform: the artwork keeps its
+            // expanded size and scales down to the header. Animating the
+            // frame instead re-laid-out and re-sampled the full-size cover
+            // and re-blurred its shadow every frame (the visible judder and
+            // ghosting); a transform lets the compositor scale one texture.
+            let travelScale = displayedFrame.width / expandedFrame.width
+            NowPlayingPortraitArtwork(
+                image: artworkImage,
+                isArtworkPage: expanded,
+                isPlaying: player.isPlaying,
+                cornerRadius: expanded ? 12 : 5 / travelScale,
+                isTravelling: portraitArtworkTravelling
+            )
+                .frame(width: expandedFrame.width, height: expandedFrame.height)
+                .scaleEffect(travelScale)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
                 .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
