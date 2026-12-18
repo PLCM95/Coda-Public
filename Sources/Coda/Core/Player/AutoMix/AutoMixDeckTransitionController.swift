@@ -285,6 +285,11 @@ final class AutoMixDeckTransitionController {
         )
         preparedTransition = nil
         activeTransition = transition
+        PlaybackDiagnostics.note(
+            "automix deck begin \(transition.identifier) gainDB="
+                + String(format: "%+.1f/%+.1f",
+                         transition.plan.outgoingGainDecibels,
+                         transition.plan.incomingGainDecibels))
         deckGains[
             transition.outgoingDeckIndex
         ] = 1
@@ -326,11 +331,19 @@ final class AutoMixDeckTransitionController {
                     self.currentProgress(
                         for: current
                     )
+                // The planner's loudness compensation rides the fade
+                // envelope: the outgoing offset ramps in, the incoming
+                // offset releases by the end, so the incoming track lands
+                // at native level. Clamped again here at ±6 dB per deck.
                 let gains =
                     AutoMixFadeEnvelope.gains(
                         at: progress,
                         curve:
-                            current.plan.fadeCurve
+                            current.plan.fadeCurve,
+                        outgoingGainDecibels: min(
+                            max(current.plan.outgoingGainDecibels, -6), 6),
+                        incomingGainDecibels: min(
+                            max(current.plan.incomingGainDecibels, -6), 6)
                     )
                 self.deckGains[
                     current.outgoingDeckIndex
@@ -557,8 +570,11 @@ final class AutoMixDeckTransitionController {
 
     private func applyOutputVolumes() {
         for index in decks.indices {
+            // The mixer's volume ceiling is 1, so a positive gain offset
+            // only takes effect to the extent the base volume and the fade
+            // leave headroom; attenuation always applies.
             decks[index].volume =
-                baseVolume * deckGains[index]
+                min(baseVolume * deckGains[index], 1)
         }
     }
 

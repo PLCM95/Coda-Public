@@ -16,6 +16,7 @@ nonisolated enum AutoMixTransitionOverlapScorer {
         var continuityPenalty = 0.0
         var lowFrequencyCrowding = 0.0
         var midFrequencyCrowding = 0.0
+        var vocalCrowding = 0.0
         var spectralMismatch = 0.0
         var loudnessMismatch = 0.0
         let outgoingReference = Double(
@@ -147,6 +148,22 @@ nonisolated enum AutoMixTransitionOverlapScorer {
                 incomingMidPresence
                     * incomingGain
             )
+            // Two vocals at once is the most audible overlap failure, so
+            // it is penalized on its own, beyond generic mid crowding.
+            vocalCrowding += min(
+                vocalPresence(
+                    profile: outgoingProfile,
+                    energy: outgoingEnergy,
+                    analysis: outgoing,
+                    at: outgoingTime
+                ) * outgoingGain,
+                vocalPresence(
+                    profile: incomingProfile,
+                    energy: incomingEnergy,
+                    analysis: incoming,
+                    at: incomingTime
+                ) * incomingGain
+            )
             spectralMismatch +=
                 spectralDifference(
                     outgoingProfile,
@@ -163,18 +180,52 @@ nonisolated enum AutoMixTransitionOverlapScorer {
 
         let divisor =
             Double(sampleCount + 1)
+        // Vocal crowding takes the largest share after continuity;
+        // loudness mismatch is weighted down because the planner now
+        // compensates level differences with per-deck gain.
         return min(
-            continuityPenalty / divisor * 0.36
+            continuityPenalty / divisor * 0.30
                 + lowFrequencyCrowding
-                    / divisor * 0.22
+                    / divisor * 0.18
                 + midFrequencyCrowding
-                    / divisor * 0.17
+                    / divisor * 0.10
+                + vocalCrowding
+                    / divisor * 0.22
                 + spectralMismatch
-                    / divisor * 0.1
+                    / divisor * 0.08
                 + loudnessMismatch
-                    / divisor * 0.15,
+                    / divisor * 0.12,
             1
         )
+    }
+
+    /// How present a vocal is at one instant, 0...1. Prefers the
+    /// analyzer's vocal-activity series when it has one; the mid-band
+    /// proxy (mid dominance scaled by energy, lifted by spectral novelty
+    /// so syllable onsets count) covers analyses without it and acts as a
+    /// floor when the series under-reports.
+    private static func vocalPresence(
+        profile: AutoMixSpectralProfile,
+        energy: Double,
+        analysis: AutoMixTrackAnalysis,
+        at time: TimeInterval
+    ) -> Double {
+        let midDominance = min(
+            max((Double(profile.mid) - 0.3) / 0.2, 0),
+            1
+        )
+        let novelty = min(
+            max(Double(analysis.novelty(at: time)), 0),
+            1
+        )
+        let proxy = midDominance
+            * min(max(energy, 0), 1)
+            * (0.6 + 0.4 * novelty)
+        let analyzed = min(
+            max(Double(analysis.vocalActivity(at: time)), 0),
+            1
+        )
+        return max(analyzed, proxy)
     }
 
     private static func spectralDifference(

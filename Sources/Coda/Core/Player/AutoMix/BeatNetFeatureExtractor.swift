@@ -11,6 +11,13 @@ nonisolated struct BeatNetFeatures: Sendable {
     let midFrequencyRatios: [Float]
     let highFrequencyRatios: [Float]
     let spectralNovelty: [Float]
+    /// 12 pitch classes (0 = C), folded from the same 136-band log-frequency
+    /// spectrum that feeds the model and normalized to sum to 1. All zero
+    /// when the window carries no pitched energy.
+    var chromaProfile: [Float] = []
+    /// Per-frame vocal-activity proxy in 0...1 (mid-band share + novelty,
+    /// gated by energy); see `makeVocalActivity`.
+    var vocalActivity: [Float] = []
 }
 
 nonisolated enum BeatNetFeatureExtractorError: Error {
@@ -49,6 +56,10 @@ nonisolated final class BeatNetFeatureExtractor {
     /// Bands below 250 Hz, then up to 4 kHz; the rest are high. The centres
     /// rise with the band index, so each group is a run of bands.
     private let filterGroups: (low: Int, mid: Int)
+    /// Per-band chroma folding weights, parallel to the 136 bands.
+    private let chromaBandWeights: [(pitchClass: Int, weight: Float)]
+    /// Contiguous run of bands whose centres lie in the vocal range.
+    private let vocalBandRange: Range<Int>
 
     init() throws {
         let log2Size = vDSP_Length(log2(Float(Self.fftSize)))
@@ -82,6 +93,10 @@ nonisolated final class BeatNetFeatureExtractor {
         precondition(zip(centers, centers.dropFirst()).allSatisfy { $0 < $1 })
         let low = centers.filter { $0 < 250 }.count
         filterGroups = (low, centers.filter { $0 >= 250 && $0 < 4_000 }.count)
+        chromaBandWeights = Self.makeChromaBandWeights(centerFrequencies: centers)
+        let vocalStart = centers.firstIndex { $0 >= 300 } ?? centers.count
+        let vocalEnd = centers.firstIndex { $0 > 3_400 } ?? centers.count
+        vocalBandRange = vocalStart..<max(vocalEnd, vocalStart)
     }
 
     deinit {
@@ -134,6 +149,8 @@ nonisolated final class BeatNetFeatureExtractor {
             count: Self.fftBinCount
         )
 
+        var chroma = [Double](repeating: 0, count: 12)
+        var vocalBandShares = rawEnergy
         var bandMagnitudes = [Float](repeating: 0, count: Self.bandCount)
         var bandDeltas = [Float](repeating: 0, count: Self.bandCount)
         let bandCount = Self.bandCount
@@ -200,6 +217,41 @@ nonisolated final class BeatNetFeatureExtractor {
                     }
                 }
             }
+            // Fold this frame's spectrum into chroma and measure the vocal
+            // band's share of total magnitude, reusing the band magnitudes
+            // already computed for the model (bandMagnitudes holds
+            // magnitude + 1). 136 simple iterations per frame next to the
+            // FFT, so the added cost is negligible.
+            Self.foldChroma(
+                bandMagnitudes: bandMagnitudes,
+                weights: chromaBandWeights,
+                into: &chroma
+            )
+            var vocalMagnitude: Float = 0
+            var totalMagnitude: Float = 0
+            bandMagnitudes.withUnsafeBufferPointer { bands in
+                if !vocalBandRange.isEmpty {
+                    vDSP_sve(
+                        bands.baseAddress! + vocalBandRange.lowerBound,
+                        1,
+                        &vocalMagnitude,
+                        vDSP_Length(vocalBandRange.count)
+                    )
+                    vocalMagnitude -= Float(vocalBandRange.count)
+                }
+                vDSP_sve(
+                    bands.baseAddress!,
+                    1,
+                    &totalMagnitude,
+                    bandLength
+                )
+                totalMagnitude -= Float(bandCount)
+            }
+            vocalBandShares[frameIndex] =
+                totalMagnitude > 0
+                ? min(max(vocalMagnitude / totalMagnitude, 0), 1)
+                : 0
+
             featureValues.withUnsafeMutableBufferPointer { features in
                 bandMagnitudes.withUnsafeMutableBufferPointer { bands in
                     bandDeltas.withUnsafeMutableBufferPointer { deltas in
@@ -257,6 +309,14 @@ nonisolated final class BeatNetFeatureExtractor {
 
         let normalizedEnergy =
             Self.normalizeEnergy(rawEnergy)
+        let spectralNovelty =
+            Self.makeSpectralNovelty(
+                spectralFlux:
+                    rawSpectralFlux,
+                normalizedEnergy:
+                    normalizedEnergy
+            )
+        let chromaTotal = chroma.reduce(0, +)
         return BeatNetFeatures(
             values: featureValues,
             normalizedEnergy: normalizedEnergy,
@@ -269,13 +329,87 @@ nonisolated final class BeatNetFeatureExtractor {
             highFrequencyRatios:
                 highFrequencyRatios,
             spectralNovelty:
-                Self.makeSpectralNovelty(
-                    spectralFlux:
-                        rawSpectralFlux,
-                    normalizedEnergy:
-                        normalizedEnergy
+                spectralNovelty,
+            chromaProfile:
+                chromaTotal > 0
+                ? chroma.map { Float($0 / chromaTotal) }
+                : [Float](repeating: 0, count: 12),
+            vocalActivity:
+                Self.makeVocalActivity(
+                    vocalBandShares: vocalBandShares,
+                    normalizedEnergy: normalizedEnergy,
+                    spectralNovelty: spectralNovelty
                 )
         )
+    }
+
+    /// Chroma folding weights for the log-frequency bands. Only centres in
+    /// 55 Hz...4 kHz contribute (below that pitch is muddy, above it mostly
+    /// harmonics and air). Bands sit roughly a quarter-tone apart, so a
+    /// triangular tuning weight `max(0, 1 - 2 * offset)` keeps bands near a
+    /// semitone centre and drops the ones halfway between two pitch classes,
+    /// which would otherwise smear the profile. Pure and testable.
+    static func makeChromaBandWeights(
+        centerFrequencies: [Double]
+    ) -> [(pitchClass: Int, weight: Float)] {
+        centerFrequencies.map { frequency in
+            guard frequency >= 55, frequency <= 4_000 else {
+                return (pitchClass: 0, weight: 0)
+            }
+            let midi = 69 + 12 * log2(frequency / 440)
+            let nearest = midi.rounded()
+            let offset = abs(midi - nearest)
+            let weight = max(0, 1 - 2 * offset)
+            let pitchClass = ((Int(nearest) % 12) + 12) % 12
+            return (pitchClass: pitchClass, weight: Float(weight))
+        }
+    }
+
+    /// Accumulates one frame of band magnitudes (`magnitude + 1`, as stored
+    /// for the log features) into a 12-bin chroma profile. Square-root
+    /// compression keeps a loud bass note from swamping the harmony.
+    static func foldChroma(
+        bandMagnitudes: [Float],
+        weights: [(pitchClass: Int, weight: Float)],
+        into chroma: inout [Double]
+    ) {
+        guard chroma.count == 12 else { return }
+        for (band, entry) in weights.enumerated()
+        where entry.weight > 0 && band < bandMagnitudes.count {
+            let magnitude = max(bandMagnitudes[band] - 1, 0)
+            if magnitude > 0 {
+                chroma[entry.pitchClass] +=
+                    Double(entry.weight * sqrt(magnitude))
+            }
+        }
+    }
+
+    /// Vocal-activity proxy in 0...1 per frame. Singing concentrates energy
+    /// in the 300 Hz...3.4 kHz band and articulates (novelty), while silence
+    /// or a bass-heavy drop should read low, hence the energy gate:
+    /// `sqrt(energy) * (0.65 * clamp(2 * vocalBandShare) + 0.35 * novelty)`,
+    /// smoothed over ±0.24 s so phrase-level scoring is stable. This is an
+    /// approximation for transition scoring, not a vocal detector. Pure.
+    static func makeVocalActivity(
+        vocalBandShares: [Float],
+        normalizedEnergy: [Float],
+        spectralNovelty: [Float]
+    ) -> [Float] {
+        let count = min(
+            vocalBandShares.count,
+            normalizedEnergy.count,
+            spectralNovelty.count
+        )
+        guard count > 0 else { return [] }
+        let raw = (0..<count).map { index -> Float in
+            let share = min(max(vocalBandShares[index] * 2, 0), 1)
+            let novelty = min(max(spectralNovelty[index], 0), 1)
+            let gate = sqrt(min(max(normalizedEnergy[index], 0), 1))
+            return min(max(gate * (0.65 * share + 0.35 * novelty), 0), 1)
+        }
+        return movingAverage(raw, radius: 12).map {
+            min(max($0, 0), 1)
+        }
     }
 
     private func transform(

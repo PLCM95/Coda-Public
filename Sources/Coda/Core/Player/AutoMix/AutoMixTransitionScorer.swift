@@ -11,6 +11,15 @@ nonisolated struct AutoMixTransitionCandidate:
 }
 
 nonisolated enum AutoMixTransitionScorer {
+    /// Latest point the incoming track may start from, however long its
+    /// intro is; skipping deeper than this throws away too much of the song.
+    static let maximumIncomingStartTime: TimeInterval = 16
+    /// The outgoing transition may not start before this fraction of the
+    /// track, nor more than `maximumOutgoingLeadTime` before the desired
+    /// end, whichever binds later (short tracks / long tails aside).
+    static let earliestOutgoingStartFraction = 0.75
+    static let maximumOutgoingLeadTime: TimeInterval = 60
+
     static func bestCandidate(
         outgoing: AutoMixTrackAnalysis,
         incoming: AutoMixTrackAnalysis,
@@ -42,7 +51,7 @@ nonisolated enum AutoMixTransitionScorer {
         let latestIncomingStart =
             min(
                 incomingDuration * 0.25,
-                48,
+                Self.maximumIncomingStartTime,
                 incomingDuration
                     - incomingContentDuration
                     - 0.25
@@ -65,11 +74,24 @@ nonisolated enum AutoMixTransitionScorer {
 
         let targetOutgoingStart =
             latestOutgoingStart
-        let earliestOutgoingStart = max(
-            outgoingDuration * 0.52,
-            targetOutgoingStart
-                - max(transitionDuration * 2, 24),
-            outgoing.regionStart
+        // Keep the search near the end of the track: starting the blend
+        // from the middle of the song (the old 52% floor) cut far too much
+        // of it. The lookback before the target start still leaves room
+        // for a phrase boundary or a vocal-free gap to win on score.
+        let earliestOutgoingStart = min(
+            max(
+                outgoingDuration
+                    * Self.earliestOutgoingStartFraction,
+                desiredOutgoingEnd
+                    - Self.maximumOutgoingLeadTime,
+                targetOutgoingStart
+                    - max(
+                        transitionDuration * 1.5,
+                        16
+                    ),
+                outgoing.regionStart
+            ),
+            latestOutgoingStart
         )
         var outgoingCandidates =
             outgoingBeats.filter {
@@ -78,11 +100,13 @@ nonisolated enum AutoMixTransitionScorer {
                         <= latestOutgoingStart + 0.08
             }
         if outgoingCandidates.isEmpty {
+            // Sparse beat grid: fall back to the last few beats before the
+            // target rather than reopening the whole track.
             outgoingCandidates =
                 outgoingBeats.filter {
                     $0.time
                         <= latestOutgoingStart + 0.08
-                }.suffix(48)
+                }.suffix(16)
         }
 
         var incomingCandidates =
@@ -159,7 +183,7 @@ nonisolated enum AutoMixTransitionScorer {
             abs(
                 outgoingCandidate.time
                     - targetOutgoingStart
-            ) / max(transitionDuration * 1.75, 12),
+            ) / max(transitionDuration * 1.25, 10),
             1
         )
         let phrasePenalty =
@@ -259,12 +283,17 @@ nonisolated enum AutoMixTransitionScorer {
             1
         )
 
-        return timingPenalty * 0.25
-            + phrasePenalty * 0.08
-            + boundaryPenalty * 0.19
-            + contourPenalty * 0.13
-            + quietIncomingPenalty * 0.09
-            + quietOutgoingPenalty * 0.05
+        // Timing dominates: starting near the intended end matters more
+        // than a marginally prettier boundary half a minute earlier.
+        // Overlap keeps its weight because it now also carries the
+        // dual-vocal penalty; the increase is funded by phrase, boundary,
+        // contour and the quiet-opening terms.
+        return timingPenalty * 0.38
+            + phrasePenalty * 0.06
+            + boundaryPenalty * 0.14
+            + contourPenalty * 0.10
+            + quietIncomingPenalty * 0.07
+            + quietOutgoingPenalty * 0.04
             + overlapPenalty * 0.17
             + tempoPenalty * 0.04
     }

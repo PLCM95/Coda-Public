@@ -11,6 +11,200 @@ nonisolated struct AutoMixAnalysisRequest: Sendable {
     let isDownloaded: Bool
 }
 
+/// Which part of a track to analyze. The coordinator decides; `.fullTrack`
+/// keeps the historical behaviour, `.head60`/`.tail60` analyze only the
+/// first/last 60 seconds (the whole track when it is shorter), which is all
+/// a transition into or out of the track can touch.
+nonisolated enum AutoMixAnalysisRegion: Equatable, Hashable, Sendable {
+    case fullTrack
+    case head60
+    case tail60
+
+    /// Absolute [start, end] coverage for a track of the given duration.
+    func bounds(duration: TimeInterval) -> (start: TimeInterval, end: TimeInterval) {
+        let duration = max(duration, 0)
+        switch self {
+        case .fullTrack:
+            return (0, duration)
+        case .head60:
+            return (0, min(60, duration))
+        case .tail60:
+            return (max(duration - 60, 0), duration)
+        }
+    }
+}
+
+/// Detected musical key. `pitchClass` is 0 = C ... 11 = B, or -1 when the
+/// detection confidence was too low to name a key (then `name` and
+/// `camelotCode` are nil but `confidence` still reports the best score).
+nonisolated struct AutoMixMusicalKey: Equatable, Sendable {
+    let pitchClass: Int
+    let isMinor: Bool
+    let confidence: Double
+
+    static let unknown = AutoMixMusicalKey(
+        pitchClass: -1,
+        isMinor: false,
+        confidence: 0
+    )
+
+    var isKnown: Bool { (0..<12).contains(pitchClass) }
+
+    /// e.g. "C major" / "F# minor"; nil when unknown.
+    var name: String? {
+        guard isKnown else { return nil }
+        let names = [
+            "C", "C#", "D", "D#", "E", "F",
+            "F#", "G", "G#", "A", "A#", "B",
+        ]
+        return "\(names[pitchClass]) \(isMinor ? "minor" : "major")"
+    }
+
+    /// Camelot wheel code, e.g. C major = "8B", A minor = "8A"; nil when
+    /// unknown. Adjacent numbers are a perfect fifth apart, and the same
+    /// number in the other letter is the relative major/minor.
+    var camelotCode: String? {
+        guard isKnown else { return nil }
+        let number =
+            isMinor
+            ? ((pitchClass * 7 + 4) % 12) + 1
+            : ((pitchClass * 7 + 7) % 12) + 1
+        return "\(number)\(isMinor ? "A" : "B")"
+    }
+}
+
+/// Key detection by matching a 12-bin chroma profile against the
+/// Krumhansl-Schmuckler major/minor templates (Pearson correlation over all
+/// 24 rotations). Pure and testable.
+nonisolated enum AutoMixKeyDetector {
+    /// Below this confidence the key is reported as unknown.
+    static let minimumConfidence = 0.35
+
+    private static let majorProfile: [Double] = [
+        6.35, 2.23, 3.48, 2.33, 4.38, 4.09,
+        2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+    ]
+    private static let minorProfile: [Double] = [
+        6.33, 2.68, 3.52, 5.38, 2.60, 3.53,
+        2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+    ]
+
+    static func detect(chroma: [Float]) -> AutoMixMusicalKey {
+        guard chroma.count == 12 else { return .unknown }
+        let values = chroma.map { Double($0) }
+        guard values.allSatisfy(\.isFinite),
+              values.reduce(0, +) > 0 else {
+            return .unknown
+        }
+
+        var scored: [(correlation: Double, pitchClass: Int, isMinor: Bool)] = []
+        for tonic in 0..<12 {
+            for (isMinor, profile) in [(false, majorProfile), (true, minorProfile)] {
+                let rotated = (0..<12).map { profile[($0 - tonic + 12) % 12] }
+                scored.append((
+                    correlation: pearsonCorrelation(values, rotated),
+                    pitchClass: tonic,
+                    isMinor: isMinor
+                ))
+            }
+        }
+        scored.sort { $0.correlation > $1.correlation }
+        guard let best = scored.first else { return .unknown }
+
+        // Margin over the best unrelated key: the relative major/minor
+        // shares the pitch collection, so it is expected to score close and
+        // must not count against confidence.
+        let relativeTonic =
+            best.isMinor
+            ? (best.pitchClass + 3) % 12
+            : (best.pitchClass + 9) % 12
+        let runnerUp = scored.dropFirst().first {
+            !($0.pitchClass == relativeTonic && $0.isMinor != best.isMinor)
+        }
+        let margin = best.correlation - (runnerUp?.correlation ?? 0)
+        let correlationTerm = min(max((best.correlation - 0.3) / 0.7, 0), 1)
+        let marginTerm = min(max(margin / 0.25, 0), 1)
+        let confidence = min(
+            max(0.65 * correlationTerm + 0.35 * marginTerm, 0),
+            1
+        )
+        guard confidence >= minimumConfidence else {
+            return AutoMixMusicalKey(
+                pitchClass: -1,
+                isMinor: false,
+                confidence: confidence
+            )
+        }
+        return AutoMixMusicalKey(
+            pitchClass: best.pitchClass,
+            isMinor: best.isMinor,
+            confidence: confidence
+        )
+    }
+
+    private static func pearsonCorrelation(
+        _ left: [Double],
+        _ right: [Double]
+    ) -> Double {
+        let count = Double(min(left.count, right.count))
+        guard count > 0 else { return 0 }
+        let leftMean = left.reduce(0, +) / count
+        let rightMean = right.reduce(0, +) / count
+        var numerator = 0.0
+        var leftVariance = 0.0
+        var rightVariance = 0.0
+        for index in 0..<Int(count) {
+            let leftDelta = left[index] - leftMean
+            let rightDelta = right[index] - rightMean
+            numerator += leftDelta * rightDelta
+            leftVariance += leftDelta * leftDelta
+            rightVariance += rightDelta * rightDelta
+        }
+        let denominator = sqrt(leftVariance * rightVariance)
+        guard denominator > 0 else { return 0 }
+        return numerator / denominator
+    }
+}
+
+/// Segment layout for region analysis. Pure and testable.
+nonisolated enum AutoMixAnalysisPlanner {
+    /// Overlap between consecutive 32-second model windows. The model sees
+    /// context past each segment's core zone, and the merge crossfades the
+    /// overlap, so beats and series no longer jump at segment boundaries.
+    static let segmentOverlap: TimeInterval = 4
+
+    /// Window start times covering [regionStart, regionEnd]. Windows are
+    /// spaced evenly from `regionStart` to `regionEnd - windowDuration`
+    /// with spacing at most `windowDuration - overlap`, so every interior
+    /// boundary gets at least `overlap` seconds of shared context and the
+    /// last window ends exactly at `regionEnd`. The window count is the
+    /// minimum satisfying the spacing, at most ~14% above non-overlapping
+    /// tiling (28 s step for a 32 s window).
+    static func segmentStarts(
+        regionStart: TimeInterval,
+        regionEnd: TimeInterval,
+        windowDuration: TimeInterval = BeatNetFeatureExtractor.windowDuration,
+        overlap: TimeInterval = segmentOverlap
+    ) -> [TimeInterval] {
+        guard regionEnd > regionStart, windowDuration > 0 else {
+            return [regionStart]
+        }
+        let finalStart = regionEnd - windowDuration
+        guard finalStart > regionStart else {
+            return [regionStart]
+        }
+        let maximumStep = max(windowDuration - overlap, 1)
+        let intervals = max(
+            Int(ceil((finalStart - regionStart) / maximumStep)),
+            1
+        )
+        let step = (finalStart - regionStart) / Double(intervals)
+        return (0...intervals).map {
+            regionStart + Double($0) * step
+        }
+    }
+}
+
 nonisolated struct AutoMixSpectralProfile: Sendable {
     let low: Float
     let mid: Float
@@ -34,6 +228,22 @@ nonisolated struct AutoMixTrackAnalysis: Sendable {
     let featureStatistics: BeatNetFeatureStatistics
     let finalAllZeroSegmentCount: Int
     let analyzedSegmentCount: Int
+    /// Detected key for the analyzed region; `.unknown` when confidence was
+    /// too low to name one.
+    var musicalKey: AutoMixMusicalKey = .unknown
+    /// 12-bin chroma profile (0 = C) behind `musicalKey`, normalized to sum
+    /// to 1; empty when unavailable.
+    var chromaProfile: [Float] = []
+    /// Per-frame vocal-activity proxy in 0...1 at 50 fps, aligned with the
+    /// other series; empty when unavailable.
+    var vocalActivity: [Float] = []
+    /// Index into `beats` of the first downbeat, anchoring phrase phase to
+    /// the downbeat grid; -1 when no downbeat was found.
+    var phraseAnchorBeatIndex: Int = -1
+    /// Region this analysis covers; `regionStart`/`analyzedDuration` give
+    /// its absolute extent. Series and beats only cover that extent.
+    var analyzedRegion: AutoMixAnalysisRegion = .fullTrack
+    var analyzedDuration: TimeInterval = 0
 
     func energy(at absoluteTime: TimeInterval) -> Float {
         value(
@@ -97,6 +307,15 @@ nonisolated struct AutoMixTrackAnalysis: Sendable {
     ) -> Float {
         value(
             in: modelDownbeatActivations,
+            at: absoluteTime
+        )
+    }
+
+    func vocalActivity(
+        at absoluteTime: TimeInterval
+    ) -> Float {
+        value(
+            in: vocalActivity,
             at: absoluteTime
         )
     }
@@ -222,24 +441,27 @@ nonisolated enum AutoMixAnalysisError: LocalizedError {
 }
 
 actor AutoMixAudioAnalyzer {
-    private enum Region: Hashable {
-        case head
-        case tail(durationMilliseconds: Int)
-        case window(startMilliseconds: Int)
+    /// One 32-second model window, identified by its absolute start.
+    private struct SegmentKey: Hashable {
+        let songID: Int
+        let startMilliseconds: Int
     }
 
-    private struct CacheKey: Hashable {
+    private struct RegionKey: Hashable {
         let songID: Int
-        let region: Region
+        let region: AutoMixAnalysisRegion
     }
 
     private static let maximumCachedFullTracks = 24
+    private static let maximumCachedRegions = 32
     private static let maximumCachedSegments = 64
 
-    private var cachedAnalyses: [CacheKey: AutoMixTrackAnalysis] = [:]
-    private var cachedAnalysisOrder: [CacheKey] = []
+    private var cachedAnalyses: [SegmentKey: AutoMixTrackAnalysis] = [:]
+    private var cachedAnalysisOrder: [SegmentKey] = []
     private var cachedFullTrackAnalyses: [Int: AutoMixTrackAnalysis] = [:]
     private var cachedFullTrackOrder: [Int] = []
+    private var cachedRegionAnalyses: [RegionKey: AutoMixTrackAnalysis] = [:]
+    private var cachedRegionOrder: [RegionKey] = []
     private var stagedSourceURLs: [Int: URL] = [:]
     private var stagedSourceOrder: [Int] = []
     private var model: MLModel?
@@ -273,12 +495,21 @@ actor AutoMixAudioAnalyzer {
         )
     }
 
+    /// Regions default to `.fullTrack` (historical behaviour); the
+    /// coordinator may pass `.tail60` for the outgoing track and `.head60`
+    /// for the incoming one to cut analysis cost.
     func analyzePair(
         outgoing: AutoMixAnalysisRequest,
-        incoming: AutoMixAnalysisRequest
+        incoming: AutoMixAnalysisRequest,
+        outgoingRegion: AutoMixAnalysisRegion = .fullTrack,
+        incomingRegion: AutoMixAnalysisRegion = .fullTrack
     ) async throws -> AutoMixPairAnalysis {
-        let outgoingTask = Task { try await self.analyzeFullTrack(outgoing) }
-        let incomingTask = Task { try await self.analyzeFullTrack(incoming) }
+        let outgoingTask = Task {
+            try await self.analyze(outgoing, region: outgoingRegion)
+        }
+        let incomingTask = Task {
+            try await self.analyze(incoming, region: incomingRegion)
+        }
         return try await withTaskCancellationHandler {
             do {
                 return AutoMixPairAnalysis(
@@ -299,10 +530,28 @@ actor AutoMixAudioAnalyzer {
     func analyzeFullTrack(
         _ request: AutoMixAnalysisRequest
     ) async throws -> AutoMixTrackAnalysis {
+        try await analyze(request, region: .fullTrack)
+    }
+
+    /// Analyzes one region of a track. The result keeps the full-track
+    /// field layout; `regionStart`/`analyzedDuration`/`analyzedRegion`
+    /// describe the covered extent and beats/series only span it.
+    func analyze(
+        _ request: AutoMixAnalysisRequest,
+        region: AutoMixAnalysisRegion
+    ) async throws -> AutoMixTrackAnalysis {
         let duration = max(request.duration, 0)
-        if let cached = cachedFullTrackAnalyses[request.songID] {
+        if region == .fullTrack,
+           let cached = cachedFullTrackAnalyses[request.songID] {
             cachedFullTrackOrder.removeAll { $0 == request.songID }
             cachedFullTrackOrder.append(request.songID)
+            return cached
+        }
+        let regionKey = RegionKey(songID: request.songID, region: region)
+        if region != .fullTrack,
+           let cached = cachedRegionAnalyses[regionKey] {
+            cachedRegionOrder.removeAll { $0 == regionKey }
+            cachedRegionOrder.append(regionKey)
             return cached
         }
 
@@ -313,56 +562,51 @@ actor AutoMixAudioAnalyzer {
             try Task.checkCancellation()
         }
 
-        let windowDuration =
-            BeatNetFeatureExtractor.windowDuration
-        let segmentCount = max(
-            Int(
-                ceil(
-                    max(duration, 0.1)
-                        / windowDuration
-                )
-            ),
-            1
+        let bounds = region.bounds(duration: duration)
+        let starts = AutoMixAnalysisPlanner.segmentStarts(
+            regionStart: bounds.start,
+            regionEnd: bounds.end
         )
         var segments: [AutoMixTrackAnalysis] = []
-        segments.reserveCapacity(segmentCount)
-
-        for segmentIndex in 0..<segmentCount {
+        segments.reserveCapacity(starts.count)
+        for startTime in starts {
             try Task.checkCancellation()
-            let startTime =
-                Double(segmentIndex)
-                    * windowDuration
-            let region: Region =
-                segmentIndex == 0
-                ? .head
-                : .window(
-                    startMilliseconds: Int(
-                        (startTime * 1_000)
-                            .rounded()
-                    )
-                )
             segments.append(
-                try await analyze(
+                try await analyzeSegment(
                     request,
-                    region: region
+                    startTime: startTime
                 )
             )
         }
 
-        let analysis = mergeFullTrackSegments(
+        let analysis = mergeSegments(
             segments,
-            duration: duration
+            regionStart: bounds.start,
+            regionEnd: bounds.end,
+            region: region
         )
-        cachedFullTrackAnalyses[request.songID] = analysis
-        cachedFullTrackOrder.removeAll { $0 == request.songID }
-        cachedFullTrackOrder.append(request.songID)
-        while cachedFullTrackOrder.count > Self.maximumCachedFullTracks {
-            let evicted = cachedFullTrackOrder.removeFirst()
-            cachedFullTrackAnalyses.removeValue(forKey: evicted)
+        if region == .fullTrack {
+            cachedFullTrackAnalyses[request.songID] = analysis
+            cachedFullTrackOrder.removeAll { $0 == request.songID }
+            cachedFullTrackOrder.append(request.songID)
+            while cachedFullTrackOrder.count > Self.maximumCachedFullTracks {
+                let evicted = cachedFullTrackOrder.removeFirst()
+                cachedFullTrackAnalyses.removeValue(forKey: evicted)
+            }
+            // Per-segment results are already folded into the analysis.
+            cachedAnalyses = cachedAnalyses.filter {
+                $0.key.songID != request.songID
+            }
+            cachedAnalysisOrder.removeAll { $0.songID == request.songID }
+        } else {
+            cachedRegionAnalyses[regionKey] = analysis
+            cachedRegionOrder.removeAll { $0 == regionKey }
+            cachedRegionOrder.append(regionKey)
+            while cachedRegionOrder.count > Self.maximumCachedRegions {
+                let evicted = cachedRegionOrder.removeFirst()
+                cachedRegionAnalyses.removeValue(forKey: evicted)
+            }
         }
-        // Per-segment results are already folded into the full-track analysis.
-        cachedAnalyses = cachedAnalyses.filter { $0.key.songID != request.songID }
-        cachedAnalysisOrder.removeAll { $0.songID == request.songID }
         return analysis
     }
 
@@ -371,6 +615,8 @@ actor AutoMixAudioAnalyzer {
         cachedAnalysisOrder.removeAll()
         cachedFullTrackAnalyses.removeAll()
         cachedFullTrackOrder.removeAll()
+        cachedRegionAnalyses.removeAll()
+        cachedRegionOrder.removeAll()
         stagedSourceURLs.removeAll()
         stagedSourceOrder.removeAll()
         try? FileManager.default.removeItem(
@@ -382,40 +628,26 @@ actor AutoMixAudioAnalyzer {
         )
     }
 
-    private func analyze(
+    private func analyzeSegment(
         _ request: AutoMixAnalysisRequest,
-        region: Region
+        startTime: TimeInterval
     ) async throws -> AutoMixTrackAnalysis {
-        let cacheKey = CacheKey(
+        let cacheKey = SegmentKey(
             songID: request.songID,
-            region: region
+            startMilliseconds: Int((startTime * 1_000).rounded())
         )
         if let cached = cachedAnalyses[cacheKey] {
             return cached
         }
 
-        let regionStart: TimeInterval
-        switch region {
-        case .head:
-            regionStart = 0
-        case .tail:
-            regionStart = max(
-                request.duration
-                    - BeatNetFeatureExtractor.windowDuration,
-                0
-            )
-        case .window(let startMilliseconds):
-            regionStart =
-                TimeInterval(startMilliseconds)
-                    / 1_000
-        }
+        let decodedDuration = min(
+            BeatNetFeatureExtractor.windowDuration,
+            max(request.duration - startTime, 0)
+        )
         let samples = try await decodeSamples(
             for: request,
-            startTime: regionStart,
-            duration: min(
-                BeatNetFeatureExtractor.windowDuration,
-                max(request.duration - regionStart, 0)
-            )
+            startTime: startTime,
+            duration: decodedDuration
         )
         try Task.checkCancellation()
         let features = try loadFeatureExtractor().extract(from: samples)
@@ -433,6 +665,10 @@ actor AutoMixAudioAnalyzer {
                 features.highFrequencyRatios,
             spectralNovelty:
                 features.spectralNovelty,
+            chromaProfile:
+                features.chromaProfile,
+            vocalActivity:
+                features.vocalActivity,
             featureStatistics:
                 BeatNetFeatureStatistics(
                     values: features.values
@@ -442,7 +678,8 @@ actor AutoMixAudioAnalyzer {
                     ? 1
                     : 0,
             analyzedSegmentCount: 1,
-            regionStart: regionStart
+            regionStart: startTime,
+            analyzedDuration: decodedDuration
         )
         cachedAnalyses[cacheKey] = analysis
         cachedAnalysisOrder.removeAll { $0 == cacheKey }
@@ -454,194 +691,387 @@ actor AutoMixAudioAnalyzer {
         return analysis
     }
 
-    private func mergeFullTrackSegments(
+    /// Folds overlapping segment analyses into one region analysis.
+    ///
+    /// Series are crossfaded across each overlap (trapezoidal weights:
+    /// ramp in over the overlap with the previous segment, ramp out over
+    /// the overlap with the next), so values no longer jump where segments
+    /// meet. Beats/downbeats are accepted from each segment's core zone —
+    /// the region is partitioned at overlap midpoints, where both
+    /// neighbouring windows had context — widened by the dedupe tolerance,
+    /// then clustered so the same beat reported by two segments merges into
+    /// one confidence-weighted time. Downbeats snap onto the merged beat
+    /// grid. Chroma is merged weighted by core duration and loudness, then
+    /// the key is re-detected on the merged profile.
+    private func mergeSegments(
         _ segments: [AutoMixTrackAnalysis],
-        duration: TimeInterval
+        regionStart: TimeInterval,
+        regionEnd: TimeInterval,
+        region: AutoMixAnalysisRegion
     ) -> AutoMixTrackAnalysis {
         let framesPerSecond = 50.0
+        let windowDuration = BeatNetFeatureExtractor.windowDuration
+        let regionDuration = max(regionEnd - regionStart, 0)
         let frameCount = max(
-            Int(
-                ceil(
-                    max(duration, 0.02)
-                        * framesPerSecond
-                )
-            ),
+            Int(ceil(max(regionDuration, 0.02) * framesPerSecond)),
             1
         )
-        var energy = Array(
-            repeating: Float.zero,
-            count: frameCount
-        )
-        var loudnessDecibels = Array(
-            repeating: Float(-120),
-            count: frameCount
-        )
-        var lowFrequencyRatios = energy
-        var midFrequencyRatios = energy
-        var highFrequencyRatios = energy
-        var spectralNovelty = energy
-        var modelBeatActivations = energy
-        var modelDownbeatActivations = energy
-        var beats: [TimeInterval] = []
-        var downbeats: [TimeInterval] = []
+        let sorted = segments.sorted { $0.regionStart < $1.regionStart }
+
+        // Core-zone partition at overlap midpoints.
+        var coreStarts: [TimeInterval] = []
+        var coreEnds: [TimeInterval] = []
+        for index in sorted.indices {
+            let segment = sorted[index]
+            let segmentEnd = min(
+                segment.regionStart + windowDuration,
+                regionEnd
+            )
+            if index == 0 {
+                coreStarts.append(regionStart)
+            } else {
+                let previousEnd = min(
+                    sorted[index - 1].regionStart + windowDuration,
+                    regionEnd
+                )
+                coreStarts.append(
+                    (previousEnd + segment.regionStart) / 2
+                )
+            }
+            if index == sorted.count - 1 {
+                coreEnds.append(regionEnd)
+            } else {
+                coreEnds.append(
+                    (segmentEnd + sorted[index + 1].regionStart) / 2
+                )
+            }
+        }
+
+        var weightSums = [Float](repeating: 0, count: frameCount)
+        var energy = weightSums
+        var loudnessDecibels = weightSums
+        var lowFrequencyRatios = weightSums
+        var midFrequencyRatios = weightSums
+        var highFrequencyRatios = weightSums
+        var spectralNovelty = weightSums
+        var modelBeatActivations = weightSums
+        var modelDownbeatActivations = weightSums
+        var vocalActivity = weightSums
+
+        var weightedBeats: [(time: TimeInterval, weight: Double)] = []
+        var weightedDownbeats: [(time: TimeInterval, weight: Double)] = []
         var bpmWeightedSum = 0.0
         var bpmWeight = 0.0
         var confidenceWeightedSum = 0.0
         var confidenceWeight = 0.0
+        var mergedChroma = [Double](repeating: 0, count: 12)
+        let dedupeTolerance: TimeInterval = 0.09
 
-        for segment in segments {
+        for (index, segment) in sorted.enumerated() {
+            let segmentStart = segment.regionStart
+            let segmentEnd = min(segmentStart + windowDuration, regionEnd)
             let startFrame = Int(
-                (
-                    segment.regionStart
-                        * framesPerSecond
-                ).rounded()
+                ((segmentStart - regionStart) * framesPerSecond).rounded()
             )
-            copy(
-                segment.normalizedEnergy,
-                into: &energy,
-                at: startFrame
-            )
-            copy(
-                segment.loudnessDecibels,
-                into: &loudnessDecibels,
-                at: startFrame
-            )
-            copy(
-                segment.lowFrequencyRatios,
-                into: &lowFrequencyRatios,
-                at: startFrame
-            )
-            copy(
-                segment.midFrequencyRatios,
-                into: &midFrequencyRatios,
-                at: startFrame
-            )
-            copy(
-                segment.highFrequencyRatios,
-                into: &highFrequencyRatios,
-                at: startFrame
-            )
-            copy(
-                segment.spectralNovelty,
-                into: &spectralNovelty,
-                at: startFrame
-            )
-            copy(
-                segment.modelBeatActivations,
-                into: &modelBeatActivations,
-                at: startFrame
-            )
-            copy(
-                segment.modelDownbeatActivations,
-                into: &modelDownbeatActivations,
-                at: startFrame
-            )
-            let segmentEnd = min(
-                segment.regionStart
-                    + BeatNetFeatureExtractor
-                        .windowDuration,
-                duration
-            )
-            beats.append(
-                contentsOf:
-                    segment.beats.filter {
-                        $0 >= segment.regionStart
-                            && $0 < segmentEnd
-                    }
-            )
-            downbeats.append(
-                contentsOf:
-                    segment.downbeats.filter {
-                        $0 >= segment.regionStart
-                            && $0 < segmentEnd
-                    }
+            // Ramp widths are the actual overlaps with each neighbour.
+            let rampIn: TimeInterval =
+                index == 0
+                ? 0
+                : max(
+                    min(
+                        sorted[index - 1].regionStart + windowDuration,
+                        regionEnd
+                    ) - segmentStart,
+                    0.02
+                )
+            let rampOut: TimeInterval =
+                index == sorted.count - 1
+                ? 0
+                : max(
+                    segmentEnd - sorted[index + 1].regionStart,
+                    0.02
+                )
+            accumulate(
+                segment,
+                startFrame: startFrame,
+                segmentStart: segmentStart,
+                segmentEnd: segmentEnd,
+                regionStart: regionStart,
+                rampIn: rampIn,
+                rampOut: rampOut,
+                framesPerSecond: framesPerSecond,
+                weightSums: &weightSums,
+                energy: &energy,
+                loudnessDecibels: &loudnessDecibels,
+                lowFrequencyRatios: &lowFrequencyRatios,
+                midFrequencyRatios: &midFrequencyRatios,
+                highFrequencyRatios: &highFrequencyRatios,
+                spectralNovelty: &spectralNovelty,
+                modelBeatActivations: &modelBeatActivations,
+                modelDownbeatActivations: &modelDownbeatActivations,
+                vocalActivity: &vocalActivity
             )
 
-            let coveredDuration = max(
-                segmentEnd - segment.regionStart,
-                0
-            )
-            let confidence =
-                min(max(segment.confidence, 0), 1)
+            let coreStart = coreStarts[index]
+            let coreEnd = coreEnds[index]
+            let coreDuration = max(coreEnd - coreStart, 0)
+            let confidence = min(max(segment.confidence, 0), 1)
+            let beatWeight = 0.25 + confidence
+            let acceptStart = max(coreStart - dedupeTolerance, regionStart)
+            let acceptEnd = min(coreEnd + dedupeTolerance, regionEnd)
+            for beat in segment.beats
+            where beat >= acceptStart && beat <= acceptEnd {
+                weightedBeats.append((beat, beatWeight))
+            }
+            for downbeat in segment.downbeats
+            where downbeat >= acceptStart && downbeat <= acceptEnd {
+                weightedDownbeats.append((downbeat, beatWeight))
+            }
+
             let localBPMWeight =
-                coveredDuration
-                    * (0.25 + confidence * 0.75)
-            bpmWeightedSum +=
-                segment.bpm * localBPMWeight
+                coreDuration * (0.25 + confidence * 0.75)
+            bpmWeightedSum += segment.bpm * localBPMWeight
             bpmWeight += localBPMWeight
-            confidenceWeightedSum +=
-                confidence * coveredDuration
-            confidenceWeight += coveredDuration
+            confidenceWeightedSum += confidence * coreDuration
+            confidenceWeight += coreDuration
+
+            if segment.chromaProfile.count == 12 {
+                // Weight by how much pitched, loud material the segment's
+                // core contributed; loudness is averaged in linear domain.
+                let coreFrames = segment.loudnessDecibels.indices.filter {
+                    let time =
+                        segmentStart
+                        + Double($0) / framesPerSecond
+                    return time >= coreStart && time < coreEnd
+                }
+                let meanLinearLoudness =
+                    coreFrames.isEmpty
+                    ? 0
+                    : coreFrames.reduce(0.0) {
+                        $0
+                            + pow(
+                                10,
+                                Double(segment.loudnessDecibels[$1]) / 20
+                            )
+                    } / Double(coreFrames.count)
+                let chromaWeight =
+                    coreDuration * (0.01 + meanLinearLoudness)
+                for pitchClass in 0..<12 {
+                    mergedChroma[pitchClass] +=
+                        Double(segment.chromaProfile[pitchClass])
+                        * chromaWeight
+                }
+            }
         }
+
+        func normalizedSeries(
+            _ accumulated: [Float],
+            fallback: Float = 0
+        ) -> [Float] {
+            accumulated.indices.map { frame in
+                weightSums[frame] > 0
+                    ? accumulated[frame] / weightSums[frame]
+                    : fallback
+            }
+        }
+
+        let beats = Self.deduplicatedTimes(
+            weightedBeats,
+            tolerance: dedupeTolerance
+        )
+        var downbeats = Self.deduplicatedTimes(
+            weightedDownbeats,
+            tolerance: dedupeTolerance
+        )
+        // Snap downbeats onto the merged beat grid so phrase phase and
+        // beat candidates agree exactly.
+        downbeats = downbeats.map { downbeat in
+            beats.min {
+                abs($0 - downbeat) < abs($1 - downbeat)
+            }.flatMap { nearest in
+                abs(nearest - downbeat) <= dedupeTolerance
+                    ? nearest
+                    : nil
+            } ?? downbeat
+        }
+        downbeats = Self.deduplicatedTimes(
+            downbeats.map { (time: $0, weight: 1) },
+            tolerance: dedupeTolerance
+        )
+        let phraseAnchorBeatIndex =
+            downbeats.first.flatMap { firstDownbeat in
+                beats.indices.min {
+                    abs(beats[$0] - firstDownbeat)
+                        < abs(beats[$1] - firstDownbeat)
+                }.flatMap { index in
+                    abs(beats[index] - firstDownbeat) <= dedupeTolerance
+                        ? index
+                        : nil
+                }
+            } ?? -1
+
+        let chromaTotal = mergedChroma.reduce(0, +)
+        let chromaProfile: [Float] =
+            chromaTotal > 0
+            ? mergedChroma.map { Float($0 / chromaTotal) }
+            : []
 
         return AutoMixTrackAnalysis(
             bpm:
                 bpmWeight > 0
                 ? bpmWeightedSum / bpmWeight
-                : segments.first?.bpm ?? 120,
+                : sorted.first?.bpm ?? 120,
             confidence:
                 confidenceWeight > 0
-                ? confidenceWeightedSum
-                    / confidenceWeight
-                : segments.first?.confidence ?? 0,
-            beats: beats.sorted(),
-            downbeats: downbeats.sorted(),
-            regionStart: 0,
-            normalizedEnergy: energy,
+                ? confidenceWeightedSum / confidenceWeight
+                : sorted.first?.confidence ?? 0,
+            beats: beats,
+            downbeats: downbeats,
+            regionStart: regionStart,
+            normalizedEnergy: normalizedSeries(energy),
             loudnessDecibels:
-                loudnessDecibels,
+                normalizedSeries(loudnessDecibels, fallback: -120),
             lowFrequencyRatios:
-                lowFrequencyRatios,
+                normalizedSeries(lowFrequencyRatios),
             midFrequencyRatios:
-                midFrequencyRatios,
+                normalizedSeries(midFrequencyRatios),
             highFrequencyRatios:
-                highFrequencyRatios,
+                normalizedSeries(highFrequencyRatios),
             spectralNovelty:
-                spectralNovelty,
+                normalizedSeries(spectralNovelty),
             modelBeatActivations:
-                modelBeatActivations,
+                normalizedSeries(modelBeatActivations),
             modelDownbeatActivations:
-                modelDownbeatActivations,
+                normalizedSeries(modelDownbeatActivations),
             featureStatistics:
                 BeatNetFeatureStatistics(
-                    merging:
-                        segments.map(
-                            \.featureStatistics
-                        )
+                    merging: sorted.map(\.featureStatistics)
                 ),
             finalAllZeroSegmentCount:
-                segments.reduce(0) {
-                    $0
-                        + $1
-                            .finalAllZeroSegmentCount
+                sorted.reduce(0) {
+                    $0 + $1.finalAllZeroSegmentCount
                 },
             analyzedSegmentCount:
-                segments.reduce(0) {
+                sorted.reduce(0) {
                     $0 + $1.analyzedSegmentCount
-                }
+                },
+            musicalKey:
+                AutoMixKeyDetector.detect(chroma: chromaProfile),
+            chromaProfile: chromaProfile,
+            vocalActivity: normalizedSeries(vocalActivity),
+            phraseAnchorBeatIndex: phraseAnchorBeatIndex,
+            analyzedRegion: region,
+            analyzedDuration: regionDuration
         )
     }
 
-    private func copy(
-        _ source: [Float],
-        into destination: inout [Float],
-        at startIndex: Int
+    /// Adds one segment's series into the weighted accumulators.
+    private func accumulate(
+        _ segment: AutoMixTrackAnalysis,
+        startFrame: Int,
+        segmentStart: TimeInterval,
+        segmentEnd: TimeInterval,
+        regionStart: TimeInterval,
+        rampIn: TimeInterval,
+        rampOut: TimeInterval,
+        framesPerSecond: Double,
+        weightSums: inout [Float],
+        energy: inout [Float],
+        loudnessDecibels: inout [Float],
+        lowFrequencyRatios: inout [Float],
+        midFrequencyRatios: inout [Float],
+        highFrequencyRatios: inout [Float],
+        spectralNovelty: inout [Float],
+        modelBeatActivations: inout [Float],
+        modelDownbeatActivations: inout [Float],
+        vocalActivity: inout [Float]
     ) {
-        guard startIndex >= 0,
-              startIndex < destination.count else {
-            return
-        }
-        let count = min(
-            source.count,
-            destination.count - startIndex
+        let frameLimit = min(
+            segment.normalizedEnergy.count,
+            weightSums.count - startFrame
         )
-        guard count > 0 else {
-            return
+        guard frameLimit > 0 else { return }
+        for offset in 0..<frameLimit {
+            let frame = startFrame + offset
+            guard frame >= 0 else { continue }
+            let time = regionStart + Double(frame) / framesPerSecond
+            guard time <= segmentEnd else { break }
+            var weight = 1.0
+            if rampIn > 0 {
+                weight = min(weight, (time - segmentStart) / rampIn)
+            }
+            if rampOut > 0 {
+                weight = min(weight, (segmentEnd - time) / rampOut)
+            }
+            weight = min(max(weight, 0), 1)
+            guard weight > 0 else { continue }
+            let w = Float(weight)
+            weightSums[frame] += w
+            energy[frame] += w * segment.normalizedEnergy[offset]
+            loudnessDecibels[frame] +=
+                w * value(segment.loudnessDecibels, at: offset, fallback: -120)
+            lowFrequencyRatios[frame] +=
+                w * value(segment.lowFrequencyRatios, at: offset)
+            midFrequencyRatios[frame] +=
+                w * value(segment.midFrequencyRatios, at: offset)
+            highFrequencyRatios[frame] +=
+                w * value(segment.highFrequencyRatios, at: offset)
+            spectralNovelty[frame] +=
+                w * value(segment.spectralNovelty, at: offset)
+            modelBeatActivations[frame] +=
+                w * value(segment.modelBeatActivations, at: offset)
+            modelDownbeatActivations[frame] +=
+                w * value(segment.modelDownbeatActivations, at: offset)
+            vocalActivity[frame] +=
+                w * value(segment.vocalActivity, at: offset)
         }
-        destination.replaceSubrange(
-            startIndex..<(startIndex + count),
-            with: source.prefix(count)
-        )
+    }
+
+    private func value(
+        _ values: [Float],
+        at index: Int,
+        fallback: Float = 0
+    ) -> Float {
+        values.indices.contains(index) ? values[index] : fallback
+    }
+
+    /// Clusters times reported by overlapping segments: entries within
+    /// `tolerance` of a cluster's first entry merge into one
+    /// weight-averaged time. Distinct beats are at least ~0.24 s apart at
+    /// the fastest tracked tempo, so 0.09 s cannot merge two real beats.
+    /// Pure and testable.
+    nonisolated static func deduplicatedTimes(
+        _ weightedTimes: [(time: TimeInterval, weight: Double)],
+        tolerance: TimeInterval
+    ) -> [TimeInterval] {
+        let sorted = weightedTimes
+            .filter { $0.time.isFinite && $0.weight > 0 }
+            .sorted { $0.time < $1.time }
+        var result: [TimeInterval] = []
+        var clusterFirst: TimeInterval?
+        var clusterWeightedSum = 0.0
+        var clusterWeight = 0.0
+        func flush() {
+            if clusterWeight > 0 {
+                result.append(clusterWeightedSum / clusterWeight)
+            }
+            clusterFirst = nil
+            clusterWeightedSum = 0
+            clusterWeight = 0
+        }
+        for entry in sorted {
+            if let first = clusterFirst,
+               entry.time - first > tolerance {
+                flush()
+            }
+            if clusterFirst == nil {
+                clusterFirst = entry.time
+            }
+            clusterWeightedSum += entry.time * entry.weight
+            clusterWeight += entry.weight
+        }
+        flush()
+        return result
     }
 
     /// The compiled BeatNet model. The macOS packaging script embeds SwiftPM
@@ -1032,7 +1462,7 @@ actor AutoMixAudioAnalyzer {
     }
 }
 
-nonisolated private enum BeatNetTemporalDecoder {
+nonisolated enum BeatNetTemporalDecoder {
     private static let framesPerSecond = 50.0
 
     static func decode(
@@ -1043,15 +1473,22 @@ nonisolated private enum BeatNetTemporalDecoder {
         midFrequencyRatios: [Float],
         highFrequencyRatios: [Float],
         spectralNovelty: [Float],
+        chromaProfile: [Float] = [],
+        vocalActivity: [Float] = [],
         featureStatistics: BeatNetFeatureStatistics,
         finalAllZeroSegmentCount: Int,
         analyzedSegmentCount: Int,
-        regionStart: TimeInterval
+        regionStart: TimeInterval,
+        analyzedDuration: TimeInterval = BeatNetFeatureExtractor.windowDuration
     ) -> AutoMixTrackAnalysis {
         let beatActivations = activations.map(\.beat)
         let downbeatActivations = activations.map(\.downbeat)
         let lagRange = 12...55
-        let correlationScores = lagRange.map { lag in
+        // One extra lag on each side so the winning peak can be
+        // interpolated even at the range edges.
+        let scoredLagRange =
+            (lagRange.lowerBound - 1)...(lagRange.upperBound + 1)
+        let correlationScores = scoredLagRange.map { lag in
             autocorrelation(
                 values: beatActivations,
                 lag: lag
@@ -1059,25 +1496,46 @@ nonisolated private enum BeatNetTemporalDecoder {
         }
         var bestLag = lagRange.lowerBound
         var bestScore: Float = -.infinity
-        for (offset, score) in correlationScores.enumerated()
-        where score > bestScore {
-            bestScore = score
-            bestLag = lagRange.lowerBound + offset
+        for lag in lagRange {
+            let score = score(
+                for: lag,
+                scores: correlationScores,
+                lagRange: scoredLagRange
+            )
+            if score > bestScore {
+                bestScore = score
+                bestLag = lag
+            }
         }
         bestLag = correctedLag(
             bestLag,
             scores: correlationScores,
-            lagRange: lagRange
+            lagRange: lagRange,
+            scoredLagRange: scoredLagRange
+        )
+        bestScore = score(
+            for: bestLag,
+            scores: correlationScores,
+            lagRange: scoredLagRange
         )
 
+        // Sub-lag period: parabolic interpolation of the autocorrelation
+        // peak removes the BPM quantization of integer lags (at 120 BPM one
+        // lag step is ~5 BPM) and, used as the beat-grid step, stops the
+        // grid drifting against the true period across the window.
+        let period = refinedPeriod(
+            lag: bestLag,
+            scores: correlationScores,
+            scoredLagRange: scoredLagRange
+        )
         let phase = strongestPhase(
             values: beatActivations,
-            period: bestLag
+            period: period
         )
         let beatFrames = refinedBeatFrames(
             values: beatActivations,
             phase: phase,
-            period: bestLag
+            period: period
         )
         let downbeatPhase = strongestDownbeatPhase(
             values: downbeatActivations,
@@ -1095,13 +1553,21 @@ nonisolated private enum BeatNetTemporalDecoder {
             correlationScore: bestScore
         )
         return AutoMixTrackAnalysis(
-            bpm: framesPerSecond * 60 / Double(bestLag),
+            bpm: framesPerSecond * 60 / period,
             confidence: confidence,
             beats: beatFrames.map {
-                regionStart + Double($0) / framesPerSecond
+                regionStart
+                    + refinedFramePosition(
+                        values: beatActivations,
+                        frame: $0
+                    ) / framesPerSecond
             },
             downbeats: downbeatFrames.map {
-                regionStart + Double($0) / framesPerSecond
+                regionStart
+                    + refinedFramePosition(
+                        values: beatActivations,
+                        frame: $0
+                    ) / framesPerSecond
             },
             regionStart: regionStart,
             normalizedEnergy: energy,
@@ -1124,8 +1590,70 @@ nonisolated private enum BeatNetTemporalDecoder {
             finalAllZeroSegmentCount:
                 finalAllZeroSegmentCount,
             analyzedSegmentCount:
-                analyzedSegmentCount
+                analyzedSegmentCount,
+            musicalKey:
+                AutoMixKeyDetector.detect(chroma: chromaProfile),
+            chromaProfile: chromaProfile,
+            vocalActivity: vocalActivity,
+            phraseAnchorBeatIndex:
+                downbeatFrames.isEmpty ? -1 : downbeatPhase,
+            analyzedDuration: analyzedDuration
         )
+    }
+
+    /// Parabolic peak offset in (-0.5, 0.5) from three samples around a
+    /// maximum. Returns 0 when the samples do not form a peak. Pure.
+    static func parabolicPeakOffset(
+        left: Double,
+        center: Double,
+        right: Double
+    ) -> Double {
+        let denominator = left - 2 * center + right
+        guard denominator < 0 else { return 0 }
+        let offset = 0.5 * (left - right) / denominator
+        return min(max(offset, -0.5), 0.5)
+    }
+
+    private static func refinedPeriod(
+        lag: Int,
+        scores: [Float],
+        scoredLagRange: ClosedRange<Int>
+    ) -> Double {
+        let offset = parabolicPeakOffset(
+            left: Double(score(
+                for: lag - 1,
+                scores: scores,
+                lagRange: scoredLagRange
+            )),
+            center: Double(score(
+                for: lag,
+                scores: scores,
+                lagRange: scoredLagRange
+            )),
+            right: Double(score(
+                for: lag + 1,
+                scores: scores,
+                lagRange: scoredLagRange
+            ))
+        )
+        return Double(lag) + offset
+    }
+
+    /// Sub-frame position of an activation peak, for beat times finer than
+    /// the 20 ms frame grid.
+    private static func refinedFramePosition(
+        values: [Float],
+        frame: Int
+    ) -> Double {
+        guard frame > 0, frame < values.count - 1 else {
+            return Double(frame)
+        }
+        return Double(frame)
+            + parabolicPeakOffset(
+                left: Double(values[frame - 1]),
+                center: Double(values[frame]),
+                right: Double(values[frame + 1])
+            )
     }
 
     private static func autocorrelation(
@@ -1153,7 +1681,8 @@ nonisolated private enum BeatNetTemporalDecoder {
     private static func correctedLag(
         _ lag: Int,
         scores: [Float],
-        lagRange: ClosedRange<Int>
+        lagRange: ClosedRange<Int>,
+        scoredLagRange: ClosedRange<Int>
     ) -> Int {
         let bpm = framesPerSecond * 60 / Double(lag)
         if bpm > 180 {
@@ -1162,11 +1691,11 @@ nonisolated private enum BeatNetTemporalDecoder {
                score(
                    for: slowerLag,
                    scores: scores,
-                   lagRange: lagRange
+                   lagRange: scoredLagRange
                ) >= score(
                    for: lag,
                    scores: scores,
-                   lagRange: lagRange
+                   lagRange: scoredLagRange
                ) * 0.86 {
                 return slowerLag
             }
@@ -1176,11 +1705,11 @@ nonisolated private enum BeatNetTemporalDecoder {
                score(
                    for: fasterLag,
                    scores: scores,
-                   lagRange: lagRange
+                   lagRange: scoredLagRange
                ) >= score(
                    for: lag,
                    scores: scores,
-                   lagRange: lagRange
+                   lagRange: scoredLagRange
                ) * 0.9 {
                 return fasterLag
             }
@@ -1193,21 +1722,29 @@ nonisolated private enum BeatNetTemporalDecoder {
         scores: [Float],
         lagRange: ClosedRange<Int>
     ) -> Float {
-        scores[lag - lagRange.lowerBound]
+        let index = lag - lagRange.lowerBound
+        guard scores.indices.contains(index) else { return 0 }
+        return scores[index]
     }
 
+    /// Best integer phase (0..<period) for a fractional-period grid,
+    /// scoring activations at the rounded grid positions.
     private static func strongestPhase(
         values: [Float],
-        period: Int
+        period: Double
     ) -> Int {
         var bestPhase = 0
         var bestScore: Float = -.infinity
-        for phase in 0..<period {
+        for phase in 0..<max(Int(period.rounded()), 1) {
             var score: Float = 0
-            var frame = phase
-            while frame < values.count {
+            var position = Double(phase)
+            while position < Double(values.count) {
+                let frame = min(
+                    Int(position.rounded()),
+                    values.count - 1
+                )
                 score += values[frame]
-                frame += period
+                position += period
             }
             if score > bestScore {
                 bestScore = score
@@ -1220,49 +1757,68 @@ nonisolated private enum BeatNetTemporalDecoder {
     private static func refinedBeatFrames(
         values: [Float],
         phase: Int,
-        period: Int
+        period: Double
     ) -> [Int] {
         var frames: [Int] = []
-        var nominalFrame = phase
-        while nominalFrame < values.count {
+        var nominalPosition = Double(phase)
+        while nominalPosition < Double(values.count) {
+            let nominalFrame = Int(nominalPosition.rounded())
             let lowerBound = max(nominalFrame - 2, 0)
             let upperBound = min(
                 nominalFrame + 2,
                 values.count - 1
             )
-            let range = lowerBound...upperBound
-            if let frame = range.max(
-                by: { values[$0] < values[$1] }
-            ), frames.last != frame {
+            if lowerBound <= upperBound,
+               let frame = (lowerBound...upperBound).max(
+                   by: { values[$0] < values[$1] }
+               ),
+               frames.last != frame {
                 frames.append(frame)
             }
-            nominalFrame += period
+            nominalPosition += period
         }
         return frames
     }
 
+    /// Which beat of the 4-beat bar is the downbeat, by mean downbeat
+    /// activation (mean, not sum, so a phase with one extra beat at the
+    /// window edge is not favoured). This anchors phrase phase: beat index
+    /// `downbeatPhase` is bar 1 beat 1.
     private static func strongestDownbeatPhase(
         values: [Float],
         beatFrames: [Int]
     ) -> Int {
         guard !beatFrames.isEmpty else { return 0 }
         return (0..<4).max { left, right in
-            let leftScore = stride(
-                from: left,
-                to: beatFrames.count,
-                by: 4
-            ).reduce(Float.zero) {
-                $0 + values[beatFrames[$1]]
-            }
-            let rightScore = stride(
-                from: right,
-                to: beatFrames.count,
-                by: 4
-            ).reduce(Float.zero) {
-                $0 + values[beatFrames[$1]]
-            }
-            return leftScore < rightScore
+            meanDownbeatActivation(
+                values: values,
+                beatFrames: beatFrames,
+                phase: left
+            ) < meanDownbeatActivation(
+                values: values,
+                beatFrames: beatFrames,
+                phase: right
+            )
         } ?? 0
+    }
+
+    private static func meanDownbeatActivation(
+        values: [Float],
+        beatFrames: [Int],
+        phase: Int
+    ) -> Float {
+        let indices = stride(
+            from: phase,
+            to: beatFrames.count,
+            by: 4
+        )
+        var sum: Float = 0
+        var count = 0
+        for index in indices {
+            sum += values[beatFrames[index]]
+            count += 1
+        }
+        return count > 0 ? sum / Float(count) : 0
     }
 
     private static func confidence(

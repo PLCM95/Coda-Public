@@ -117,15 +117,17 @@ final class AutoMixPreferences: ObservableObject {
     static let shared = AutoMixPreferences()
 
     static let defaultMode: AutoMixMode = .smart
-    static let defaultTransitionBars: AutoMixTransitionBars = .eight
-    static let defaultTailCutBars: AutoMixTailCutBars = .four
+    // Defaults only apply to fresh installs and `reset()`; values already
+    // stored in UserDefaults are read back unchanged in `init`.
+    static let defaultTransitionBars: AutoMixTransitionBars = .four
+    static let defaultTailCutBars: AutoMixTailCutBars = .two
     static let defaultFixedDuration = 8.0
     static let fixedDurationRange = 3.0...20.0
     static let defaultPreloadLeadTime = 90.0
     static let preloadLeadTimeRange = 30.0...180.0
     static let defaultFadeCurve: AutoMixFadeCurve = .equalPower
     static let defaultTempoMatchingEnabled = true
-    static let defaultMaximumTempoAdjustmentPercent = 5.0
+    static let defaultMaximumTempoAdjustmentPercent = 8.0
     static let maximumTempoAdjustmentPercentRange = 1.0...8.0
     static let defaultSkipsQuietOpening = true
     static let defaultMinimumAnalysisConfidence = 0.42
