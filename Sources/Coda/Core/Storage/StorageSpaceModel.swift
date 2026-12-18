@@ -1,4 +1,7 @@
 import Foundation
+#if os(iOS)
+import WebKit
+#endif
 
 @MainActor
 final class StorageSpaceModel: ObservableObject {
@@ -19,7 +22,8 @@ final class StorageSpaceModel: ObservableObject {
             roots: CodaPaths.storageRoots + [images.directory, Bundle.main.bundleURL] + musicCaches,
             imageDirectory: images.directory, musicCacheDirectories: musicCaches,
             downloadDirectory: audio.directory.appendingPathComponent("downloads"),
-            volumeURL: CodaPaths.applicationSupport, appDataLocations: Self.appDataLocations)
+            volumeURL: CodaPaths.applicationSupport,
+            documentsDirectory: Self.documentsDirectory, appDataLocations: Self.appDataLocations)
     }
 
     /// The song cache the player on this platform actually writes to.
@@ -37,12 +41,30 @@ final class StorageSpaceModel: ObservableObject {
         }
         #if os(iOS)
         let temporary = [AppDataLocation(kind: .temporary, url: FileManager.default.temporaryDirectory)]
+        let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        // Same kind, one row: interface responses, the AMLL lyrics index
+        // and web-view data are all network cache. WebKit is counted here
+        // but cleared through its own API (cache types only, login data
+        // stays), never by deleting the folder; see clear.
+        let webCache = [AppDataLocation(kind: .networkCache, url: caches.appendingPathComponent("AMLL", isDirectory: true)),
+                        AppDataLocation(kind: .networkCache, url: library.appendingPathComponent("WebKit", isDirectory: true))]
+        // Small non-deletable files merged into the 设置与其他 row:
+        // preferences and launch snapshots are system-written, the rest
+        // is the playback queue and subscription records. Registering
+        // them states the intent; the row still gets no clear button.
+        let smallFiles = [AppDataLocation(kind: .other, url: library.appendingPathComponent("Preferences", isDirectory: true)),
+                          AppDataLocation(kind: .other, url: library.appendingPathComponent("SplashBoard", isDirectory: true))]
+            + at(.other, support, "player-state.json", "github-subscriptions.json")
         #else
         let temporary: [AppDataLocation] = []
+        let webCache: [AppDataLocation] = []
+        let smallFiles: [AppDataLocation] = []
         #endif
         return temporary
             + at(.library, support, "playlists", "platform-catalog.json")
             + at(.networkCache, network, "Cache.db", "Cache.db-shm", "Cache.db-wal", "fsCachedData")
+            + webCache
             // AutoMix writes its analysis snapshots to Caches/automix-analysis;
             // support/Analysis is the legacy location, kept so old data still
             // counts here and clears with it. Deleting snapshots is safe while
@@ -65,7 +87,16 @@ final class StorageSpaceModel: ObservableObject {
             + at(.plugins, support, "Plugins", "PluginData", "CustomSources")
             + at(.playbackHistory, support, "playback-history.json", "recent-collections.json")
             + at(.account, support, "cookies.json", "account-snapshot.json", "device-id")
+            + smallFiles
             + [AppDataLocation(kind: .application, url: Bundle.main.bundleURL)]
+    }
+
+    static var documentsDirectory: URL? {
+        #if os(iOS)
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        #else
+        nil
+        #endif
     }
 
     @Published private(set) var clearingAppData: AppDataKind?
@@ -89,7 +120,17 @@ final class StorageSpaceModel: ObservableObject {
         clearingAppData = kind
         message = nil
         defer { isClearing = false; clearingAppData = nil }
-        if kind == .networkCache { URLCache.shared.removeAllCachedResponses() }
+        if kind == .networkCache {
+            URLCache.shared.removeAllCachedResponses()
+            await Self.clearWebCache()
+        }
+        if kind == .updatePackages {
+            let failed = await Task.detached(priority: .userInitiated) { Self.removeUpdatePackages() }.value
+            message = failed ? String(localized: "部分数据未能删除") : String(localized: "已删除\(kind.title)")
+            RunLog.write(failed ? .warning : .info, .storage, failed ? "删除\(kind.title)：部分数据未能删除" : "已删除\(kind.title)")
+            await reload(clearMessage: false)
+            return
+        }
         if kind == .cachedMetadata {
             // Only the non-download part: downloads keep their lyrics and
             // artwork; cached songs refetch theirs when online.
@@ -99,7 +140,9 @@ final class StorageSpaceModel: ObservableObject {
             await reload(clearMessage: false)
             return
         }
-        let urls = Self.appDataLocations.filter { $0.kind == kind }.map(\.url)
+        // The WebKit folder is counted as network cache but must not be
+        // deleted as files; clearWebCache above handles its cache types.
+        let urls = Self.appDataLocations.filter { $0.kind == kind && $0.url.lastPathComponent != "WebKit" }.map(\.url)
         let keepAfter: Date? = kind == .temporary ? Date().addingTimeInterval(-Self.inUseWindow) : nil
         let failed = await Task.detached(priority: .userInitiated) {
             Self.remove(urls, keepingModifiedAfter: keepAfter, sparing: kind == .temporary ? [ContentDecryption.qishuiDirectory] : [])
@@ -107,6 +150,42 @@ final class StorageSpaceModel: ObservableObject {
         message = failed ? String(localized: "部分数据未能删除") : String(localized: "已删除\(kind.title)")
         RunLog.write(failed ? .warning : .info, .storage, failed ? "删除\(kind.title)：部分数据未能删除" : "已删除\(kind.title)")
         await reload(clearMessage: false)
+    }
+
+    /// Web-view cache only: cookies and site storage (plugin logins)
+    /// are not cache and stay.
+    @MainActor static func clearWebCache() async {
+        #if os(iOS)
+        let types: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
+                                  WKWebsiteDataTypeOfflineWebApplicationCache, WKWebsiteDataTypeFetchCache]
+        await withCheckedContinuation { continuation in
+            WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
+                continuation.resume()
+            }
+        }
+        #endif
+    }
+
+    /// Deletes update IPAs under Documents, matching how the reader
+    /// counts them. Nothing else in Documents is touched.
+    nonisolated static func removeUpdatePackages() -> Bool {
+        guard let documents = documentsDirectory,
+              let files = FileManager.default.enumerator(at: documents, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                  options: [], errorHandler: { _, _ in true }) else { return false }
+        var packages: [URL] = []
+        for case let url as URL in files {
+            let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard url.pathExtension.lowercased() == "ipa",
+                  info?.isRegularFile == true, info?.isSymbolicLink != true else { continue }
+            packages.append(url)
+        }
+        var failed = false
+        for url in packages {
+            do { try FileManager.default.removeItem(at: url) } catch {
+                if (error as NSError).code != NSFileNoSuchFileError { failed = true }
+            }
+        }
+        return failed
     }
 
     /// Empties folders and removes files. With a cutoff, recently written

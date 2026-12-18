@@ -82,6 +82,23 @@ struct StorageSpaceSections: View {
                     ForEach(otherItems, id: \.self) { item in
                         itemRow(item)
                     }
+                    // Diagnostics for the 设置与其他 bucket: its largest
+                    // files, merged into this group rather than new rows.
+                    if let top = model.snapshot?.otherTopFiles, !top.isEmpty {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                            Text("设置与其他中最大的文件")
+                                .font(Theme.Typography.caption).foregroundStyle(.secondary)
+                            ForEach(Array(top.enumerated()), id: \.offset) { _, file in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(file.name).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    Text(format(file.bytes)).monospacedDigit()
+                                }
+                                .font(Theme.Typography.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, Theme.Spacing.micro)
+                    }
                 } label: {
                     groupLabel(title: String(localized: "其他"), icon: "folder",
                                detail: String(localized: "听歌日志、插件与音源、账号与应用本体等，仅显示占用。"),
@@ -321,6 +338,7 @@ extension AppDataKind {
         case .playbackHistory: String(localized: "播放历史")
         case .account: String(localized: "账号资料")
         case .application: String(localized: "应用本体")
+        case .updatePackages: String(localized: "更新安装包")
         case .other: String(localized: "设置与其他")
         }
     }
@@ -329,7 +347,7 @@ extension AppDataKind {
         switch self {
         case .temporary: String(localized: "未完成或中断的网络下载、上传等临时文件，可放心删除。")
         case .library: String(localized: "已打开歌单与平台曲库目录的本地副本，用于加快加载和离线浏览。删除后联网时重新获取。")
-        case .networkCache: String(localized: "系统保存的接口响应。删除后部分页面首次加载会稍慢。")
+        case .networkCache: String(localized: "系统保存的接口响应、歌词索引与网页缓存（不含登录数据）。删除后部分页面首次加载会稍慢，歌词索引会重新下载。")
         case .analysis: String(localized: "自动混音为播放过的歌曲计算的节拍与响度分析。删除后在需要时重新分析。")
         case .models: String(localized: "已停用的增强过渡曾下载的模型文件，可放心删除。")
         case .diagnostics: String(localized: "播放过渡采样、调试记录与登录诊断，仅用于排查问题。")
@@ -340,7 +358,8 @@ extension AppDataKind {
         case .playbackHistory: String(localized: "最近播放与最近收藏记录，仅显示占用。")
         case .account: String(localized: "登录凭据、账号信息与设备标识，退出登录后删除。")
         case .application: String(localized: "Coda 程序本身，卸载应用后释放。")
-        case .other: String(localized: "偏好设置、播放队列与系统生成的启动快照。")
+        case .updatePackages: String(localized: "下载到「文件」中的更新 IPA。删除不影响已安装的 Coda，需要时可重新下载。")
+        case .other: String(localized: "偏好设置、播放队列、订阅记录与系统生成的启动快照等未归类文件，仅显示占用；最大的文件列在下方。")
         }
     }
 
@@ -359,6 +378,7 @@ extension AppDataKind {
         case .playbackHistory: "clock.arrow.circlepath"
         case .account: "person.crop.circle"
         case .application: "app"
+        case .updatePackages: "shippingbox"
         case .other: "gearshape"
         }
     }

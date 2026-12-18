@@ -7,12 +7,12 @@ enum StorageCategory: String, CaseIterable, Hashable {
 /// What sits inside the "应用数据" total, so the page can say what each part is
 /// and offer to delete the parts that are safe to rebuild.
 enum AppDataKind: String, CaseIterable, Hashable {
-    case temporary, library, networkCache, analysis, models, diagnostics, offlineIndex, cachedMetadata, listeningLog, plugins, playbackHistory, account, application, other
+    case temporary, library, networkCache, analysis, models, diagnostics, offlineIndex, cachedMetadata, listeningLog, plugins, playbackHistory, account, application, updatePackages, other
 
     /// Removing these only costs a refetch, a re-analysis or a re-download.
     var isDeletable: Bool {
         switch self {
-        case .temporary, .library, .networkCache, .analysis, .models, .diagnostics, .cachedMetadata: true
+        case .temporary, .library, .networkCache, .analysis, .models, .diagnostics, .cachedMetadata, .updatePackages: true
         default: false
         }
     }
@@ -20,8 +20,9 @@ enum AppDataKind: String, CaseIterable, Hashable {
     /// Kinds the current platform can produce.
     static var visible: [AppDataKind] {
         #if os(macOS)
-        // The Mac temporary folder is shared with other apps, so it is not counted.
-        allCases.filter { $0 != .temporary }
+        // The Mac temporary folder is shared with other apps, so it is not
+        // counted; update IPAs are only saved to Documents on iOS.
+        allCases.filter { $0 != .temporary && $0 != .updatePackages }
         #else
         // AutoMix analysis snapshots live in Caches on iOS too, so the
         // analysis row is real (and deletable) here; only models are Mac-only.
@@ -76,6 +77,9 @@ struct StorageUsageSnapshot {
     var device: DeviceStorageCapacity?
     var partial = false
     var unavailableCategories: Set<StorageCategory> = []
+    /// Largest files in the `.other` bucket, so its growth is diagnosable
+    /// instead of a single unexplained total. Display names only.
+    var otherTopFiles: [(name: String, bytes: Int64)] = []
     var measuredAt = Date()
 
     subscript(_ category: StorageCategory) -> Int64 { bytes[category] ?? 0 }
@@ -91,15 +95,17 @@ actor StorageUsageReader {
     let musicCacheDirectories: [URL]
     let downloadDirectory: URL
     let volumeURL: URL
+    let documentsDirectory: URL?
     let appDataLocations: [AppDataLocation]
 
     init(roots: [URL], imageDirectory: URL, musicCacheDirectories: [URL], downloadDirectory: URL, volumeURL: URL,
-         appDataLocations: [AppDataLocation] = []) {
+         documentsDirectory: URL? = nil, appDataLocations: [AppDataLocation] = []) {
         self.roots = roots
         self.imageDirectory = imageDirectory.standardizedFileURL
         self.musicCacheDirectories = musicCacheDirectories.map(\.standardizedFileURL)
         self.downloadDirectory = downloadDirectory.standardizedFileURL
         self.volumeURL = volumeURL
+        self.documentsDirectory = documentsDirectory?.standardizedFileURL
         self.appDataLocations = appDataLocations.map { .init(kind: $0.kind, url: $0.url.standardizedFileURL) }
     }
 
@@ -111,6 +117,7 @@ actor StorageUsageReader {
         }
         let assets = Dictionary(audioFiles.map { ($0.url.standardizedFileURL.path, $0) }, uniquingKeysWith: { first, _ in first })
         var visited: Set<String> = []
+        var otherFiles: [(name: String, bytes: Int64)] = []
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
                                         .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey]
 
@@ -132,8 +139,19 @@ actor StorageUsageReader {
                     category = .downloads
                 } else {
                     category = .appData
-                    let kind = appDataLocations.first { Self.contains(url, in: $0.url) }?.kind ?? .other
+                    // Update IPAs saved to Documents are their own deletable
+                    // row, wherever under Documents they sit.
+                    let kind: AppDataKind
+                    if let documentsDirectory, Self.contains(url, in: documentsDirectory),
+                       url.pathExtension.lowercased() == "ipa" {
+                        kind = .updatePackages
+                    } else {
+                        kind = appDataLocations.first { Self.contains(url, in: $0.url) }?.kind ?? .other
+                    }
                     snapshot.appData[kind, default: 0] += size
+                    if kind == .other, size > 0 {
+                        otherFiles.append((name: Self.displayName(url), bytes: size))
+                    }
                 }
                 snapshot.bytes[category, default: 0] += size
             } catch {
@@ -159,8 +177,15 @@ actor StorageUsageReader {
                 count(url)
             }
         }
+        snapshot.otherTopFiles = Array(otherFiles.sorted { $0.bytes > $1.bytes }.prefix(5))
         snapshot.measuredAt = Date()
         return snapshot
+    }
+
+    /// Last few path components: enough to recognise a file in the
+    /// diagnostics list without exposing the full sandbox path.
+    private static func displayName(_ url: URL) -> String {
+        url.standardizedFileURL.pathComponents.suffix(3).joined(separator: "/")
     }
 
     private static func contains(_ url: URL, in root: URL) -> Bool {

@@ -88,6 +88,27 @@ struct StorageUsageTests {
         #expect(usage.appData.values.reduce(0, +) == usage[.appData])
     }
 
+    @Test func updatePackagesAndOtherTopFilesAreSeparated() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let documents = base.appendingPathComponent("Documents")
+        let support = base.appendingPathComponent("support")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 9_000).write(to: documents.appendingPathComponent("Coda-0.1.8.ipa"))
+        try Data(repeating: 2, count: 4_000).write(to: support.appendingPathComponent("mystery.bin"))
+        try Data(repeating: 3, count: 1_000).write(to: support.appendingPathComponent("small.bin"))
+        let reader = StorageUsageReader(roots: [documents, support], imageDirectory: base.appendingPathComponent("images"),
+                                        musicCacheDirectories: [], downloadDirectory: base.appendingPathComponent("downloads"),
+                                        volumeURL: support, documentsDirectory: documents)
+        let usage = await reader.read(audioFiles: [])
+        #expect(usage.appData[.updatePackages] ?? 0 >= 9_000)
+        #expect(usage.otherTopFiles.first?.name.hasSuffix("mystery.bin") == true)
+        #expect(usage.otherTopFiles.count == 2)
+        #expect(AppDataKind.updatePackages.isDeletable)
+        #expect(!AppDataKind.other.isDeletable)
+    }
+
     @Test func clearingKeepsRecentFilesAndSparedFolders() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }
