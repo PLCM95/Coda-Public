@@ -129,6 +129,21 @@ struct AppleMusicLyricsColumn: View {
         }
     }
 
+    /// True when the column already sits on the active line — the hidden
+    /// follow below keeps it there behind the artwork, Apple-style, so a
+    /// page switch needs no positioning work at all. The measured-frame
+    /// check (not just the followed index) keeps a browsed-away column,
+    /// whose followed index tracks the song without scrolling, from
+    /// skipping the entry re-centre.
+    private func isCentredOnActiveLine(height: CGFloat) -> Bool {
+        guard !isUserScrolling, let index = cursor.activeIndex,
+              scrollGeometry.followedIndex == index, activeIndex == index,
+              let frame = scrollGeometry.frames[index],
+              let offset = scrollGeometry.offset else { return false }
+        return abs(frame.minY + frame.height / 2 + offset
+            - anchorY(height: height)) <= 2
+    }
+
     /// Entry positioning, upstream-shaped: the same unanimated `follow`
     /// issued twice, one runloop apart, then prepared is reported.
     ///
@@ -323,29 +338,36 @@ struct AppleMusicLyricsColumn: View {
                 .onChange(of: isPresented) { visible in
                     seekFeedback = nil
                     movement = nil
+                    blurGate.lyricsPresented = visible
                     if visible {
-                        // Always re-centre and report prepared on entry,
-                        // even when the active line did not change while
-                        // hidden: the scroll position may be stale, and
-                        // the entrance gate waits for prepared. Skipping
-                        // this when indices matched was the occasional
-                        // blank/dim entry. Deferred one tick inside
-                        // positionOnEntry, so frame 1 of the artwork
-                        // shrink stays free of list layout work.
-                        positionOnEntry(proxy: proxy, height: viewport.size.height)
+                        if isCentredOnActiveLine(height: viewport.size.height) {
+                            // Hidden follow kept the column on the active
+                            // line behind the artwork: the switch is pure
+                            // reveal, zero positioning, prepared at once.
+                            displayedActiveIndices = cursor.activeIndices
+                            #if os(iOS)
+                            onInitialFocusPrepared?()
+                            #endif
+                        } else {
+                            // Stale position (backgrounded, browsed away,
+                            // geometry moved): re-centre and report
+                            // prepared after, as before. Deferred one
+                            // tick inside positionOnEntry, so frame 1 of
+                            // the artwork shrink stays free of layout work.
+                            positionOnEntry(proxy: proxy, height: viewport.size.height)
+                        }
                     } else {
                         scrollGeometry.entryGeneration &+= 1
                     }
                 }
                 .onChange(of: cursor.activeIndices) { indices in
-                    if isPresented {
-                        displayedActiveIndices = indices
-                    }
+                    displayedActiveIndices = indices
                 }
                 .onChange(of: reduceMotion) { reduced in
                     if reduced { movement = nil }
                 }
                 .onAppear {
+                    blurGate.lyricsPresented = isPresented
                     activeIndex = cursor.activeIndex
                     displayedActiveIndices = cursor.activeIndices
                     scrollGeometry.followedIndex = cursor.activeIndex
@@ -361,7 +383,21 @@ struct AppleMusicLyricsColumn: View {
                     }
                 }
                 .onChange(of: cursor.activeIndex) { index in
-                    guard isPresented else { return }
+                    guard isPresented else {
+                        // Hidden follow, Apple-style: keep the column on
+                        // the active line behind the artwork with one
+                        // unanimated scroll per line advance, so switching
+                        // to lyrics is reveal-only. No wave, no blur (the
+                        // gate reads lyricsPresented), no karaoke wipe.
+                        // Backgrounded windows freeze; entry re-centres.
+                        guard MainWindowVisibility.shared.isVisible else { return }
+                        scrollGeometry.handledRevision = cursor.seekRevision
+                        displayedActiveIndices = cursor.activeIndices
+                        if index != scrollGeometry.followedIndex || activeIndex != index {
+                            follow(index, proxy: proxy, height: viewport.size.height, animated: false)
+                        }
+                        return
+                    }
                     // A seek publishes its new line together with a revision:
                     // restore the position instead of animating across the song.
                     let seeked = scrollGeometry.handledRevision.map { $0 != cursor.seekRevision } ?? false
@@ -383,6 +419,7 @@ struct AppleMusicLyricsColumn: View {
                 }
                 .onChange(of: cursor.seekRevision) { _ in
                     scrollGeometry.handledRevision = cursor.seekRevision
+                    guard isPresented || MainWindowVisibility.shared.isVisible else { return }
                     if let feedback = seekFeedback,
                        feedback.revision == cursor.seekRevision || feedback.index == cursor.activeIndex { return }
                     // Resyncs after playback starts keep the same line. Do not
@@ -396,7 +433,7 @@ struct AppleMusicLyricsColumn: View {
                     seekFeedback = nil
                     if isPresented {
                         positionOnEntry(proxy: proxy, height: viewport.size.height)
-                    } else {
+                    } else if MainWindowVisibility.shared.isVisible {
                         follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
                     }
                 }
@@ -422,7 +459,11 @@ struct AppleMusicLyricsColumn: View {
                 }
                 #endif
                 .lyricsScrollTracking(isUserScrolling: $isUserScrolling) {
-                    follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: true, isBrowsingReturn: true)
+                    if isPresented {
+                        follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: true, isBrowsingReturn: true)
+                    } else if MainWindowVisibility.shared.isVisible {
+                        follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                    }
                 }
             }
         }
@@ -869,6 +910,12 @@ final class LyricBlurGate: ObservableObject {
     /// lyric blur, the fluid background and the motion cover all rest, so
     /// the compositor only transforms layers. The lyric clock keeps running.
     @Published private(set) var held = false
+    /// Whether the lyrics column is on screen. Plain stored value, not
+    /// published: flipping it must not invalidate every row at switch
+    /// time. Rows read it when they re-render for other reasons (line
+    /// advance, suppression lifting), which is exactly when hidden blur
+    /// would otherwise cost offscreen passes behind the artwork.
+    var lyricsPresented = true
 
     private var transitioning = false
     private var inactive = false
@@ -1001,7 +1048,7 @@ private struct AppleMusicLyricRow: View, Equatable {
 
     private var blur: CGFloat {
         guard !isActive, !isSeekTarget, !isBrowsing, contrast != .increased,
-              !blurGate.suppressed else { return 0 }
+              blurGate.lyricsPresented, !blurGate.suppressed else { return 0 }
         return min(3.5, CGFloat(abs(distance)) * 0.65)
     }
 
