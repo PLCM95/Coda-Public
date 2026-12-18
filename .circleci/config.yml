@@ -42,12 +42,10 @@ jobs:
             - build/DerivedData/SourcePackages
             - ~/Library/Caches/org.swift.swiftpm
 
+      # store_artifacts takes a file or directory, no glob; the build
+      # script leaves exactly the IPA + checksum in build/artifacts/.
       - store_artifacts:
-          path: build/Coda-unsigned-*.ipa
-          destination: ipa
-
-      - store_artifacts:
-          path: build/Coda-unsigned-*.ipa.sha256
+          path: build/artifacts
           destination: ipa
 
       - store_artifacts:

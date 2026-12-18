@@ -125,6 +125,11 @@ fi
 # steps, and the checksum the downloader can verify.
 echo "$OUTPUT_DIR/$IPA_NAME" > "$OUTPUT_DIR/ipa-path.txt"
 (cd "$OUTPUT_DIR" && shasum -a 256 "$IPA_NAME" > "$IPA_NAME.sha256")
+# A clean directory holding only the deliverables, for CI artifact steps
+# that take a directory but no glob (CircleCI store_artifacts).
+rm -rf "$OUTPUT_DIR/artifacts"
+mkdir -p "$OUTPUT_DIR/artifacts"
+cp "$OUTPUT_DIR/$IPA_NAME" "$OUTPUT_DIR/$IPA_NAME.sha256" "$OUTPUT_DIR/artifacts/"
 ls -lh "$OUTPUT_DIR/$IPA_NAME"
 echo "$LISTING" | head -n 50
 echo "IPA: $OUTPUT_DIR/$IPA_NAME (commit $SHORT_SHA)"
