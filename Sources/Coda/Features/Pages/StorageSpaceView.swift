@@ -48,7 +48,7 @@ struct StorageSpaceSections: View {
                     HStack {
                         Label("已下载", systemImage: "arrow.down.circle")
                         Spacer()
-                        Text(size(.downloads)).foregroundStyle(.secondary).monospacedDigit()
+                        Text(downloadsTotal).foregroundStyle(.secondary).monospacedDigit()
                         DisclosureChevron()
                     }
                     .foregroundStyle(.primary)
@@ -66,8 +66,26 @@ struct StorageSpaceSections: View {
                 }
                 .accessibilityIdentifier("storageDownloadQuality")
 
-                ForEach(StorageItem.visible, id: \.self) { item in
-                    itemRow(item)
+                DisclosureGroup {
+                    ForEach(cacheItems, id: \.self) { item in
+                        itemRow(item)
+                    }
+                } label: {
+                    groupLabel(title: String(localized: "缓存"), icon: "archivebox",
+                               detail: String(localized: "歌曲、图片与各类临时数据，删除后会在需要时重新获取。"),
+                               total: cacheItems.reduce(Int64(0)) { $0 + (bytes($1) ?? 0) })
+                }
+
+                itemRow(.appData(.diagnostics))
+
+                DisclosureGroup {
+                    ForEach(otherItems, id: \.self) { item in
+                        itemRow(item)
+                    }
+                } label: {
+                    groupLabel(title: String(localized: "其他"), icon: "folder",
+                               detail: String(localized: "听歌日志、插件与音源、账号与应用本体等，仅显示占用。"),
+                               total: otherItems.reduce(Int64(0)) { $0 + (bytes($1) ?? 0) })
                 }
 
                 Toggle(isOn: $settings.enableAudioCache) {
@@ -104,6 +122,34 @@ struct StorageSpaceSections: View {
         }
     }
 
+
+    /// Everything safe to delete and rebuild, grouped under 缓存.
+    /// Diagnostics stays its own row at the user's request.
+    private var cacheItems: [StorageItem] {
+        [.cache(.musicCache), .cache(.imageCache)]
+            + AppDataKind.visible.filter { $0.isDeletable && $0 != .diagnostics }.map { .appData($0) }
+    }
+    /// Display-only data, grouped under 其他; never gets a clear button.
+    private var otherItems: [StorageItem] {
+        AppDataKind.visible.filter { !$0.isDeletable && $0 != .offlineIndex }.map { .appData($0) }
+    }
+    private func groupLabel(title: String, icon: String, detail: String, total: Int64) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(title)
+                    Spacer()
+                    Text(model.snapshot == nil ? "—" : format(total)).monospacedDigit().foregroundStyle(.secondary)
+                }
+                Text(detail)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } icon: {
+            Image(systemName: icon)
+        }
+    }
     private var busy: Bool { model.isLoading || model.isClearing }
     /// Tag 0 is the automatic limit; the rest are megabytes.
     private var cacheLimitSelection: Binding<Int> {
@@ -128,6 +174,10 @@ struct StorageSpaceSections: View {
         #else
         return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         #endif
+    }
+    private var downloadsTotal: String {
+        guard let snapshot = model.snapshot, !snapshot.unavailableCategories.contains(.downloads) else { return "—" }
+        return format(snapshot[.downloads] + (snapshot.appData[.offlineIndex] ?? 0))
     }
     private func size(_ category: StorageCategory) -> String {
         guard let snapshot = model.snapshot, !snapshot.unavailableCategories.contains(category) else { return "—" }

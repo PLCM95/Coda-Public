@@ -2746,8 +2746,8 @@ final class PlayerService: ObservableObject {
         // downloads, or songs already in the audio cache. A song merely
         // played (not cached) leaves nothing behind; if its cache copy
         // lands later, keepPlaybackData fetches the lyrics then.
-        let cached = SettingsManager.shared.enableAudioCache
-            && ((try? await AudioCache.shared.cachedTrackIDs().contains(track.id)) ?? false)
+        let cachedIDs = SettingsManager.shared.enableAudioCache ? ((try? await AudioCache.shared.cachedTrackIDs()) ?? []) : []
+        let cached = cachedIDs.contains(track.id)
         guard cached || DownloadManager.shared.isDownloaded(trackID: track.id) else { return }
         let scope = DownloadManager.scope
         try? await OfflineMetadataStore.shared.saveLyrics(lyrics, trackID: track.id, scope: scope)
