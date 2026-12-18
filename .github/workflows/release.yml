@@ -180,16 +180,13 @@ jobs:
 
       - name: Build unsigned iOS IPA
         run: |
-          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
-            -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            build
-          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
-          mkdir -p "$RUNNER_TEMP/payload/Payload"
-          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
-          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
+          CODA_IPA_NAME="$APP_NAME-iOS-$VERSION.ipa" \
+          MARKETING_VERSION="$VERSION" \
+          CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+          bash Scripts/build-unsigned-ipa.sh \
+            --derived-data "$RUNNER_TEMP/ios-dd" \
+            --output-dir dist \
+            --log "$RUNNER_TEMP/xcodebuild-ios.log"
           ls -la dist/
 
       - name: Generate AltStore source
