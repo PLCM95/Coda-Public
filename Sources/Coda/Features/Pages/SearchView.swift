@@ -675,6 +675,8 @@ struct SearchView: View {
         Button { applyKeyword(term) } label: {
             HStack(spacing: Theme.Spacing.small) {
                 Text(term)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.semibold))
                     .hidden()
