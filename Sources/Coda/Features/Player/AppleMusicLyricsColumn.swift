@@ -1002,6 +1002,7 @@ struct AppleMusicLyricsColumn: View {
             var stableRevision = stableRevision
             var correctionNotBefore = correctionNotBefore
             var correctionsIssued = correctionsIssued
+            var deferralsRemaining = deferralsRemaining
             if cursor.activeIndex != target {
                 // Retarget only: during a transaction no new follow was
                 // issued for this line, so the settle itself moves to it
@@ -1009,6 +1010,10 @@ struct AppleMusicLyricsColumn: View {
                 // wave may be running — but movement != nil deferred
                 // above, so by here it has finished.
                 target = cursor.activeIndex
+                // Retarget starts a fresh motion to wait out; a wave
+                // already waited through must not eat this budget or
+                // the transaction ends mid-wave and oscillation returns.
+                deferralsRemaining = 80
                 confirmedPasses = 0
                 stableHeight = nil
                 stableOverlay = nil
@@ -1069,6 +1074,7 @@ struct AppleMusicLyricsColumn: View {
                                animated: animatedCorrection)
                     }
                     correctionsIssued += 1
+                    deferralsRemaining = 80
                     let flight: TimeInterval = animatedCorrection && !reduceMotion ? 0.45 : 0.25
                     scrollGeometry.correctionInFlightUntil = Date().addingTimeInterval(flight)
                     correctionNotBefore = now + flight
