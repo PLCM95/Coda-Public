@@ -58,6 +58,12 @@ final class StorageSpaceModel: ObservableObject {
             // Clearing it is special-cased to spare downloads (see clear).
             + [AppDataLocation(kind: .cachedMetadata, url: support.appendingPathComponent("Offline/metadata"))]
             + at(.offlineIndex, support, "Offline")
+            // Display-only rows: deleting these loses user data (ranking/
+            // report history, installed plugins and sources, playback
+            // history), so they never get a clear button.
+            + at(.listeningLog, support, "ListeningLog")
+            + at(.plugins, support, "Plugins", "PluginData", "CustomSources")
+            + at(.playbackHistory, support, "playback-history.json", "recent-collections.json")
             + at(.account, support, "cookies.json", "account-snapshot.json", "device-id")
             + [AppDataLocation(kind: .application, url: Bundle.main.bundleURL)]
     }

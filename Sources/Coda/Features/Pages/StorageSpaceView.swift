@@ -266,6 +266,9 @@ extension AppDataKind {
         case .diagnostics: String(localized: "诊断记录")
         case .offlineIndex: String(localized: "下载索引")
         case .cachedMetadata: String(localized: "缓存歌词与封面")
+        case .listeningLog: String(localized: "听歌日志")
+        case .plugins: String(localized: "插件与自定义源")
+        case .playbackHistory: String(localized: "播放历史")
         case .account: String(localized: "账号资料")
         case .application: String(localized: "应用本体")
         case .other: String(localized: "设置与其他")
@@ -282,6 +285,9 @@ extension AppDataKind {
         case .diagnostics: String(localized: "播放过渡采样、调试记录与登录诊断，仅用于排查问题。")
         case .offlineIndex: String(localized: "已下载歌曲的索引，删除下载时一并移除。")
         case .cachedMetadata: String(localized: "缓存歌曲的歌词与封面，用于断网时显示。删除不影响已下载歌曲，联网时重新获取。")
+        case .listeningLog: String(localized: "本地排行与听歌报告的数据来源，仅显示占用，不可在此删除。")
+        case .plugins: String(localized: "已安装的插件、插件数据与自定义音源，仅显示占用，在对应管理页移除。")
+        case .playbackHistory: String(localized: "最近播放与最近收藏记录，仅显示占用。")
         case .account: String(localized: "登录凭据、账号信息与设备标识，退出登录后删除。")
         case .application: String(localized: "Coda 程序本身，卸载应用后释放。")
         case .other: String(localized: "偏好设置、播放队列与系统生成的启动快照。")
@@ -290,7 +296,7 @@ extension AppDataKind {
 
     var icon: String {
         switch self {
-        case .temporary: "clock.arrow.circlepath"
+        case .temporary: "hourglass"
         case .library: "music.note.list"
         case .networkCache: "network"
         case .analysis: "waveform"
@@ -298,6 +304,9 @@ extension AppDataKind {
         case .diagnostics: "stethoscope"
         case .offlineIndex: "list.bullet.rectangle"
         case .cachedMetadata: "text.quote"
+        case .listeningLog: "chart.bar"
+        case .plugins: "puzzlepiece.extension"
+        case .playbackHistory: "clock.arrow.circlepath"
         case .account: "person.crop.circle"
         case .application: "app"
         case .other: "gearshape"
