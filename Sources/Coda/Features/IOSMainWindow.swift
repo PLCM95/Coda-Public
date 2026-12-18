@@ -763,15 +763,23 @@ private struct NowPlayingDragProbe: UIViewControllerRepresentable {
             return root.view
         }
 
+        private static func isDisplaced(_ transform: CGAffineTransform) -> Bool {
+            let ty: CGFloat = transform.ty
+            let a: CGFloat = transform.a
+            let d: CGFloat = transform.d
+            if abs(ty) > 2 { return true }
+            if abs(a - 1) > 0.002 { return true }
+            if abs(d - 1) > 0.002 { return true }
+            return false
+        }
+
         @objc private func poll() {
             guard let surface, surface.window != nil else { return }
             // The zoom transition drives the presented view's transform
             // (model or presentation layer depending on the phase).
             let model = surface.transform
             let presented = surface.layer.presentation()?.affineTransform() ?? model
-            let displaced = [model, presented].contains {
-                abs($0.ty) > 2 || abs($0.a - 1) > 0.002 || abs($0.d - 1) > 0.002
-            }
+            let displaced = Self.isDisplaced(model) || Self.isDisplaced(presented)
             if displaced {
                 settledFrames = 0
                 displacedFrames += 1
