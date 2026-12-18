@@ -468,6 +468,7 @@ private struct MiniPlayerTrackSnapshot: Equatable {
         self.artistNames = track.artistNames
         self.picUrl = track.album.picUrl
         self.lyricText = nil
+        self.showsNameInSubtitle = false
     }
 }
 
