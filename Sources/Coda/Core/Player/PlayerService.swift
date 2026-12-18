@@ -2742,7 +2742,13 @@ final class PlayerService: ObservableObject {
     /// Keeps a song's lyrics with its download or cached copy, and its record
     /// and artwork with them. Only for songs that can play offline.
     private func keepLyrics(_ lyrics: OfflineLyrics, for track: Track) async {
-        guard SettingsManager.shared.enableAudioCache || DownloadManager.shared.isDownloaded(trackID: track.id) else { return }
+        // Only songs that can actually play offline keep display data:
+        // downloads, or songs already in the audio cache. A song merely
+        // played (not cached) leaves nothing behind; if its cache copy
+        // lands later, keepPlaybackData fetches the lyrics then.
+        let cached = SettingsManager.shared.enableAudioCache
+            && ((try? await AudioCache.shared.cachedTrackIDs().contains(track.id)) ?? false)
+        guard cached || DownloadManager.shared.isDownloaded(trackID: track.id) else { return }
         let scope = DownloadManager.scope
         try? await OfflineMetadataStore.shared.saveLyrics(lyrics, trackID: track.id, scope: scope)
         await QueuePrefetcher.keepPlaybackData(track: track)

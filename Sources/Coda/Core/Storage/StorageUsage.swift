@@ -7,12 +7,12 @@ enum StorageCategory: String, CaseIterable, Hashable {
 /// What sits inside the "应用数据" total, so the page can say what each part is
 /// and offer to delete the parts that are safe to rebuild.
 enum AppDataKind: String, CaseIterable, Hashable {
-    case temporary, library, networkCache, analysis, models, diagnostics, offlineIndex, account, application, other
+    case temporary, library, networkCache, analysis, models, diagnostics, offlineIndex, cachedMetadata, account, application, other
 
     /// Removing these only costs a refetch, a re-analysis or a re-download.
     var isDeletable: Bool {
         switch self {
-        case .temporary, .library, .networkCache, .analysis, .models, .diagnostics: true
+        case .temporary, .library, .networkCache, .analysis, .models, .diagnostics, .cachedMetadata: true
         default: false
         }
     }

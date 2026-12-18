@@ -218,7 +218,7 @@ actor OfflineMetadataStore {
 
     /// Keep display data for audio, pending downloads and the current queue.
     /// Recent writes get a short grace period for in-flight playback/download setup.
-    func pruneUnused(audio: OfflineStore, protectedTracks: [String: Set<Int>], force: Bool = false) async throws {
+    func pruneUnused(audio: OfflineStore, protectedTracks: [String: Set<Int>], force: Bool = false, gracePeriod: TimeInterval = 60) async throws {
         let now = Date()
         guard force || now.timeIntervalSince(lastCleanup) >= 300 else { return }
         let previousCleanup = lastCleanup
@@ -247,7 +247,7 @@ actor OfflineMetadataStore {
                     let name = file.lastPathComponent
                     guard !protected.contains(name), ["track-", "lyrics-", "art-"].contains(where: name.hasPrefix),
                           let modified = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                          modified < now.addingTimeInterval(-60) else { continue }
+                          modified < now.addingTimeInterval(-gracePeriod) else { continue }
                     try FileManager.default.removeItem(at: file)
                 }
                 if try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty { try FileManager.default.removeItem(at: folder) }

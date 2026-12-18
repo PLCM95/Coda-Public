@@ -1245,15 +1245,35 @@ final class DownloadManager: ObservableObject {
         await refreshCachedTracks()
         // Metadata outlives audio only for downloads on their way and for the
         // songs the cache holds.
-        let pending = catalog.jobs.filter { !$0.owners.isEmpty && $0.status != .complete }.map(\.track.id)
-        try? await metadata.pruneUnused(audio: store, protectedTracks: [scope: cachedTrackIDs.union(pending)])
+        await pruneMetadata()
     }
 
     func refreshCachedTracks() async {
         let ids = await cachedTracks()
         guard ids != cachedTrackIDs else { return }
+        let evicted = !cachedTrackIDs.subtracting(ids).isEmpty
         cachedTrackIDs = ids
         refreshTrackStates()
+        // Cache eviction (enforce/clear) orphans display data; prune it now
+        // instead of waiting for the next cold start.
+        if evicted { await pruneMetadata(force: true) }
+    }
+
+    /// Display data outlives audio only for downloads (kept inside
+    /// pruneUnused), pending downloads, and songs the cache holds.
+    func pruneMetadata(force: Bool = false) async {
+        let pending = catalog.jobs.filter { !$0.owners.isEmpty && $0.status != .complete }.map(\.track.id)
+        try? await metadata.pruneUnused(audio: store,
+                                        protectedTracks: [scope: cachedTrackIDs.union(pending)],
+                                        force: force)
+    }
+
+    /// Storage page "缓存歌词与封面" clear: drop cached songs' display data
+    /// too, sparing only downloads and pending downloads.
+    func clearCachedMetadata() async {
+        let pending = catalog.jobs.filter { !$0.owners.isEmpty && $0.status != .complete }.map(\.track.id)
+        try? await metadata.pruneUnused(audio: store, protectedTracks: [scope: Set(pending)],
+                                        force: true, gracePeriod: 0)
     }
 
     static func platformCachedTrackIDs() async -> Set<Int> {

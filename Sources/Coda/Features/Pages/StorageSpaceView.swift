@@ -265,6 +265,7 @@ extension AppDataKind {
         case .models: String(localized: "人声分离模型")
         case .diagnostics: String(localized: "诊断记录")
         case .offlineIndex: String(localized: "下载索引")
+        case .cachedMetadata: String(localized: "缓存歌词与封面")
         case .account: String(localized: "账号资料")
         case .application: String(localized: "应用本体")
         case .other: String(localized: "设置与其他")
@@ -279,7 +280,8 @@ extension AppDataKind {
         case .analysis: String(localized: "自动混音为播放过的歌曲计算的节拍与响度分析。删除后在需要时重新分析。")
         case .models: String(localized: "已停用的增强过渡曾下载的模型文件，可放心删除。")
         case .diagnostics: String(localized: "播放过渡采样、调试记录与登录诊断，仅用于排查问题。")
-        case .offlineIndex: String(localized: "已下载歌曲的索引、歌词与封面，删除下载时一并移除。")
+        case .offlineIndex: String(localized: "已下载歌曲的索引，删除下载时一并移除。")
+        case .cachedMetadata: String(localized: "缓存歌曲的歌词与封面，用于断网时显示。删除不影响已下载歌曲，联网时重新获取。")
         case .account: String(localized: "登录凭据、账号信息与设备标识，退出登录后删除。")
         case .application: String(localized: "Coda 程序本身，卸载应用后释放。")
         case .other: String(localized: "偏好设置、播放队列与系统生成的启动快照。")
@@ -295,6 +297,7 @@ extension AppDataKind {
         case .models: "cpu"
         case .diagnostics: "stethoscope"
         case .offlineIndex: "list.bullet.rectangle"
+        case .cachedMetadata: "text.quote"
         case .account: "person.crop.circle"
         case .application: "app"
         case .other: "gearshape"

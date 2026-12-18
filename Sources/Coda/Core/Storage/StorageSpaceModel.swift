@@ -52,6 +52,11 @@ final class StorageSpaceModel: ObservableObject {
             + at(.analysis, support, "Analysis")
             + at(.models, support, "Models")
             + at(.diagnostics, support, "Diagnostics", "seamtraces", "taps", "automix-feedback.jsonl")
+            // Display data (lyrics/artwork) for cached songs lives in
+            // Offline/metadata alongside downloads'; it is listed first so
+            // the reader counts it as cachedMetadata, not download index.
+            // Clearing it is special-cased to spare downloads (see clear).
+            + [AppDataLocation(kind: .cachedMetadata, url: support.appendingPathComponent("Offline/metadata"))]
             + at(.offlineIndex, support, "Offline")
             + at(.account, support, "cookies.json", "account-snapshot.json", "device-id")
             + [AppDataLocation(kind: .application, url: Bundle.main.bundleURL)]
@@ -79,6 +84,15 @@ final class StorageSpaceModel: ObservableObject {
         message = nil
         defer { isClearing = false; clearingAppData = nil }
         if kind == .networkCache { URLCache.shared.removeAllCachedResponses() }
+        if kind == .cachedMetadata {
+            // Only the non-download part: downloads keep their lyrics and
+            // artwork; cached songs refetch theirs when online.
+            await DownloadManager.shared.clearCachedMetadata()
+            message = String(localized: "已删除\(kind.title)")
+            RunLog.info(.storage, message ?? "")
+            await reload(clearMessage: false)
+            return
+        }
         let urls = Self.appDataLocations.filter { $0.kind == kind }.map(\.url)
         let keepAfter: Date? = kind == .temporary ? Date().addingTimeInterval(-Self.inUseWindow) : nil
         let failed = await Task.detached(priority: .userInitiated) {
