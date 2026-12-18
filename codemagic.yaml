@@ -1,5 +1,6 @@
 # Codemagic backup CI: unsigned iOS IPA for sideload re-signing.
-# Mirrors .circleci/config.yml (Xcode 26.6, CarPlay off, signing disabled).
+# Same build script as CircleCI/GitHub (Xcode 26.6 here); only the
+# runner, cache and artifact upload are Codemagic-specific.
 # No `triggering:` section on purpose: builds start only manually
 # (Codemagic UI "Start new build" or REST API), never on push.
 
@@ -17,48 +18,10 @@ workflows:
         - $CM_BUILD_DIR/build/DerivedData/SourcePackages
         - $HOME/Library/Caches/org.swift.swiftpm
     scripts:
-      - name: Show toolchain
-        script: |
-          xcodebuild -version
-          swift --version
-      - name: Configure iOS build (CarPlay off)
-        script: bash Scripts/configure-ios.sh
-      - name: Resolve Swift packages
-        script: |
-          mkdir -p build
-          xcodebuild -resolvePackageDependencies \
-            -workspace ios/CodaIOS.xcworkspace \
-            -scheme CodaIOS \
-            -derivedDataPath build/DerivedData
-      - name: Build unsigned Release app
-        script: |
-          set -o pipefail
-          xcodebuild build \
-            -workspace ios/CodaIOS.xcworkspace \
-            -scheme CodaIOS \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            2>&1 | tee build/xcodebuild.log
-      - name: Package unsigned IPA
-        script: |
-          APP="build/DerivedData/Build/Products/Release-iphoneos/CodaIOS.app"
-          test -d "$APP"
-          test -f "$APP/CodaIOS"
-          rm -rf build/Payload build/Coda-unsigned.ipa
-          mkdir -p build/Payload
-          cp -R "$APP" build/Payload/
-          rm -rf build/Payload/CodaIOS.app/_CodeSignature
-          rm -f build/Payload/CodaIOS.app/embedded.mobileprovision
-          (cd build && zip -qry Coda-unsigned.ipa Payload)
-          ls -lh build/Coda-unsigned.ipa
-          unzip -l build/Coda-unsigned.ipa | head -n 50
+      - name: Build unsigned IPA (Scripts/build-unsigned-ipa.sh)
+        script: bash Scripts/build-unsigned-ipa.sh
     artifacts:
-      - build/Coda-unsigned.ipa
+      - build/Coda-unsigned-*.ipa
+      - build/Coda-unsigned-*.ipa.sha256
       - build/DerivedData/Build/Products/Release-iphoneos/CodaIOS.app.dSYM/**
       - build/xcodebuild.log
