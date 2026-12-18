@@ -962,6 +962,20 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private var currentArtworkSize: CGFloat = 30
         private var isMarqueePaused = false
         private var lastLaidOutTextWidth: CGFloat = 0
+        /// Track identity, kept apart from the lyric line so a lyric change
+        /// never reconfigures the whole slot (subtitle, artwork, layout).
+        private struct Identity: Equatable {
+            let id: Int
+            let name: String
+            let artistNames: String
+            let picUrl: String?
+        }
+        private var identity: Identity?
+        private var shownLyricText: String?
+        /// Latched once this track has shown a lyric: the subtitle then
+        /// stays "name - artist" for the rest of the track instead of
+        /// flipping back to artist-only on every empty/interlude line.
+        private var hasShownLyric = false
 
         init(allowsMarquee: Bool) {
             self.titleLine = MarqueeLineView(
@@ -1018,6 +1032,23 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
 
         func configure(track: MiniPlayerTrackSnapshot, artworkSize: CGFloat) {
+            let nextIdentity = Identity(
+                id: track.id, name: track.name,
+                artistNames: track.artistNames, picUrl: track.picUrl
+            )
+            if identity == nextIdentity {
+                // Same track: only the lyric line may have moved. Touch
+                // nothing else, so the subtitle neither redraws nor
+                // restarts its marquee in sync with the lyric.
+                if currentArtworkSize != artworkSize {
+                    currentArtworkSize = artworkSize
+                    setNeedsLayout()
+                }
+                updateLyric(track)
+                return
+            }
+            identity = nextIdentity
+            hasShownLyric = track.lyricText != nil
             currentArtworkSize = artworkSize
             applyText(track)
             setNeedsLayout()
@@ -1044,6 +1075,11 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             imageTask?.cancel()
             loadedURL = other.loadedURL
             imageView.image = other.imageView.image
+            identity = Identity(
+                id: track.id, name: track.name,
+                artistNames: track.artistNames, picUrl: track.picUrl
+            )
+            hasShownLyric = track.lyricText != nil
             applyText(track)
             isMarqueePaused = false
             setNeedsLayout()
@@ -1058,8 +1094,39 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         /// Height budget: title 17 + gap 1 + subtitle 12 = 30, matching the
         /// 30pt artwork inside the 34pt carousel (upstream: 17+1+14=32).
         private func applyText(_ track: MiniPlayerTrackSnapshot) {
+            shownLyricText = track.lyricText
             titleLine.text = track.lyricText ?? track.name
-            subtitleLine.text = track.lyricText == nil ? track.artistNames : "\(track.name) - \(track.artistNames)"
+            subtitleLine.text = hasShownLyric
+                ? "\(track.name) - \(track.artistNames)"
+                : track.artistNames
+        }
+
+        /// Lyric-only update for the playing track: the title line crossfades
+        /// to the new line on its own; the subtitle, artwork and slot layout
+        /// are left completely alone. The one exception is the track's first
+        /// lyric, which switches the subtitle to "name - artist" once and
+        /// latches it there (empty/interlude lines no longer flip it back).
+        private func updateLyric(_ track: MiniPlayerTrackSnapshot) {
+            guard track.lyricText != shownLyricText else { return }
+            shownLyricText = track.lyricText
+
+            if track.lyricText != nil, !hasShownLyric {
+                hasShownLyric = true
+                subtitleLine.text = "\(track.name) - \(track.artistNames)"
+                subtitleLine.setNeedsLayout()
+                subtitleLine.refreshMarquee(paused: isMarqueePaused || subtitleLine.isHidden)
+            }
+
+            if !UIAccessibility.isReduceMotionEnabled {
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = 0.22
+                fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                titleLine.layer.add(fade, forKey: "lyric.change")
+            }
+            titleLine.text = track.lyricText ?? track.name
+            titleLine.setNeedsLayout()
+            titleLine.refreshMarquee(paused: isMarqueePaused)
         }
 
         func pauseMarquee() {
