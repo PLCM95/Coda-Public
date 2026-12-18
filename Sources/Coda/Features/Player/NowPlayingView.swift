@@ -511,8 +511,7 @@ struct NowPlayingView: View {
             // its native text hosts during the transition stalls the first frames.
             VStack(spacing: isNarrow ? Theme.Spacing.small : Theme.Spacing.component) {
                 singleColumnTrackHeader(width: contentWidth)
-                // Drift up, never down across the lyrics, while fading.
-                .offset(y: showsArtwork && !reducePlayerMotion ? -8 : 0)
+                // No travel at all: fade in place, never fly across lyrics.
                 .opacity(showsArtwork ? 0 : 1)
                 .animation(PortraitPageMotion.headerSwitch(showsArtwork: showsArtwork,
                                                            reduced: reducePlayerMotion),
