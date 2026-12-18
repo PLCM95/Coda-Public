@@ -304,12 +304,21 @@ struct AppleMusicLyricsColumn: View {
                     #endif
                 }
                 .onPreferenceChange(LyricsScrollOffset.self) { offset in
+                    if let offset, let previous = scrollGeometry.offset,
+                       abs(offset - previous) > 0.5 {
+                        scrollGeometry.lastOffsetChangeAt = Date()
+                    }
                     scrollGeometry.offset = offset
                     #if os(iOS)
                     if let movement {
                         scrollGeometry.movingOffset = offset
                         if let offset, !movement.isFrozen, movement.hasArrived(at: offset) {
-                            self.movement = nil
+                            // Arrival at the computed destination can precede
+                            // the native scroll's own landing (lazy height
+                            // estimates revised en route); decay any residual
+                            // row displacement instead of snapping it off.
+                            self.movement = movement.maximumResidualOffset(at: offset) > 0.5
+                                ? movement.frozen(at: offset) : nil
                         }
                     }
                     #endif
@@ -870,7 +879,15 @@ struct AppleMusicLyricsColumn: View {
             // drag returned. The fixed waits (0.4/0.45s) are shorter than
             // a full wave (~0.7–1.1s), so wait for the movement itself.
             // Passes keep running; the wave always ends first.
-            if movement != nil {
+            // Same for the spring's tail after the movement clears, and
+            // for a settle correction's own animated scroll: judging a
+            // position that is still moving produces a correction in one
+            // direction, then the next pass sees the overshoot and
+            // corrects back — the up-down oscillation on browsing return
+            // (frame-tracked: anchor overshoot, rebound, re-approach at
+            // pass intervals). Only judge a still column.
+            if movement != nil
+                || Date().timeIntervalSince(scrollGeometry.lastOffsetChangeAt) < 0.18 {
                 settleAnchor(
                     generation: generation, target: target, proxy: proxy,
                     height: height, silent: silent,
@@ -1152,6 +1169,9 @@ private final class LyricScrollGeometry: ObservableObject {
     var anchorSettleActive = false
     var anchorGraceUntil = Date.distantPast
     var offset: CGFloat?
+    /// Last time the scroll offset actually moved; the settle only judges
+    /// a still column (see `settleAnchor`).
+    var lastOffsetChangeAt = Date.distantPast
     #if os(iOS)
     @Published var movingOffset: CGFloat?
     #endif
