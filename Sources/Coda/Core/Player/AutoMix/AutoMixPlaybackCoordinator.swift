@@ -843,11 +843,11 @@ private enum AutoMixAnalysisDiskCache {
         analysis.chromaProfile = floats(from: snapshot.chromaProfile)
         analysis.vocalActivity = floats(from: snapshot.vocalActivity)
         analysis.phraseAnchorBeatIndex = snapshot.phraseAnchorBeatIndex
-        analysis.analyzedRegion = switch snapshot.analyzedRegion {
-        case "fullTrack": .fullTrack
-        case "head60": .head60
-        case "tail60": .tail60
-        default: region == .tail ? .tail60 : .head60
+        switch snapshot.analyzedRegion {
+        case "fullTrack": analysis.analyzedRegion = .fullTrack
+        case "head60": analysis.analyzedRegion = .head60
+        case "tail60": analysis.analyzedRegion = .tail60
+        default: analysis.analyzedRegion = region == .tail ? .tail60 : .head60
         }
         analysis.analyzedDuration = snapshot.analyzedDuration
         analysis.kWeightedMeanSquare = floats(from: snapshot.kWeightedMeanSquare)
@@ -889,11 +889,7 @@ private enum AutoMixAnalysisDiskCache {
             chromaProfile: data(from: analysis.chromaProfile),
             vocalActivity: data(from: analysis.vocalActivity),
             phraseAnchorBeatIndex: analysis.phraseAnchorBeatIndex,
-            analyzedRegion: switch analysis.analyzedRegion {
-            case .fullTrack: "fullTrack"
-            case .head60: "head60"
-            case .tail60: "tail60"
-            },
+            analyzedRegion: Self.regionName(analysis.analyzedRegion),
             analyzedDuration: analysis.analyzedDuration,
             kWeightedMeanSquare: data(from: analysis.kWeightedMeanSquare),
             truePeakDecibels: analysis.truePeakDecibels)
@@ -963,16 +959,25 @@ private enum AutoMixAnalysisDiskCache {
         return data
     }
 
+    private static func regionName(_ region: AutoMixAnalysisRegion) -> String {
+        switch region {
+        case .fullTrack: return "fullTrack"
+        case .head60: return "head60"
+        case .tail60: return "tail60"
+        }
+    }
+
     private static func floats(from data: Data) -> [Float] {
         let count = data.count / 4
         var values: [Float] = []
         values.reserveCapacity(count)
         data.withUnsafeBytes { buffer in
             for index in 0..<count {
-                let bits = UInt32(buffer[index * 4])
-                    | UInt32(buffer[index * 4 + 1]) << 8
-                    | UInt32(buffer[index * 4 + 2]) << 16
-                    | UInt32(buffer[index * 4 + 3]) << 24
+                let b0 = UInt32(buffer[index * 4])
+                let b1 = UInt32(buffer[index * 4 + 1]) << 8
+                let b2 = UInt32(buffer[index * 4 + 2]) << 16
+                let b3 = UInt32(buffer[index * 4 + 3]) << 24
+                let bits: UInt32 = b0 | b1 | b2 | b3
                 values.append(Float(bitPattern: bits))
             }
         }

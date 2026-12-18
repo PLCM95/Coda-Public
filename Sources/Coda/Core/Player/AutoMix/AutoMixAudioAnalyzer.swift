@@ -474,6 +474,14 @@ nonisolated struct BeatNetFeatureStatistics:
     let finiteValueCount: Int
     let valueCount: Int
 
+    init(maximum: Float, mean: Float, nonzeroValueCount: Int,
+         finiteValueCount: Int, valueCount: Int) {
+        self.maximum = maximum; self.mean = mean
+        self.nonzeroValueCount = nonzeroValueCount
+        self.finiteValueCount = finiteValueCount
+        self.valueCount = valueCount
+    }
+
     init(values: [Float]) {
         var maximum: Float = 0
         var sum: Double = 0

@@ -723,7 +723,7 @@ nonisolated final class BeatNetFeatureExtractor {
             if magnitude > peak { peak = magnitude }
             // Parabolic peak between samples around a local maximum.
             let center = abs(previous)
-            if center >= abs(beforePrevious), center >= magnitude, center > 0 {
+            if center >= abs(beforePrevious), Double(center) >= magnitude, center > 0 {
                 let denominator = Double(beforePrevious) - 2 * Double(previous)
                     + input
                 if denominator != 0 {
