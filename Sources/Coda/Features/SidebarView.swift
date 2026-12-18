@@ -742,7 +742,7 @@ struct AccountDetailsView: View {
         }
         .pickerStyle(.segmented)
         .frame(width: 180)
-        .onChange(of: week) { _, isWeek in
+        .onChange(of: week) { isWeek in
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
