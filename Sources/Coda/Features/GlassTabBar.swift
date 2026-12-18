@@ -1164,27 +1164,56 @@ private struct MiniPlayerCurrentRow: View, Equatable {
                 .clipShape(RoundedRectangle(cornerRadius: isInline ? 5 : 6, style: .continuous))
                 .shadow(color: isInline ? .clear : .black.opacity(0.15), radius: isInline ? 0 : 4, y: isInline ? 0 : 1)
 
-            SyncedMarqueePair(
-                resetKey: "\(track.id)-\(track.name)-\(track.artistNames)-\(track.lyricText ?? "")-\(isInline)",
-                spacing: 0,
-                alignment: .leading,
-                showsSecondary: !isInline
-            ) {
-                Text(track.lyricText ?? track.name)
-                    .font(isInline ? .footnote.weight(.semibold) : .system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            } secondary: {
-                // Use primary with alpha instead of `.secondary` so iOS 26 Liquid Glass
-                // vibrancy does not delay rendering the artist name after dismissing Now Playing.
-                Text(track.lyricText == nil ? track.artistNames : "\(track.name) - \(track.artistNames)")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.primary.opacity(0.62))
-                    .lineLimit(1)
-            }
+            MiniPlayerMarqueeText(track: track, isInline: isInline)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Lyric line over the name/artist subtitle, each scrolling on its own
+/// timeline: a new lyric line restarts only the lyric row, never the
+/// subtitle's marquee. The subtitle latches to "name - artist" once the
+/// track has shown a lyric, so empty/interlude lines don't flip it back
+/// to artist-only (and restart its scroll) mid-track.
+private struct MiniPlayerMarqueeText: View {
+    let track: MiniPlayerTrackSnapshot
+    let isInline: Bool
+    @State private var lyricLatchedTrackID: Int?
+
+    private var showsNameInSubtitle: Bool {
+        track.lyricText != nil || lyricLatchedTrackID == track.id
+    }
+
+    var body: some View {
+        SyncedMarqueePair(
+            resetKey: "\(track.id)-lyric-\(track.lyricText ?? track.name)-\(isInline)",
+            secondaryResetKey: "\(track.id)-subtitle-\(showsNameInSubtitle)-\(track.name)-\(track.artistNames)-\(isInline)",
+            spacing: 0,
+            alignment: .leading,
+            showsSecondary: !isInline
+        ) {
+            Text(track.lyricText ?? track.name)
+                .font(isInline ? .footnote.weight(.semibold) : .system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        } secondary: {
+            // Use primary with alpha instead of `.secondary` so iOS 26 Liquid Glass
+            // vibrancy does not delay rendering the artist name after dismissing Now Playing.
+            Text(showsNameInSubtitle ? "\(track.name) - \(track.artistNames)" : track.artistNames)
+                .font(.system(size: 12))
+                .foregroundStyle(.primary.opacity(0.62))
+                .lineLimit(1)
+        }
+        .onAppear {
+            if track.lyricText != nil { lyricLatchedTrackID = track.id }
+        }
+        .onChange(of: track.lyricText) { lyric in
+            if lyric != nil { lyricLatchedTrackID = track.id }
+        }
+        .onChange(of: track.id) { _ in
+            lyricLatchedTrackID = track.lyricText != nil ? track.id : nil
+        }
     }
 }
 

@@ -17,6 +17,11 @@ import AppKit
 /// play/pause scale animations) never cancel an in-flight marquee cycle.
 struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
     let resetKey: String
+    /// When set, the two rows run independent cycles: each row anchors to
+    /// its own reset key and scrolls on its own timeline, so the primary
+    /// changing (e.g. a new lyric line every few seconds) never restarts
+    /// the secondary's scroll. Nil keeps the original synced behaviour.
+    var secondaryResetKey: String? = nil
     var spacing: CGFloat = 1
     var alignment: HorizontalAlignment = .leading
     var showsSecondary: Bool = true
@@ -33,6 +38,8 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
     @State private var secondarySize: CGSize = .zero
     @State private var cycleAnchorKey: LoopKey?
     @State private var cycleStartTime: CFTimeInterval = CACurrentMediaTime()
+    @State private var secondaryAnchorKey: LoopKey?
+    @State private var secondaryStartTime: CFTimeInterval = CACurrentMediaTime()
 
     private var primaryOverflows: Bool {
         primarySize.width > containerWidth + 1 && containerWidth > 1
@@ -77,24 +84,66 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
         return longestScroll > 0 ? pauseDuration + longestScroll : 0
     }
 
+    private var isIndependent: Bool { secondaryResetKey != nil }
+
+    /// Per-row keys for independent mode: a row restarts only when its own
+    /// text/geometry changes, never because the other row changed.
+    private var primaryRowKey: LoopKey {
+        LoopKey(
+            resetKey: resetKey,
+            showsSecondary: true,
+            containerBucket: Int(containerWidth.rounded()),
+            primaryBucket: Int(primarySize.width.rounded()),
+            secondaryBucket: 0,
+            reduceMotion: reduceMotion
+        )
+    }
+
+    private var secondaryRowKey: LoopKey {
+        LoopKey(
+            resetKey: secondaryResetKey ?? resetKey,
+            showsSecondary: showsSecondary,
+            containerBucket: Int(containerWidth.rounded()),
+            primaryBucket: 0,
+            secondaryBucket: showsSecondary ? Int(secondarySize.width.rounded()) : 0,
+            reduceMotion: reduceMotion
+        )
+    }
+
+    private func rowCycleDuration(scrollDuration: Double) -> Double {
+        scrollDuration > 0 ? pauseDuration + scrollDuration : 0
+    }
+
     var body: some View {
-        let activeStartTime = cycleAnchorKey == loopKey ? cycleStartTime : CACurrentMediaTime()
+        let primaryStartTime = cycleAnchorKey == (isIndependent ? primaryRowKey : loopKey)
+            ? cycleStartTime : CACurrentMediaTime()
+        let secondaryStartTime = isIndependent
+            ? (secondaryAnchorKey == secondaryRowKey ? secondaryStartTime : CACurrentMediaTime())
+            : primaryStartTime
         VStack(alignment: alignment, spacing: spacing) {
             marqueeRow(
+                resetKey: resetKey,
                 overflows: primaryOverflows,
                 measuredSize: primarySize,
                 rowScrollDuration: primaryScrollDuration,
-                cycleStartTime: activeStartTime,
+                totalDuration: isIndependent
+                    ? rowCycleDuration(scrollDuration: primaryScrollDuration)
+                    : totalCycleDuration,
+                cycleStartTime: primaryStartTime,
                 onMeasure: { updateSize(&primarySize, to: $0) },
                 content: primary
             )
 
             if showsSecondary {
                 marqueeRow(
+                    resetKey: secondaryResetKey ?? resetKey,
                     overflows: secondaryOverflows,
                     measuredSize: secondarySize,
                     rowScrollDuration: secondaryScrollDuration,
-                    cycleStartTime: activeStartTime,
+                    totalDuration: isIndependent
+                        ? rowCycleDuration(scrollDuration: secondaryScrollDuration)
+                        : totalCycleDuration,
+                    cycleStartTime: secondaryStartTime,
                     onMeasure: { updateSize(&secondarySize, to: $0) },
                     content: secondary
                 )
@@ -109,18 +158,27 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
             }
         }
         .onAppear {
-            syncCycleAnchor(for: loopKey)
+            syncCycleAnchor(for: isIndependent ? primaryRowKey : loopKey)
+            if isIndependent { syncSecondaryAnchor(for: secondaryRowKey) }
         }
         .onChange(of: loopKey) { newKey in
-            syncCycleAnchor(for: newKey)
+            if !isIndependent { syncCycleAnchor(for: newKey) }
+        }
+        .onChange(of: primaryRowKey) { newKey in
+            if isIndependent { syncCycleAnchor(for: newKey) }
+        }
+        .onChange(of: secondaryRowKey) { newKey in
+            if isIndependent { syncSecondaryAnchor(for: newKey) }
         }
     }
 
     @ViewBuilder
     private func marqueeRow<RowContent: View>(
+        resetKey: String,
         overflows: Bool,
         measuredSize: CGSize,
         rowScrollDuration: Double,
+        totalDuration: Double,
         cycleStartTime: CFTimeInterval,
         onMeasure: @escaping (CGSize) -> Void,
         @ViewBuilder content: () -> RowContent
@@ -150,7 +208,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                     }
             }
             .overlay(alignment: frameAlignment) {
-                if overflows && !reduceMotion && containerWidth > 1 && totalCycleDuration > 0 {
+                if overflows && !reduceMotion && containerWidth > 1 && totalDuration > 0 {
                     let rowHeight = max(measuredSize.height, 16)
                     let spec = MarqueeAnimationSpec(
                         resetKey: resetKey,
@@ -160,7 +218,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                         gap: gap,
                         pauseDuration: pauseDuration,
                         rowScrollDuration: rowScrollDuration,
-                        totalDuration: totalCycleDuration,
+                        totalDuration: totalDuration,
                         cycleStartTime: cycleStartTime
                     )
                     MarqueeStripHost(spec: spec, colorScheme: colorScheme) {
@@ -182,6 +240,12 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
         guard cycleAnchorKey != key else { return }
         cycleAnchorKey = key
         cycleStartTime = CACurrentMediaTime()
+    }
+
+    private func syncSecondaryAnchor(for key: LoopKey) {
+        guard secondaryAnchorKey != key else { return }
+        secondaryAnchorKey = key
+        secondaryStartTime = CACurrentMediaTime()
     }
 
     private func updateContainerWidth(_ width: CGFloat) {
