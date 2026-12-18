@@ -389,6 +389,14 @@ extension ListeningLog {
     /// reaches `ListeningEvent.countsAsPlay` (30 seconds, or half a short song),
     /// so skipping through a queue cannot inflate the ranking.
     func playRanking(week: Bool, now: Date = .now, limit: Int = 100) -> [PlayRecordItem] {
+        Self.playRanking(events: events, tracks: tracks, week: week, now: now, limit: limit)
+    }
+
+    /// The ranking itself, pure over the log's contents so it is testable
+    /// without the store. Seconds from every listen break play-count ties,
+    /// including listens too short to count as a play.
+    nonisolated static func playRanking(events: [ListeningEvent], tracks: [Int: Track],
+                                        week: Bool, now: Date, limit: Int) -> [PlayRecordItem] {
         let cutoff = week ? now.addingTimeInterval(-7 * 24 * 3600) : .distantPast
         var plays: [Int: Int] = [:]
         var seconds: [Int: TimeInterval] = [:]

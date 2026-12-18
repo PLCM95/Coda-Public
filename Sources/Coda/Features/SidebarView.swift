@@ -496,16 +496,12 @@ struct AccountDetailsView: View {
     @Environment(\.openLogin) private var openLogin
     @Environment(\.openDestination) private var openDestination
     private var layout = ProfileDetailLayout()
-    @State private var recordsRefresh = PanelRefreshGate()
-    @State private var displayedAccount: String?
-    @State private var displayedRecordsKey = ""
     @State private var statisticsRevision = 0
     @State private var week = true
     @State private var records: [PlayRecordItem] = []
     @State private var weekRecords: [PlayRecordItem] = []
     @State private var allRecords: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
-    @State private var recordError: String?
 
     private let rankingOnly: Bool
 
@@ -579,30 +575,14 @@ struct AccountDetailsView: View {
             statisticsRevision += 1
         }
         .panelRefresh(key: "account:\(account.libraryRevision):\(statisticsRevision):\(listeningLog.events.count)") { force in
-            if displayedAccount != MusicProviderContext.shared.authenticationKey {
-                displayedAccount = MusicProviderContext.shared.authenticationKey
-                records = []
-                recordsRefresh.invalidate()
-            }
-            #if os(iOS)
+            // The ranking is local: it loads only on its own page and does
+            // not depend on the account, on either platform.
             if rankingOnly {
-                await loadRecords(force: force)
+                await loadRecords()
             } else {
                 await account.refreshLibrary(force: force)
                 await account.refreshSublists(force: force)
             }
-            #else
-            // Upstream loads ranking in parallel with the library refresh;
-            // kept as an unstructured Task per our concurrency refactor.
-            let rankingTask = Task { await loadRecords(force: force) }
-            await withTaskCancellationHandler {
-                await account.refreshLibrary(force: force)
-                await account.refreshSublists(force: force)
-                await rankingTask.value
-            } onCancel: {
-                rankingTask.cancel()
-            }
-            #endif
         }
     }
 
@@ -711,14 +691,6 @@ struct AccountDetailsView: View {
         }
     }
 
-    private var usesVerticalRanking: Bool {
-        #if os(iOS)
-        true
-        #else
-        rankingOnly
-        #endif
-    }
-
     private var rankingHeader: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Spacing.component) {
@@ -754,7 +726,7 @@ struct AccountDetailsView: View {
     /// Fades between periods and between the spinner and the loaded ranking.
     private var rankingSongs: some View {
         rankingSongsContent
-            .contentCrossfade(on: "\(isLoadingRecords)|\(recordError != nil)|\(records.isEmpty)")
+            .contentCrossfade(on: "\(isLoadingRecords)|\(records.isEmpty)")
     }
 
     @ViewBuilder
@@ -762,16 +734,13 @@ struct AccountDetailsView: View {
         if isLoadingRecords {
             ProgressView("正在加载排行")
                 .frame(maxWidth: .infinity, minHeight: 220)
-        } else if let recordError {
-            ErrorStateView(message: recordError) { Task { await loadRecords() } }
-                .frame(maxWidth: .infinity, minHeight: 220)
         } else if records.isEmpty {
             EmptyStateView(icon: "chart.bar.xaxis", title: "暂无本地听歌排行", subtitle: "在本机听满 30 秒的歌曲会进入排行")
                 .frame(maxWidth: .infinity, minHeight: 220)
         } else {
             let playCounts = Dictionary(records.map { ($0.song.id, $0.playCount) },
                                         uniquingKeysWith: { first, _ in first })
-            MusicTrackPanel(tracks: records.map(\.song), scrollsHorizontally: !usesVerticalRanking,
+            MusicTrackPanel(tracks: records.map(\.song), scrollsHorizontally: false,
                             context: .recents, showsRowSeparators: false, trailingText: { track in
                 playCounts[track.id].map { String(localized: "\($0) 次") }
             })
@@ -780,7 +749,7 @@ struct AccountDetailsView: View {
     }
 
     @MainActor
-    private func loadRecords(force: Bool = true) async {
+    private func loadRecords() async {
         // Local ranking from the listening log; no account or platform support needed.
         isLoadingRecords = !listeningLog.isLoaded
         await listeningLog.load()
@@ -790,7 +759,6 @@ struct AccountDetailsView: View {
         weekRecords = listeningLog.playRanking(week: true)
         allRecords = listeningLog.playRanking(week: false)
         records = week ? weekRecords : allRecords
-        recordError = nil
         isLoadingRecords = false
     }
 }

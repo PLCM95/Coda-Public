@@ -63,12 +63,7 @@ protocol PlatformRecentPlays: MusicPlatform {
 /// `.playRanking`: the account's most played songs.
 @MainActor
 protocol PlatformPlayRanking: MusicPlatform {
-    func playRanking(week: Bool) async throws -> [PlayRecordItem]
     func playRanking(uid: Int, week: Bool) async throws -> [PlayRecordItem]
-}
-
-extension PlatformPlayRanking {
-    func playRanking(uid: Int, week: Bool) async throws -> [PlayRecordItem] { try await playRanking(week: week) }
 }
 
 /// A listening ranking over several periods (QQ Music: day, week, month, year).

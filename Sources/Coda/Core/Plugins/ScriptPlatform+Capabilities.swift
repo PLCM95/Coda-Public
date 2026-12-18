@@ -735,17 +735,14 @@ extension ScriptPlatform: PlatformRankingPeriods, PlatformProfileStatistics {
         }
     }
 
-    func playRanking(week: Bool) async throws -> [PlayRecordItem] {
-        try records(try await checked("coda.stats@1", "getPlayRanking", .null, .bool(week)))
-    }
-
     func playRanking(uid: Int, week: Bool) async throws -> [PlayRecordItem] {
         let user: JSONValue = uid == 0 || String(uid) == activeUserID ? .null : .string(String(uid))
         return try records(try await checked("coda.stats@1", "getPlayRanking", user, .bool(week)))
     }
 
-    /// Empty when the plugin has no periods of its own: the account page then
-    /// offers 最近一周 / 全部时间.
+    /// Empty when the plugin has no periods of its own. Dormant plugin API:
+    /// the in-app ranking is local now, so nothing consumes these periods
+    /// yet; kept for plugin compatibility.
     var rankingPeriods: [(title: String, value: Int)] {
         (registration.capabilities["coda.stats@1"]?.values["periods"]?.array ?? []).compactMap { period in
             guard let title = period["title"]?.string, let value = period["value"]?.int else { return nil }
