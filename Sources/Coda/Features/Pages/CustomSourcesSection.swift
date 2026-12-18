@@ -83,8 +83,8 @@ final class CustomSourcesPresentation: ObservableObject {
         }
     }
 
-    func importLink(_ address: String) {
-        run { try await CustomSourceStore.shared.importOnline(address) }
+    func importLink(_ address: String, origin: String? = nil) {
+        run { try await CustomSourceStore.shared.importOnline(address, origin: origin) }
     }
 
     // MARK: - GitHub subscriptions
@@ -370,7 +370,7 @@ struct CustomSourcesSection: View {
             }
             if let address = source.sourceURL {
                 Button {
-                    presentation.importLink(address)
+                    presentation.importLink(address, origin: source.origin)
                 } label: {
                     Label("重新下载", systemImage: "arrow.down.circle")
                 }

@@ -60,9 +60,10 @@ struct GitHubSyncSummary: Equatable, Sendable {
 
 /// Subscriptions to GitHub repositories that host LX Music custom-source
 /// scripts. Syncing lists the repo tree, downloads the `.js` files that look
-/// like LX scripts and imports them through `CustomSourceStore`, so a script
-/// whose `@name` already exists is replaced in place (keeping its id and
-/// enabled state) and a new one is appended enabled.
+/// like LX scripts and imports them through `CustomSourceStore` with a
+/// provenance identity (owner/repo@branch/path), so only the script this
+/// subscription imported before is replaced in place (keeping its id and
+/// enabled state); a same-named manual source is never overwritten.
 ///
 /// Repositories are synced one at a time and scripts one at a time: each
 /// import also loads the script's runtime, and a sequential pass keeps the
@@ -260,11 +261,16 @@ public final class GitHubSourceSubscriptionStore: ObservableObject {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let expectedName = String(((headerName?.isEmpty == false ? headerName : nil)
                         ?? (fileName as NSString).deletingPathExtension).prefix(48))
-                    let replacesExisting = CustomSourceStore.shared.sources.contains { $0.name == expectedName }
+                    let origin = Self.origin(owner: working.owner, repo: working.repo,
+                                             branch: branch, path: path)
+                    let replacesExisting = CustomSourceStore.replacementIndex(
+                        in: CustomSourceStore.shared.sources, name: expectedName,
+                        origin: origin, adoptingIDs: Set(working.sourceIDs)) != nil
                     let source = try await CustomSourceStore.shared.importScript(
                         data, fileName: fileName,
                         sourceURL: Self.rawURL(owner: working.owner, repo: working.repo,
-                                               branch: branch, path: path)?.absoluteString)
+                                               branch: branch, path: path)?.absoluteString,
+                        origin: origin, adoptingIDs: Set(working.sourceIDs))
                     if replacesExisting { summary.updated += 1 } else { summary.imported += 1 }
                     if !working.sourceIDs.contains(source.id) { working.sourceIDs.append(source.id) }
                 } catch {
@@ -408,6 +414,12 @@ public final class GitHubSourceSubscriptionStore: ObservableObject {
             throw SubscriptionError.http(http.statusCode)
         }
         return data
+    }
+
+    /// Provenance identity of one script in one subscription. Owner/repo
+    /// are case-insensitive on GitHub; branch and path are not.
+    static func origin(owner: String, repo: String, branch: String, path: String) -> String {
+        "github:\(owner.lowercased())/\(repo.lowercased())@\(branch)/\(path)"
     }
 
     // MARK: - URLs

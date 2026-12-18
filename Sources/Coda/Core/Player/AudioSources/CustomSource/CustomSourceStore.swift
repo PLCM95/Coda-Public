@@ -12,6 +12,11 @@ struct CustomSource: Codable, Identifiable, Hashable, Sendable {
     var script: String
     /// Where an online import came from, for re-downloading.
     var sourceURL: String?
+    /// Provenance identity for managed imports (e.g. a GitHub subscription
+    /// script). `nil` is a manual import. Replacement is decided by this
+    /// identity, never by name alone, so a managed update cannot overwrite
+    /// a same-named manual source (or another subscription's script).
+    var origin: String? = nil
     var isEnabled: Bool
     var importedAt: Date
     /// Platforms and tiers from the last successful load, shown before loading again.
@@ -93,29 +98,48 @@ final class CustomSourceStore: ObservableObject {
 
     // MARK: - Import
 
-    /// Imports a script file; an existing source with the same name is replaced.
+    /// Imports a script file. A managed import (`origin` set) replaces only
+    /// the source with that provenance — or a legacy source the caller
+    /// already owns (`adoptingIDs`, from before provenance existed), which
+    /// is adopted in place. A manual import replaces only a same-named
+    /// manual source.
     @discardableResult
-    func importScript(_ data: Data, fileName: String, sourceURL: String? = nil) async throws -> CustomSource {
+    func importScript(_ data: Data, fileName: String, sourceURL: String? = nil,
+                      origin: String? = nil, adoptingIDs: Set<String> = []) async throws -> CustomSource {
         guard !data.isEmpty else { throw ImportError.empty }
         guard data.count <= Self.maximumScriptSize else { throw ImportError.tooLarge }
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
             throw ImportError.notScript
         }
-        let source = try upsert(script: text, fallbackName: (fileName as NSString).deletingPathExtension, sourceURL: sourceURL)
+        let source = try upsert(script: text, fallbackName: (fileName as NSString).deletingPathExtension, sourceURL: sourceURL, origin: origin, adoptingIDs: adoptingIDs)
         RunLog.info(.source, "导入音源 \(source.name) \(source.version)（\(sourceURL == nil ? "本地文件" : "在线链接")）")
         _ = try? await capabilities(of: source.id)
         return source
     }
 
-    /// Adds or replaces (by name) a source without loading it.
+    /// Which existing source an import replaces, if any. Pure so the
+    /// provenance rules are testable without the store.
+    nonisolated static func replacementIndex(in sources: [CustomSource], name: String,
+                                             origin: String?, adoptingIDs: Set<String>) -> Int? {
+        if let origin {
+            if let index = sources.firstIndex(where: { $0.origin == origin }) { return index }
+            // Legacy adoption: a source this subscription imported before
+            // provenance existed has no origin yet; claim it by id + name.
+            return sources.firstIndex { $0.origin == nil && $0.name == name && adoptingIDs.contains($0.id) }
+        }
+        return sources.firstIndex { $0.origin == nil && $0.name == name }
+    }
+
+    /// Adds or replaces a source without loading it.
     @discardableResult
-    private func upsert(script text: String, fallbackName: String, sourceURL: String?) throws -> CustomSource {
+    private func upsert(script text: String, fallbackName: String, sourceURL: String?,
+                        origin: String?, adoptingIDs: Set<String>) throws -> CustomSource {
         guard !text.isEmpty else { throw ImportError.empty }
         guard text.utf8.count <= Self.maximumScriptSize else { throw ImportError.tooLarge }
         guard text.contains("lx") else { throw ImportError.notScript }
         let header = Self.header(of: text)
         let name = header["name"].flatMap { $0.isEmpty ? nil : $0 } ?? (fallbackName.isEmpty ? String(localized: "未命名音源") : fallbackName)
-        let existing = sources.firstIndex { $0.name == String(name.prefix(48)) }
+        let existing = Self.replacementIndex(in: sources, name: String(name.prefix(48)), origin: origin, adoptingIDs: adoptingIDs)
         let source = CustomSource(
             id: existing.map { sources[$0].id } ?? UUID().uuidString,
             name: String(name.prefix(48)),
@@ -125,6 +149,7 @@ final class CustomSourceStore: ObservableObject {
             homepage: String((header["homepage"] ?? "").prefix(200)),
             script: text,
             sourceURL: sourceURL,
+            origin: origin,
             isEnabled: existing.map { sources[$0].isEnabled } ?? true,
             importedAt: Date(),
             capabilities: nil)
@@ -139,7 +164,7 @@ final class CustomSourceStore: ObservableObject {
         return source
     }
 
-    func importOnline(_ address: String) async throws -> CustomSource {
+    func importOnline(_ address: String, origin: String? = nil) async throws -> CustomSource {
         guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { throw ImportError.invalidURL }
         var request = URLRequest(url: url, timeoutInterval: 20)
@@ -148,7 +173,7 @@ final class CustomSourceStore: ObservableObject {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw ImportError.download(http.statusCode)
         }
-        return try await importScript(data, fileName: url.lastPathComponent, sourceURL: url.absoluteString)
+        return try await importScript(data, fileName: url.lastPathComponent, sourceURL: url.absoluteString, origin: origin)
     }
 
     /// Reads `@name`, `@version` and similar tags from the leading comment block.
