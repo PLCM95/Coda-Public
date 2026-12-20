@@ -66,15 +66,9 @@ struct StorageSpaceSections: View {
                 }
                 .accessibilityIdentifier("storageDownloadQuality")
 
-                DisclosureGroup {
-                    ForEach(cacheItems, id: \.self) { item in
-                        itemRow(item)
-                    }
-                } label: {
-                    groupLabel(title: String(localized: "缓存"), icon: "archivebox",
-                               detail: String(localized: "歌曲、图片与各类临时数据，删除后会在需要时重新获取。"),
-                               total: cacheItems.reduce(Int64(0)) { $0 + (bytes($1) ?? 0) })
-                }
+                cacheRow
+
+                itemRow(.appData(.analysis))
 
                 itemRow(.appData(.diagnostics))
 
@@ -140,15 +134,45 @@ struct StorageSpaceSections: View {
     }
 
 
-    /// Everything safe to delete and rebuild, grouped under 缓存.
-    /// Diagnostics stays its own row at the user's request.
+    /// Everything safe to delete and rebuild, merged into one 缓存 row
+    /// with a single global clear. Audio analysis and diagnostics stay
+    /// their own rows at the user's request.
     private var cacheItems: [StorageItem] {
         [.cache(.musicCache), .cache(.imageCache)]
-            + AppDataKind.visible.filter { $0.isDeletable && $0 != .diagnostics }.map { .appData($0) }
+            + AppDataKind.visible.filter { $0.isDeletable && $0 != .diagnostics && $0 != .analysis }.map { .appData($0) }
+    }
+    private var cacheTotal: Int64 { cacheItems.reduce(Int64(0)) { $0 + (bytes($1) ?? 0) } }
+    private var cacheRow: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.control) {
+            Label {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("缓存")
+                        Spacer()
+                        Text(model.snapshot == nil ? "—" : format(cacheTotal)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Text("歌曲、图片、歌词、歌单快照与各类临时数据，删除后会在需要时重新获取。")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } icon: {
+                Image(systemName: "archivebox")
+            }
+            if model.isClearingAllCache {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("删除", role: .destructive) { pendingDeletion = .allCache }
+                    .buttonStyle(.borderless)
+                    .disabled(busy || cacheTotal == 0)
+                    .accessibilityLabel(Text("删除全部缓存"))
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
     /// Display-only data, grouped under 其他; never gets a clear button.
     private var otherItems: [StorageItem] {
-        AppDataKind.visible.filter { !$0.isDeletable && $0 != .offlineIndex }.map { .appData($0) }
+        AppDataKind.visible.filter { !$0.isDeletable }.map { .appData($0) }
     }
     private func groupLabel(title: String, icon: String, detail: String, total: Int64) -> some View {
         Label {
@@ -194,7 +218,7 @@ struct StorageSpaceSections: View {
     }
     private var downloadsTotal: String {
         guard let snapshot = model.snapshot, !snapshot.unavailableCategories.contains(.downloads) else { return "—" }
-        return format(snapshot[.downloads] + (snapshot.appData[.offlineIndex] ?? 0))
+        return format(snapshot[.downloads])
     }
     private func size(_ category: StorageCategory) -> String {
         guard let snapshot = model.snapshot, !snapshot.unavailableCategories.contains(category) else { return "—" }
@@ -208,6 +232,8 @@ struct StorageSpaceSections: View {
     private func bytes(_ item: StorageItem) -> Int64? {
         guard let snapshot = model.snapshot else { return nil }
         switch item {
+        case .allCache:
+            return cacheTotal
         case .cache(let category):
             return snapshot.unavailableCategories.contains(category) ? nil : snapshot[category]
         case .appData(let kind):
@@ -216,6 +242,7 @@ struct StorageSpaceSections: View {
     }
     private func isClearing(_ item: StorageItem) -> Bool {
         switch item {
+        case .allCache: model.isClearingAllCache
         case .cache(let category): model.clearingCategory == category
         case .appData(let kind): model.clearingAppData == kind
         }
@@ -268,7 +295,7 @@ private struct StorageSpaceHost: ViewModifier {
             .confirmationDialog(pendingDeletion.map { String(localized: "删除\($0.title)？") } ?? "",
                                 isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
                                 titleVisibility: .visible, presenting: pendingDeletion) { item in
-                Button("删除", role: .destructive) { Task { await model.clear(item) } }
+                Button("删除", role: .destructive) { Task { if item == .allCache { await model.clearAllCache() } else { await model.clear(item) } } }
                 Button("取消", role: .cancel) {}
             } message: { item in
                 Text(item.detail)
@@ -299,6 +326,7 @@ extension View {
 extension StorageItem {
     var title: String {
         switch self {
+        case .allCache: String(localized: "全部缓存")
         case .cache(.imageCache): String(localized: "图片与歌词缓存")
         case .cache: String(localized: "歌曲缓存")
         case .appData(let kind): kind.title
@@ -307,6 +335,7 @@ extension StorageItem {
 
     var detail: String {
         switch self {
+        case .allCache: String(localized: "歌曲、图片、歌词、歌单快照、临时与网络缓存及更新安装包一并删除，联网时重新获取。音频分析与诊断记录不在此列。")
         case .cache(.imageCache): String(localized: "浏览时加载的封面、动态封面、图片与缓存歌曲的歌词。删除后保留已下载歌曲的封面与歌词，联网时重新获取。")
         case .cache: String(localized: "暂存最近播放的歌曲，包括汽水音乐解密后的音频，不含已下载音乐。")
         case .appData(let kind): kind.detail
@@ -315,6 +344,7 @@ extension StorageItem {
 
     var icon: String {
         switch self {
+        case .allCache: "archivebox"
         case .cache(.imageCache): "photo.on.rectangle"
         case .cache: "music.note"
         case .appData(let kind): kind.icon

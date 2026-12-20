@@ -34,6 +34,7 @@ enum AppDataKind: String, CaseIterable, Hashable {
 
 /// One row of the storage breakdown: a cache or a part of app data.
 enum StorageItem: Hashable {
+    case allCache
     case cache(StorageCategory)
     case appData(AppDataKind)
 
@@ -43,7 +44,7 @@ enum StorageItem: Hashable {
 
     var isDeletable: Bool {
         switch self {
-        case .cache: true
+        case .allCache, .cache: true
         case .appData(let kind): kind.isDeletable
         }
     }

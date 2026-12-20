@@ -9,6 +9,7 @@ final class StorageSpaceModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var isClearing = false
     @Published private(set) var clearingCategory: StorageCategory?
+    @Published private(set) var isClearingAllCache = false
     @Published private(set) var message: String?
     private let reader: StorageUsageReader
     private let audio: OfflineStore
@@ -115,9 +116,29 @@ final class StorageSpaceModel: ObservableObject {
 
     func clear(_ item: StorageItem) async {
         switch item {
+        case .allCache: await clearAllCache()
         case .cache(let category): await clear(category)
         case .appData(let kind): await clear(kind)
         }
+    }
+
+    /// One-click global cache clear: every merged cache item except
+    /// audio analysis and diagnostics, which stay separate rows.
+    /// Sequential through the existing per-item paths so each keeps
+    /// its own safeguards (recent-file window, WebKit cache types,
+    /// downloaded metadata sparing).
+    func clearAllCache() async {
+        guard !isClearing, !isLoading else { return }
+        isClearingAllCache = true
+        defer { isClearingAllCache = false }
+        await clear(.musicCache)
+        await clear(.imageCache)
+        for kind in AppDataKind.visible where kind.isDeletable && kind != .diagnostics && kind != .analysis {
+            await clear(kind)
+        }
+        message = String(localized: "全部缓存已清除")
+        RunLog.info(.storage, "全部缓存已清除")
+        await reload(clearMessage: false)
     }
 
     /// Deletes one rebuildable kind of app data. Folders are emptied rather

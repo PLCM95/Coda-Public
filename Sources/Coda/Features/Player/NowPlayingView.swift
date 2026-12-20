@@ -341,24 +341,34 @@ struct NowPlayingView: View {
         var utilityGap: CGFloat { 4 * scale }
         var utilityHeight: CGFloat { 50 * scale }
         var trackHeight: CGFloat { 7 * scale }
+        var lyricLineHeight: CGFloat { 34 * scale }
         var totalHeight: CGFloat { 280 * scale }
     }
 
     private func playbackControls<Utility: View>(width: CGFloat, animated: Bool = false,
                                                  metrics: ControlMetrics? = nil,
+                                                 showsLyricLine: Bool = false,
                                                  @ViewBuilder utility: () -> Utility) -> some View {
         let metrics = metrics ?? ControlMetrics(width: width)
         return VStack(spacing: 0) {
+            if showsLyricLine {
+                // Apple Music style: current lyric line above the scrubber
+                // on the artwork page only, display-only. Height is
+                // reserved even with no lyric so controls never jump.
+                NowPlayingLyricLine(cursor: player.lyricsCursor, player: player)
+                    .frame(height: metrics.lyricLineHeight)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             controlLayer(animated: animated, offset: 180, showDelay: 0.025, hideDelay: 0.075) {
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
                                    trackHeight: metrics.trackHeight,
                                    onQualityPopoverChanged: { qualityPopoverPresented = $0 })
             }
-            Color.clear.frame(height: metrics.progressGap)
+            Color.clear.frame(height: showsLyricLine ? metrics.progressGap * 0.4 : metrics.progressGap)
             controlLayer(animated: animated, offset: 165, showDelay: 0.05, hideDelay: 0.05) {
                 PlayerTransportControls(width: width, height: metrics.transportHeight)
             }
-            Color.clear.frame(height: metrics.transportGap)
+            Color.clear.frame(height: showsLyricLine ? metrics.transportGap * 0.45 : metrics.transportGap)
             controlLayer(animated: animated, offset: 148, showDelay: 0.075, hideDelay: 0.025) {
                 volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
             }
@@ -518,6 +528,8 @@ struct NowPlayingView: View {
         let bottomPadding: CGFloat = 8
         let availableHeight = max(0, size.height - topPadding - bottomPadding)
         let metrics = ControlMetrics(width: contentWidth)
+        // Lyric line height is reclaimed from the control gaps, so the
+        // cover keeps its size.
         let controlsHeight = metrics.progressHeight + metrics.progressGap
             + metrics.transportHeight + metrics.transportGap
             + metrics.volumeHeight + metrics.utilityGap + metrics.utilityHeight
@@ -598,7 +610,7 @@ struct NowPlayingView: View {
             // One controls tree remains in place for both content presentations.
             Group {
                 if showsFullControls {
-                    portraitPlaybackControls(width: width, allowsArtwork: true)
+                    portraitPlaybackControls(width: width, allowsArtwork: true, showsLyricLine: showsArtwork)
                 } else {
                     portraitUtilityBar(allowsArtwork: true)
                         .frame(width: portraitControlsWidth(availableWidth: width),
@@ -877,9 +889,11 @@ struct NowPlayingView: View {
     }
 
     private func portraitPlaybackControls(width: CGFloat, allowsArtwork: Bool,
-                                          metrics: ControlMetrics? = nil) -> some View {
+                                          metrics: ControlMetrics? = nil,
+                                          showsLyricLine: Bool = false) -> some View {
         let controlsWidth = portraitControlsWidth(availableWidth: width)
-        return playbackControls(width: controlsWidth, animated: true, metrics: metrics) {
+        return playbackControls(width: controlsWidth, animated: true, metrics: metrics,
+                                showsLyricLine: showsLyricLine) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
         }
         .background {
@@ -2476,3 +2490,21 @@ private struct DesktopPlayerHandle: View {
     #endif
 }
 #endif
+
+
+/// Current lyric line for the artwork page. Observes the cursor
+/// directly so line flips re-render only this row.
+private struct NowPlayingLyricLine: View {
+    @ObservedObject var cursor: LyricsCursor
+    let player: PlayerService
+
+    var body: some View {
+        Text(player.currentLyricLineText ?? " ")
+            .font(.system(size: 20, weight: .bold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .animation(.easeInOut(duration: 0.25), value: cursor.activeIndex)
+            .accessibilityHidden(player.currentLyricLineText == nil)
+    }
+}
