@@ -2,6 +2,7 @@
 // Adapted from youshen2/MeloX NowPlayingPortraitArtwork.swift at
 // 09713edb847a0f0a3515a34f779cc630d4fe5985. See ThirdPartyNotices/MeloX.md.
 import SwiftUI
+import UIKit
 
 #if os(iOS)
 /// Portrait artwork backed by the already-loaded cover image.
@@ -17,33 +18,26 @@ struct NowPlayingPortraitArtwork: View {
     let cornerRadius: CGFloat
 
     var body: some View {
-        // The rectangle sets the (square) bounds; the cover fills it from an
-        // overlay so non-square artwork is center-cropped instead of growing
-        // the view past the frame the parent assigned.
-        Rectangle().fill(.white.opacity(0.06))
-            .overlay {
-                if let image {
-                    Image(platformImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } else {
-                    Image(systemName: "music.note")
-                        .font(.system(size: 48, weight: .light))
-                        .foregroundStyle(.white.opacity(0.3))
-                }
+        // UIKit layer-backed cover (Apple Music route): corner radius
+        // and shadow are CALayer properties the render server
+        // interpolates on the GPU, instead of SwiftUI clipShape +
+        // shadow forcing an offscreen pass per frame while scaling.
+        PortraitArtworkLayerView(
+            image: image,
+            cornerRadius: cornerRadius,
+            shadowOpacity: Float(shadowOpacity),
+            shadowRadius: shadowRadius,
+            shadowOffsetY: shadowOffset,
+            shadowDelay: isArtworkPage ? 0.37 : 0,
+            reduceMotion: reduceMotion
+        )
+        .overlay {
+            if image == nil {
+                Image(systemName: "music.note")
+                    .font(.system(size: 48, weight: .light))
+                    .foregroundStyle(.white.opacity(0.3))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
-        // Shadow returns only after the 0.37s page travel settles:
-        // animating a large-radius shadow through the scale forces an
-        // offscreen pass every frame (visible judder at 120Hz, masked
-        // by screen recording's 60Hz lock). Leaving drops it at once.
-        .animation(reduceMotion ? nil
-                   : .easeInOut(duration: 0.2).delay(isArtworkPage ? 0.37 : 0),
-                   value: isArtworkPage)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
+        }
     }
 
     private var shadowOpacity: Double { isArtworkPage ? (isPlaying ? 0.34 : 0.18) : 0 }
@@ -66,3 +60,88 @@ struct PortraitLyricsEntranceID: Equatable {
     let prepared: Bool
 }
 #endif
+
+
+/// UIImageView whose layer carries the continuous corner radius and a
+/// shadowPath shadow; both animate as layer properties.
+private struct PortraitArtworkLayerView: UIViewRepresentable {
+    let image: PlatformImage?
+    let cornerRadius: CGFloat
+    let shadowOpacity: Float
+    let shadowRadius: CGFloat
+    let shadowOffsetY: CGFloat
+    let shadowDelay: TimeInterval
+    let reduceMotion: Bool
+
+    func makeUIView(context: Context) -> ArtworkUIView { ArtworkUIView() }
+
+    func updateUIView(_ view: ArtworkUIView, context: Context) {
+        view.apply(image: image, cornerRadius: cornerRadius,
+                   shadowOpacity: shadowOpacity, shadowRadius: shadowRadius,
+                   shadowOffsetY: shadowOffsetY, shadowDelay: shadowDelay,
+                   animated: !reduceMotion && context.transaction.animation != nil)
+    }
+
+    final class ArtworkUIView: UIView {
+        private let imageView = UIImageView()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = UIColor.white.withAlphaComponent(0.06)
+            layer.cornerCurve = .continuous
+            layer.shadowColor = UIColor.black.cgColor
+            imageView.contentMode = .scaleAspectFill
+            imageView.clipsToBounds = true
+            imageView.layer.cornerCurve = .continuous
+            addSubview(imageView)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            imageView.frame = bounds
+            layer.shadowPath = UIBezierPath(roundedRect: bounds,
+                                            cornerRadius: layer.cornerRadius).cgPath
+        }
+
+        func apply(image: PlatformImage?, cornerRadius: CGFloat,
+                   shadowOpacity: Float, shadowRadius: CGFloat,
+                   shadowOffsetY: CGFloat, shadowDelay: TimeInterval,
+                   animated: Bool) {
+            imageView.image = image
+            CATransaction.begin()
+            if animated {
+                CATransaction.setAnimationDuration(0.37)
+                CATransaction.setAnimationTimingFunction(
+                    CAMediaTimingFunction(name: .easeInEaseOut))
+            } else {
+                CATransaction.setDisableActions(true)
+            }
+            layer.cornerRadius = cornerRadius
+            imageView.layer.cornerRadius = cornerRadius
+            layer.shadowRadius = shadowRadius
+            layer.shadowOffset = CGSize(width: 0, height: shadowOffsetY)
+            layer.shadowPath = UIBezierPath(roundedRect: bounds,
+                                            cornerRadius: cornerRadius).cgPath
+            CATransaction.commit()
+
+            // Shadow returns after the travel settles (see fix39);
+            // leaving drops it immediately.
+            CATransaction.begin()
+            if animated {
+                let anim = CABasicAnimation(keyPath: "shadowOpacity")
+                anim.fromValue = layer.presentation()?.shadowOpacity ?? layer.shadowOpacity
+                anim.toValue = shadowOpacity
+                anim.duration = 0.2
+                anim.beginTime = CACurrentMediaTime() + shadowDelay
+                anim.fillMode = .backwards
+                layer.add(anim, forKey: "shadowOpacity")
+            } else {
+                CATransaction.setDisableActions(true)
+            }
+            layer.shadowOpacity = shadowOpacity
+            CATransaction.commit()
+        }
+    }
+}
