@@ -36,6 +36,13 @@ struct NowPlayingPortraitArtwork: View {
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
+        // Shadow returns only after the 0.37s page travel settles:
+        // animating a large-radius shadow through the scale forces an
+        // offscreen pass every frame (visible judder at 120Hz, masked
+        // by screen recording's 60Hz lock). Leaving drops it at once.
+        .animation(reduceMotion ? nil
+                   : .easeInOut(duration: 0.2).delay(isArtworkPage ? 0.37 : 0),
+                   value: isArtworkPage)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
     }
 
