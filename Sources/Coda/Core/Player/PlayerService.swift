@@ -601,7 +601,7 @@ final class PlayerService: ObservableObject {
         guard resumes else { return }
         engine.play()
         isPlaying = engine.state == .playing || engine.state == .loading
-        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: isPlaying ? 1 : 0)
     }
 
 
@@ -642,7 +642,7 @@ final class PlayerService: ObservableObject {
                 // the system releases our audio session.
                 engine.pause()
                 isPlaying = false
-                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: 0)
                 persistState()
             }
         case .ended:
@@ -653,7 +653,7 @@ final class PlayerService: ObservableObject {
             guard shouldResume else { return }
             engine.play()
             isPlaying = engine.state == .playing || engine.state == .loading
-            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+            NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: isPlaying ? 1 : 0)
         @unknown default:
             break
         }
@@ -750,7 +750,7 @@ final class PlayerService: ObservableObject {
             guard let self else { return }
             if waiting.drained {
                 isPlaying = false
-                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: 0)
             }
             ToastCenter.shared.show(message)
         }
@@ -842,7 +842,7 @@ final class PlayerService: ObservableObject {
         // Resuming near the end of a Qishui queue re-checks the background
         // prefetch (an in-flight batch was never cancelled by the pause).
         checkQishuiPrefetch()
-        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: isPlaying ? 1 : 0)
     }
 
     func pause() {
@@ -861,7 +861,7 @@ final class PlayerService: ObservableObject {
         engine.pause()
         isPlaying = false
         AudioSpectrum.shared.reset()
-        NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: 0)
         persistState()
     }
 
@@ -1420,7 +1420,7 @@ final class PlayerService: ObservableObject {
         zzTrace("finishSeek progress=\(progress)")
         updateLyricsCursor(at: progress)
         lyricsCursor.seekRevision &+= 1
-        NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
+        NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: Double(engine.rate))
         let completion = seekCompletion
         seekCompletion = nil
         completion?()
@@ -1813,7 +1813,7 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show(String(localized: "已经是最后一首了"))
             } else {
                 isPlaying = false
-                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: 0)
             }
         case .idle:
             break
@@ -3078,7 +3078,7 @@ final class PlayerService: ObservableObject {
                             durationMS: incoming.durationMS)
         isBuffering = engine.state == .loading
         NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
-        NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
+        NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: Double(engine.rate))
         updateLyricsCursor(at: progress)
         lyricsCursor.seekRevision &+= 1
         if isPlaying { scrobbleStartIfNeeded() }
@@ -3382,7 +3382,7 @@ final class PlayerService: ObservableObject {
         isPlaying = false
         isBuffering = false
         offlineIssue = .init(kind: .missingTrack, trackName: track.name)
-        NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        NowPlayingManager.shared.updateElapsed(livePlaybackTime, rate: 0)
     }
 
     func playNextAvailableOffline() {
