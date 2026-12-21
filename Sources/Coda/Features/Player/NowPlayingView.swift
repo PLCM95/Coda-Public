@@ -351,24 +351,29 @@ struct NowPlayingView: View {
                                                  @ViewBuilder utility: () -> Utility) -> some View {
         let metrics = metrics ?? ControlMetrics(width: width)
         return VStack(spacing: 0) {
-            if showsLyricLine {
-                // Apple Music style: current lyric line above the scrubber
-                // on the artwork page only, display-only. Height is
-                // reserved even with no lyric so controls never jump.
-                NowPlayingLyricLine(cursor: player.lyricsCursor, player: player)
-                    .frame(height: metrics.lyricLineHeight)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            // Apple Music style: current lyric line above the scrubber
+            // on the artwork page only, display-only. The row's height
+            // is reserved on both pages (empty on the lyrics page) so
+            // the controls sit at identical positions either way.
+            Group {
+                if showsLyricLine {
+                    NowPlayingLyricLine(cursor: player.lyricsCursor, player: player)
+                } else {
+                    Color.clear
+                }
             }
+            .frame(height: metrics.lyricLineHeight)
+            .frame(maxWidth: .infinity, alignment: .leading)
             controlLayer(animated: animated, offset: 180, showDelay: 0.025, hideDelay: 0.075) {
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
                                    trackHeight: metrics.trackHeight,
                                    onQualityPopoverChanged: { qualityPopoverPresented = $0 })
             }
-            Color.clear.frame(height: showsLyricLine ? metrics.progressGap * 0.4 : metrics.progressGap)
+            Color.clear.frame(height: metrics.progressGap * 0.4)
             controlLayer(animated: animated, offset: 165, showDelay: 0.05, hideDelay: 0.05) {
                 PlayerTransportControls(width: width, height: metrics.transportHeight)
             }
-            Color.clear.frame(height: showsLyricLine ? metrics.transportGap * 0.45 : metrics.transportGap)
+            Color.clear.frame(height: metrics.transportGap * 0.45)
             controlLayer(animated: animated, offset: 148, showDelay: 0.075, hideDelay: 0.025) {
                 volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
             }
@@ -592,6 +597,9 @@ struct NowPlayingView: View {
                     // exit pushes down fast, entry is a delayed fade in
                     // place (offset snaps back while invisible).
                     .offset(y: portraitPanelOffsetY)
+                    // Clip the pushed-down panel to its layout frame so
+                    // lyric rows never spill over the controls.
+                    .clipped()
                     .opacity(portraitPanelOpacity)
             }
             .frame(width: contentWidth)

@@ -756,7 +756,7 @@ private struct CenteredCircularAvatarPicker: View {
     }
 
     private func avatarCircle(for entry: LibraryAccountEntry, side: CGFloat) -> some View {
-        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:))) {
+        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:)), animated: false) {
             placeholderAvatar(side: side)
         }
         .frame(width: side, height: side)
@@ -917,7 +917,7 @@ private struct LibraryAvatarStack: View {
 
     @ViewBuilder
     private func avatar(_ entry: Entry) -> some View {
-        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:))) { placeholder }
+        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:)), animated: false) { placeholder }
     }
 
     private var placeholder: some View {
