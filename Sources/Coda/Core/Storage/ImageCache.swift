@@ -3,6 +3,9 @@ import Foundation
 import ImageIO
 import os
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
@@ -53,6 +56,29 @@ actor ImageCache {
         memory.totalCostLimit = 96 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        #if canImport(UIKit)
+        // Tiered memory trim: halving the cost limit on backgrounding
+        // lets NSCache evict oldest entries first; a memory warning
+        // clears the memory tier outright. Disk cache is untouched,
+        // so images reload locally without network.
+        let cache = memory
+        let fullLimit = cache.totalCostLimit
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: nil) { _ in
+            cache.totalCostLimit = fullLimit / 2
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: nil) { _ in
+            cache.totalCostLimit = fullLimit
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: nil) { _ in
+            cache.removeAllObjects()
+        }
+        #endif
     }
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
