@@ -695,6 +695,10 @@ final class PlayerService: ObservableObject {
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
               context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
+        // Every manual start funnels through here: tapping a song in any
+        // list, play-all and shuffle-play (via playShuffled). Automatic
+        // advances never call this, so they stay silent.
+        Haptics.fire(.startPlayback)
         RunLog.info(.playback, "播放列表 \(tracks.count) 首，从 \(PlaybackDiagnostics.name(track ?? tracks[0])) 开始")
         tracks.forEach { PlatformCatalogStore.shared.restore($0) }
         if let context { recordRecent(context) }
@@ -801,6 +805,7 @@ final class PlayerService: ObservableObject {
     }
 
     func playTrack(_ track: Track) {
+        Haptics.fire(.startPlayback)
         if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
             currentIndex = idx
             startPlaying(track)
@@ -828,6 +833,7 @@ final class PlayerService: ObservableObject {
             play(tracks: [track], source: .none)
             return
         }
+        Haptics.fire(.startPlayback)
         playNextList.removeAll { $0.id == track.id }
         playNextList.insert(track, at: 0)
         if isPlaying {
@@ -840,6 +846,7 @@ final class PlayerService: ObservableObject {
     }
 
     func togglePlayPause() {
+        Haptics.fire(.playPause)
         RunLog.info(.playback, isPlaying ? "点击暂停" : "点击播放 \(currentTrack.map(PlaybackDiagnostics.name) ?? "（无歌曲）")")
         if isLoadingQishuiFeed || fmLoadID != nil {
             pause()
@@ -893,11 +900,13 @@ final class PlayerService: ObservableObject {
     }
 
     func next() {
+        Haptics.fire(.skip)
         RunLog.info(.playback, "下一首（当前 \(currentTrack?.id ?? 0)）")
         advanceToNext(userInitiated: true)
     }
 
     func previous() {
+        Haptics.fire(.skip)
         RunLog.info(.playback, "上一首（当前 \(currentTrack?.id ?? 0)）")
         guard let idx = PlaybackAdvancePlan.previousIndex(
             queueCount: activeQueue.count, currentIndex: currentIndex,
@@ -1601,6 +1610,7 @@ final class PlayerService: ObservableObject {
 
     func toggleShuffle() {
         guard !isFMMode else { return }
+        Haptics.fire(.mode)
         shuffleEnabled.toggle()
         RunLog.info(.playback, "随机播放：\(shuffleEnabled ? "开" : "关")")
         guard let current = currentTrack else { return }
@@ -1615,6 +1625,7 @@ final class PlayerService: ObservableObject {
 
     func cycleRepeatMode() {
         guard !isFMMode else { return }
+        Haptics.fire(.mode)
         repeatMode = repeatMode.next
         RunLog.info(.playback, "循环模式：\(repeatMode.rawValue)")
         checkQishuiPrefetch()
@@ -1622,6 +1633,7 @@ final class PlayerService: ObservableObject {
 
     /// Jump to a track in the upcoming list (queue panel click).
     func jumpTo(_ track: Track) {
+        Haptics.fire(.startPlayback)
         if let nextIdx = playNextList.firstIndex(where: { $0.id == track.id }) {
             playNextList.removeSubrange(0...nextIdx)
             startPlaying(track)
@@ -1652,6 +1664,7 @@ final class PlayerService: ObservableObject {
     /// the listener clicked rather than its first occurrence.
     func jumpToUpcoming(at index: Int, matching trackID: Int) {
         guard let selected = upcomingCandidate(at: index, matching: trackID) else { return }
+        Haptics.fire(.startPlayback)
         switch selected.origin {
         case .inserted(let offset):
             playNextList.removeSubrange(0...offset)
@@ -1729,6 +1742,7 @@ final class PlayerService: ObservableObject {
         let switchesProvider = context.fmProvider != provider
         let switchesScene = qqScene?.id != qqFMSceneID || switchesProvider
         guard fmLoadID == nil, !isFMMode || !isPlaying || switchesScene else { return }
+        Haptics.fire(.startPlayback)
         context.fmProvider = provider
         if switchesProvider { fmUpcoming = [] }
         if provider == .qq {

@@ -155,6 +155,7 @@ struct LyricsPanel: View {
 
     private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
         Button {
+            Haptics.fire(.lyricSeek)
             player.seek(to: line.time - player.lyricsTimeOffset)
         } label: {
             VStack(alignment: .leading, spacing: Theme.Spacing.tight) {

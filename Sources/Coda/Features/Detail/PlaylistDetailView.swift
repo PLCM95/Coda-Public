@@ -521,6 +521,7 @@ struct PlaylistDetailView: View {
 
     private func toggleSubscribe(_ detail: PlaylistDetail) {
         guard !isSubscribing, canSubscribe(detail) else { return }
+        Haptics.fire(.favorite)
         let binding = MusicProviderContext.shared.authenticationKey
         let target = !detail.subscribed
         isSubscribing = true

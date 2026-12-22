@@ -229,6 +229,7 @@ struct LocateCurrentTrackButton: View {
 
     private func tap() {
         guard let currentTrackID else { return }
+        Haptics.fire(.locate)
         if isPending {
             cancelPending()
             return

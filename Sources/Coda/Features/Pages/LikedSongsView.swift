@@ -215,6 +215,7 @@ struct LikedSongsView: View {
             source.content.orderedTracks.contains { $0.id == track.id }
         }
         if isLocal && !inPlatformList {
+            Haptics.fire(.favorite)
             localFavorites.remove(track)
             ToastCenter.shared.show(String(localized: "已移除本地喜欢"))
             return
@@ -233,6 +234,7 @@ struct LikedSongsView: View {
             }
         }
         guard !account.isLiked(track.id) else { return }
+        Haptics.fire(.favorite)
         if let source = shown.first(where: { $0.provider == trackProvider }) {
             await source.content.remove(track)
         }

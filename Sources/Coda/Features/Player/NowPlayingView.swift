@@ -1149,6 +1149,7 @@ struct NowPlayingView: View {
             Spacer(minLength: 12)
             HStack(spacing: Theme.Spacing.small) {
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
+                    Haptics.fire(.panel)
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
                     }
@@ -1157,12 +1158,14 @@ struct NowPlayingView: View {
                 }
                 .disabled(player.currentTrack == nil)
                 iPadPanelButton("list.bullet", label: "待播清单", selected: iPadPanel == .queue && playlistTrack == nil) {
+                    Haptics.fire(.panel)
                     iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
                     playlistTrack = nil
                 }
                 iPadPanelButton("quote.bubble", label: "歌词",
                                 selected: iPadPanel == .lyrics && playlistTrack == nil
                                     && (!allowsArtwork || showsSingleColumnLyrics)) {
+                    Haptics.fire(.panel)
                     // Only the resident page layers animate. Do not propagate
                     // a layout animation into the lyric glyphs or volume slider.
                     var transaction = Transaction(animation: nil)
@@ -1427,6 +1430,7 @@ struct NowPlayingView: View {
     private func playbackPanelButtons(singleColumn: Bool = false) -> some View {
         HStack(spacing: Theme.Spacing.small) {
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
+                    Haptics.fire(.panel)
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
                     }
@@ -1435,10 +1439,12 @@ struct NowPlayingView: View {
                 }
                 .disabled(player.currentTrack == nil)
                 iPadPanelButton("list.bullet", label: "播放队列", selected: iPadPanel == .queue && playlistTrack == nil) {
+                    Haptics.fire(.panel)
                     iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
                     playlistTrack = nil
                 }
                 iPadPanelButton("quote.bubble", label: "歌词", selected: lyricsPanelSelected(singleColumn: singleColumn)) {
+                    Haptics.fire(.panel)
                     #if os(macOS)
                     // A second tap returns the single-column player to its large artwork.
                     showLyricsOnMobile = singleColumn ? !lyricsPanelSelected(singleColumn: true) : true
@@ -2237,6 +2243,7 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         }
         #if os(iOS)
         Button {
+            Haptics.fire(.panel)
             player.activePanel = player.activePanel == .queue ? nil : .queue
         } label: {
             Label("播放列表", systemImage: "list.bullet")
@@ -2468,6 +2475,7 @@ struct NowPlayingScrubber: View {
                 dragProgress = value * dragDuration
             }, onEnded: { value in
                 if isDragging, dragTrackID == player.currentTrack?.id {
+                    Haptics.fire(.scrubEnd)
                     player.seek(to: value * dragDuration)
                 }
                 cancelScrubbing()

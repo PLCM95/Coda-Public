@@ -814,6 +814,7 @@ private struct LocalFavoriteMenuItem: View {
     var body: some View {
         let contains = localFavorites.contains(track.id)
         Button(role: contains ? .destructive : nil) {
+            Haptics.fire(.favorite)
             let favorited = localFavorites.toggle(track)
             ToastCenter.shared.show(favorited
                 ? String(localized: "已收藏到「Coda 本地喜欢」")

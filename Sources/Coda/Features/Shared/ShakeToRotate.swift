@@ -40,7 +40,6 @@ public final class ShakeOrientationController {
         return queue
     }()
     private let detector = ShakeDetector()
-    private let haptics = UIImpactFeedbackGenerator(style: .medium)
     private var forcedMask: UIInterfaceOrientationMask?
     /// Watches a requested rotation until it lands, then pins it.
     private var geometryObservation: NSKeyValueObservation?
@@ -175,8 +174,7 @@ public final class ShakeOrientationController {
             target = gravityX > 0 ? .landscapeLeft : .landscapeRight
         }
         deviceOrientationAtSwitch = UIDevice.current.orientation
-        haptics.impactOccurred()
-        haptics.prepare()
+        Haptics.fire(.shake)
         rotate(scene, to: target)
     }
 

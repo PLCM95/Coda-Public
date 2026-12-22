@@ -219,6 +219,7 @@ struct AppleMusicLyricsColumn: View {
                                 fontSize: fontSize,
                                 viewportHeight: viewport.size.height
                             ) {
+                                Haptics.fire(.lyricSeek)
                                 seekFeedback = LyricSeekFeedback(
                                     index: index, revision: cursor.seekRevision &+ 1
                                 )

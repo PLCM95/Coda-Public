@@ -240,6 +240,7 @@ struct AdaptiveCapsulePlayerBar: View {
         let canCollect = provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
         if canCollect {
             Button {
+                Haptics.fire(.favorite)
                 #if os(macOS)
                 AddToPlaylistPresenter.shared.track = track
                 #else
@@ -296,6 +297,7 @@ struct AdaptiveCapsulePlayerBar: View {
                     active: player.activePanel == .lyrics,
                     disabled: !player.hasCurrentTrack
                 ) {
+                    Haptics.fire(.panel)
                     player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
                 }
                 AppleMusicPillIconButton(
@@ -305,6 +307,7 @@ struct AdaptiveCapsulePlayerBar: View {
                     active: player.activePanel == .queue,
                     disabled: !player.hasCurrentTrack || player.isFMMode
                 ) {
+                    Haptics.fire(.panel)
                     player.activePanel = player.activePanel == .queue ? nil : .queue
                 }
             }
@@ -525,6 +528,7 @@ private struct AppleMusicCapsuleScrubber: View {
             }
             .onEnded { value in
                 if isDragging, dragTrackID == player.currentTrack?.id {
+                    Haptics.fire(.scrubEnd)
                     let fraction = min(max(value.location.x / width, 0), 1)
                     player.seek(to: Double(fraction) * dragDuration)
                 }
@@ -787,6 +791,7 @@ private struct PlayerFavoriteButtonBody: View {
         let liked = track.map { account.isLiked($0.id) } ?? false
         Button {
             guard let track else { return }
+            Haptics.fire(.favorite)
             if let onOpen { onOpen(); return }
             #if os(macOS)
             AddToPlaylistPresenter.shared.track = track

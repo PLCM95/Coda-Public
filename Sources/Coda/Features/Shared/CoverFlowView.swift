@@ -315,8 +315,6 @@ private final class CoverFlowMotion {
     var target: CGFloat = 0
     private var ticker = CoverFlowTicker()
     #if os(iOS)
-    /// Made on first use; SwiftUI builds and drops many of these.
-    private lazy var feedback = UISelectionFeedbackGenerator()
     private var lastTick: CFTimeInterval = 0
     #endif
 
@@ -344,16 +342,15 @@ private final class CoverFlowMotion {
         let now = CACurrentMediaTime()
         guard now - lastTick > 0.035 else { return }
         lastTick = now
-        DispatchQueue.main.async { [self] in
-            feedback.selectionChanged()
-            feedback.prepare()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { Haptics.fire(.selectionTick) }
         }
         #endif
     }
 
     @MainActor func prepareFeedback() {
         #if os(iOS)
-        feedback.prepare()
+        Haptics.prepare()
         #endif
     }
 }

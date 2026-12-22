@@ -346,6 +346,7 @@ struct AddToPlaylistContent: View {
     }
 
     private func toggleLocal() {
+        Haptics.fire(.favorite)
         let name = String(localized: "Coda 本地喜欢")
         let favorited = localFavorites.toggle(track)
         ToastCenter.shared.show(favorited ? "已收藏到「\(name)」" : "已从「\(name)」中移除")
@@ -464,6 +465,7 @@ struct AddToPlaylistContent: View {
             await account.toggleLike(trackID: target.id)
             // toggleLike reports its own failures; only confirm a real change.
             guard account.isLiked(target.id) != wasLiked else { return }
+            Haptics.fire(.favorite)
             ToastCenter.shared.show(wasLiked ? "已从「\(name)」中移除" : "已收藏到「\(name)」")
             onClose()
         }
@@ -478,6 +480,7 @@ struct AddToPlaylistContent: View {
         perform(on: platform) { target in
             do {
                 try await MusicLibrary.playlistTracks(op: "del", playlistID: playlist.id, trackIDs: [target.id])
+                Haptics.fire(.favorite)
                 included.remove(playlist.id)
                 ToastCenter.shared.show("已从「\(playlist.name)」中移除")
                 onClose()
@@ -534,6 +537,7 @@ struct AddToPlaylistContent: View {
                     id = created
                 }
                 try await MusicLibrary.playlistTracks(op: "add", playlistID: id, trackIDs: [target.id])
+                Haptics.fire(.favorite)
                 ToastCenter.shared.show("已收藏到「\(name)」")
                 onClose()
                 await account.refreshLibrary()

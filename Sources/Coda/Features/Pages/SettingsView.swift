@@ -224,6 +224,7 @@ private struct GeneralSettingsPage: View {
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
                 }
+                toggle("振动反馈", detail: "播放、切歌、收藏等操作时振动", isOn: $settings.hapticFeedbackEnabled)
             }
             Section {
                 toggle("锁屏歌词", detail: "锁屏与控制中心显示当前歌词，副标题显示歌名与歌手", isOn: $settings.lockScreenLyrics)

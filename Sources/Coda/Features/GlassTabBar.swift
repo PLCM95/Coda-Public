@@ -617,7 +617,6 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private var isPanActive = false
         private var springGeneration = 0
         private let gap: CGFloat = 12
-        private let haptic = UIImpactFeedbackGenerator(style: .light)
         private var foregroundObserver: NSObjectProtocol?
 
         private enum Axis { case horizontal, vertical }
@@ -858,7 +857,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 isPanActive = true
                 springGeneration += 1
                 dragAxis = nil
-                haptic.prepare()
+                MainActor.assumeIsolated { Haptics.prepare() }
                 currentSlot.pauseMarquee()
 
             case .changed:
@@ -913,7 +912,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                     // No preview slot (FM refill / Qishui tail / offline):
                     // fire the advance and hold the carousel until the
                     // landing track reconciles through `update`.
-                    haptic.impactOccurred()
+                    MainActor.assumeIsolated { Haptics.fire(.skip) }
                     beginAwaitingCommit(direction: .next, expectedID: nil)
                     springBack()
                 } else {
@@ -944,7 +943,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 expectedID: incomingSnapshot.id,
                 previousAtCommit: previousSnapshot, nextAtCommit: nextSnapshot,
                 phase: .animating)
-            haptic.impactOccurred()
+            MainActor.assumeIsolated { Haptics.fire(.skip) }
             let pw = pageWidth
             let targetX: CGFloat = direction == .next ? -pw : pw
             UIView.animate(

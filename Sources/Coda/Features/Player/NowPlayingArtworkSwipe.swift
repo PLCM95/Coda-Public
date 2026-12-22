@@ -47,6 +47,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
 
     private func dragChanged(_ dx: CGFloat) {
         guard !isSettling else { return }
+        if offset == 0 { Haptics.prepare() }
         // No previous song: resist like a scroll view at its edge.
         offset = dx > 0 && !canGoPrevious ? dx * 0.3 : dx
     }
@@ -63,7 +64,7 @@ struct NowPlayingArtworkSwipe<Content: View>: View {
             return
         }
         let action = direction < 0 ? onNext : onPrevious
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        Haptics.fire(.skip)
         isSettling = true
         if reduceMotion {
             action()

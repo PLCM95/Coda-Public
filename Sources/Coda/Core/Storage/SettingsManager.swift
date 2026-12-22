@@ -255,6 +255,7 @@ final class SettingsManager: ObservableObject {
         static let lockScreenLyrics = "settings.lockScreenLyrics"
         static let liveActivityLyrics = "settings.liveActivityLyrics"
         static let lyricsAutoFullscreen = "settings.lyricsAutoFullscreen"
+        static let hapticFeedback = "settings.hapticFeedback"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let wideCoverFlowEnabled = "settings.wideCoverFlowEnabled"
@@ -532,6 +533,13 @@ final class SettingsManager: ObservableObject {
     @Published var lyricsAutoFullscreen: Bool {
         didSet { RunLog.setting("歌词页面自动全屏", oldValue, lyricsAutoFullscreen); UserDefaults.standard.set(lyricsAutoFullscreen, forKey: Keys.lyricsAutoFullscreen) }
     }
+
+    /// Tactile feedback for transport and other committed actions (see
+    /// `Haptics`). On unless turned off; governs every vibration in the
+    /// app, including swipe-to-skip, Cover Flow ticks and shake-to-rotate.
+    @Published var hapticFeedbackEnabled: Bool {
+        didSet { RunLog.setting("振动反馈", oldValue, hapticFeedbackEnabled); UserDefaults.standard.set(hapticFeedbackEnabled, forKey: Keys.hapticFeedback) }
+    }
     #endif
 
     /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
@@ -621,6 +629,7 @@ final class SettingsManager: ObservableObject {
         lockScreenLyrics = defaults.object(forKey: Keys.lockScreenLyrics) as? Bool ?? true
         liveActivityLyrics = defaults.object(forKey: Keys.liveActivityLyrics) as? Bool ?? true
         lyricsAutoFullscreen = defaults.bool(forKey: Keys.lyricsAutoFullscreen)
+        hapticFeedbackEnabled = defaults.object(forKey: Keys.hapticFeedback) as? Bool ?? true
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
