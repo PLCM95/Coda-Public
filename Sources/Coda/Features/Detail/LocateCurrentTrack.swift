@@ -27,6 +27,14 @@ final class CurrentTrackLocateState: ObservableObject {
         }
     }
 
+    /// A visible marker for any other track is stale by definition: the
+    /// anchor only ever sits on the current track's row. Clearing it on
+    /// track change keeps a missed visibility callback from hiding the
+    /// button for the next song.
+    func clearStaleVisible(currentTrackID: Int?) {
+        if let visibleTrackID, visibleTrackID != currentTrackID { self.visibleTrackID = nil }
+    }
+
     func flashHighlight(trackID: Int) {
         highlightTask?.cancel()
         withAnimation(.easeIn(duration: 0.2)) { highlightedTrackID = trackID }
@@ -51,6 +59,13 @@ struct CurrentTrackAnchorBackground: View {
             .id(CurrentTrackAnchorID(trackID: trackID))
             .onScrollVisibilityChange(threshold: 0.5) { isVisible in
                 state.rowVisibilityChanged(trackID: trackID, isVisible: isVisible)
+            }
+            // A lazy row can be torn down without a final visibility
+            // callback (fast scroll, search filter, track change moving
+            // the anchor). Without this the marker sticks at "on screen"
+            // and the locate button never comes back.
+            .onDisappear {
+                state.rowVisibilityChanged(trackID: trackID, isVisible: false)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -165,10 +180,11 @@ struct LocateCurrentTrackButton: View {
         }
         .animation(.easeInOut(duration: 0.25), value: showsButton)
         .animation(.easeInOut(duration: 0.25), value: isPending)
-        .onChange(of: currentTrackID) { _ in
+        .onChange(of: currentTrackID) { newTrackID in
             // A locate intent belongs to the song it was armed for.
             cancelPending()
             scrollGeneration += 1
+            state.clearStaleVisible(currentTrackID: newTrackID)
         }
         .onChange(of: displayedTracks.map(\.id)) { _ in resolvePending() }
         .onChange(of: loadedTracks.count) { _ in resolvePending() }

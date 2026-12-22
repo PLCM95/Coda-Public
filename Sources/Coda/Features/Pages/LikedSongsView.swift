@@ -42,6 +42,7 @@ struct LikedSongsView: View {
     #endif
     @State private var filter = ""
     @State private var showSearch = false
+    @StateObject private var locateState = CurrentTrackLocateState()
     @AppStorage("sort.likedSongs") private var sort: MusicLibrarySort = .original
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
@@ -78,6 +79,7 @@ struct LikedSongsView: View {
         }.joined(separator: "\n")
         let single = provider.flatMap { _ in shown.first }
 
+        ScrollViewReader { proxy in
         SongCollectionSplitPage {
             if isLoading && provider == nil {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
@@ -138,9 +140,30 @@ struct LikedSongsView: View {
                     },
                     onPlayTrack: single == nil ? {
                         RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
-                    } : nil
+                    } : nil,
+                    locateState: locateState
                 )
             }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            LocateCurrentTrackButton(
+                displayedTracks: displayed,
+                loadedTracks: queue,
+                isInCollection: { trackID in
+                    queue.contains { $0.id == trackID }
+                        || shown.contains { $0.content.detail?.trackIds.contains { $0.id == trackID } ?? false }
+                },
+                isLoading: shown.contains { $0.content.isLoading },
+                isLoadingMore: shown.contains { $0.content.isLoadingMore },
+                state: locateState,
+                proxy: proxy
+            ) {
+                filter = ""
+                withAnimation(AppAnimation.standard) { showSearch = false }
+            }
+            .padding(.trailing, Theme.Spacing.page)
+            .padding(.bottom, Theme.Spacing.component)
+        }
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
