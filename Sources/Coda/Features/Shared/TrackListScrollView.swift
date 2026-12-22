@@ -187,6 +187,8 @@ struct MusicTrackPanel: View {
     var selection: Binding<Set<Int>>? = nil
     var onPlayTrack: (() -> Void)? = nil
     var tapAction: TrackTapAction = .playQueue
+    /// Opt-in "locate current track" anchor for detail-page lists.
+    var locateState: CurrentTrackLocateState? = nil
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.musicLibraryContentWidth) private var contentWidth
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = Theme.Layout.trackRowHeight
@@ -200,13 +202,21 @@ struct MusicTrackPanel: View {
     var body: some View {
         if scrollsHorizontally {
             horizontalShelf
+        } else if locateState != nil {
+            // Only locating lists subscribe to the playback snapshot, and
+            // only through this wrapper, so the panel itself stays static.
+            LocateTrackIDReader { locateTrackID in
+                songList(locateTrackID: locateTrackID)
+                    .musicLibraryTrackPanel(true)
+            }
         } else {
             songList()
                 .musicLibraryTrackPanel(true)
         }
     }
 
-    private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil) -> TrackListView {
+    private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil,
+                          locateTrackID: Int? = nil) -> TrackListView {
         TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: style,
                       showsLikeButton: showsLikeButton, showsAlbumSubtitle: showsAlbumSubtitle,
                       showsMoreMenu: showsMoreMenu, omittedArtistName: omittedArtistName,
@@ -224,7 +234,9 @@ struct MusicTrackPanel: View {
                       selection: selection,
                       horizontalLayout: horizontalLayout,
                       tapAction: tapAction,
-                      onPlayTrack: onPlayTrack)
+                      onPlayTrack: onPlayTrack,
+                      locateTrackID: locateTrackID,
+                      locateState: locateState)
     }
 
     private var usesSingleLineAlbumRow: Bool {

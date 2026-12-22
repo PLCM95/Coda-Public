@@ -21,7 +21,7 @@ enum RecommendationContext {
 
 /// Song rows need playback identity and indicator state, never the playback clock.
 @MainActor
-private final class TrackRowPlaybackState: ObservableObject {
+final class TrackRowPlaybackState: ObservableObject {
     struct Snapshot: Equatable {
         var trackID: Int?
         var isPlaying: Bool
@@ -1143,6 +1143,10 @@ struct TrackListView: View {
     /// replacing the queue.
     var tapAction: TrackTapAction = .playQueue
     var onPlayTrack: (() -> Void)? = nil
+    /// Opt-in "locate current track": the first row matching this ID carries
+    /// the scroll anchor. Nil (every other list) leaves rows untouched.
+    var locateTrackID: Int? = nil
+    var locateState: CurrentTrackLocateState? = nil
 
     // Playback state belongs to TrackRow; the list only starts playback.
     private let player = PlayerService.shared
@@ -1169,7 +1173,7 @@ struct TrackListView: View {
                     // its loading skeleton, whatever the track count.
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: MusicLibraryTrackLayout.dividedColumnSpacing), count: columns),
                               alignment: .leading, spacing: rowSpacing) {
-                        rows(in: tracks.indices)
+                        rows(in: tracks.indices, locateAnchorIndex: locateAnchorIndex)
                     }
                     .overlay {
                         if showsColumnSeparator {
@@ -1183,7 +1187,9 @@ struct TrackListView: View {
                         }
                     }
                 } else {
-                    LazyVStack(spacing: rowSpacing) { rows(in: tracks.indices) }
+                    LazyVStack(spacing: rowSpacing) {
+                        rows(in: tracks.indices, locateAnchorIndex: locateAnchorIndex)
+                    }
                 }
             #if os(macOS)
             case .singleRow(let index):
@@ -1240,13 +1246,20 @@ struct TrackListView: View {
         }
     }
 
-    private func rows(in range: Range<Int>) -> some View {
+    /// First occurrence of the current track, resolved once per list body so
+    /// visible rows never scan the list to decide who carries the anchor.
+    private var locateAnchorIndex: Int? {
+        guard locateState != nil, let locateTrackID else { return nil }
+        return tracks.firstIndex { $0.id == locateTrackID }
+    }
+
+    private func rows(in range: Range<Int>, locateAnchorIndex: Int?) -> some View {
         ForEach(LazyIndexedRows(tracks: tracks, rowIDs: rowIDs, range: range)) { element in
-            row(at: element.index)
+            row(at: element.index, isLocateAnchor: element.index == locateAnchorIndex)
         }
     }
 
-    private func row(at index: Int) -> some View {
+    private func row(at index: Int, isLocateAnchor: Bool = false) -> some View {
         let track = tracks[index]
         let recommendationHandler = onRecommendationReduced
         let row = TrackRow(
@@ -1292,6 +1305,11 @@ struct TrackListView: View {
                 .accessibilityValue(selected ? Text("已选择") : Text("未选择"))
                 .accessibilityIdentifier("select-download-\(track.id)")
             } else { row }
+        }
+        .background {
+            if isLocateAnchor, let locateState {
+                CurrentTrackAnchorBackground(state: locateState, trackID: track.id)
+            }
         }
         .onAppear {
             if index == tracks.count - 1 { onLastTrackAppear?() }

@@ -23,8 +23,9 @@ enum CustomSourcePriority: Int, Sendable {
     }
 }
 
-/// Per script and platform, how often a lookup worked (to try the likely one
-/// first) and which tiers never come back (to stop asking for them).
+/// Per script and platform, how often a lookup worked and how long a
+/// successful one took (to try the likely, quick one first), and which tiers
+/// never come back (to stop asking for them).
 @MainActor
 final class CustomSourceStats {
     static let shared = CustomSourceStats()
@@ -39,6 +40,13 @@ final class CustomSourceStats {
         var ok = 0
         var miss = 0
         var tokens: [String: TokenStats] = [:]
+        /// Seconds a successful lookup took, exponentially weighted; nil
+        /// until the second sample (the first is discarded, see `note`).
+        /// Optional so a `usage.json` written before latency was recorded
+        /// still decodes.
+        var latencyEWMA: Double?
+        /// Successful lookups timed, the discarded first one included.
+        var latencySamples: Int?
     }
 
     struct Entry: Codable, Equatable {
@@ -61,14 +69,31 @@ final class CustomSourceStats {
         }
     }
 
-    /// What a request found, for ranking platforms and tiers; nil records nothing.
-    func note(_ id: String, platform: String, token: String, found: Bool?) {
+    /// What a request found, for ranking platforms and tiers; nil records
+    /// nothing. `latency` is how long a successful lookup took, from asking
+    /// the script to the first audio bytes; failures pass none, so a timeout
+    /// (whose length is the deadline, not the script) never feeds the average
+    /// and is punished through the success rate alone.
+    func note(_ id: String, platform: String, token: String, found: Bool?, latency: TimeInterval? = nil) {
         guard let found else { return }
         var stats = entries[id, default: Entry()].platforms[platform] ?? PlatformStats()
         var tier = stats.tokens[token] ?? TokenStats()
         if found {
             stats.ok += 1
             tier.ok += 1
+            if let latency, latency.isFinite {
+                // The first sample is discarded: a script's first lookup
+                // can take explosively longer than every one after it, and
+                // seeding the average with it would rank a quick script as
+                // slow for many songs. Later samples are clamped so one
+                // stall cannot dominate either.
+                let seen = (stats.latencySamples ?? 0) + 1
+                stats.latencySamples = seen
+                if seen > 1 {
+                    let sample = min(max(latency, 0.2), 8)
+                    stats.latencyEWMA = stats.latencyEWMA.map { $0 + 0.25 * (sample - $0) } ?? sample
+                }
+            }
         } else {
             stats.miss += 1
             tier.miss += 1
@@ -85,6 +110,18 @@ final class CustomSourceStats {
     func successRate(_ id: String, platform: String) -> Double {
         guard let stats = entries[id]?.platforms[platform] else { return 0.5 }
         return Double(stats.ok + 1) / Double(stats.ok + stats.miss + 2)
+    }
+
+    /// Ranking points taken off for slowness: nothing at half a second or
+    /// under, a point per further second, four at most — enough to order
+    /// otherwise alike entries for prefetch, never enough to outweigh the
+    /// own-platform, last-chosen or known-address bonuses. Nothing until
+    /// three samples have counted (the discarded first makes four timed
+    /// successes), so a new script is not judged on one or two lookups.
+    func latencyPenalty(_ id: String, platform: String) -> Double {
+        guard let stats = entries[id]?.platforms[platform],
+              let ewma = stats.latencyEWMA, (stats.latencySamples ?? 0) >= 4 else { return 0 }
+        return min(max(ewma - 0.5, 0), 4)
     }
 
     /// A tier the script declares but has never served here, missed three

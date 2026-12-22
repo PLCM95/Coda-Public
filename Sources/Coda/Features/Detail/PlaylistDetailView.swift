@@ -65,6 +65,7 @@ struct PlaylistDetailView: View {
     @State private var playlistName = ""
     @Environment(\.dismiss) private var dismiss
     @State private var searchFocused = false
+    @StateObject private var locateState = CurrentTrackLocateState()
     #if os(iOS)
     @State private var showSearch = false
     #endif
@@ -137,7 +138,27 @@ struct PlaylistDetailView: View {
                 .panelRefresh(key: "playlist:\(playlistID):\(account.libraryRevision):\(downloads.network.isKnown):\(downloads.network.connected)") {
                     await loadPlaylist(force: $0)
                 }
-
+                .overlay(alignment: .bottomTrailing) {
+                    LocateCurrentTrackButton(
+                        displayedTracks: model.loadedScope == account.offlineScope ? model.filteredTracks : [],
+                        loadedTracks: model.loadedScope == account.offlineScope ? model.orderedTracks : [],
+                        isInCollection: { trackID in
+                            displayedDetail?.trackIds.contains { $0.id == trackID } ?? false
+                        },
+                        isLoading: model.isLoading,
+                        isLoadingMore: model.isLoadingMore,
+                        state: locateState,
+                        proxy: proxy
+                    ) {
+                        model.filter = ""
+                        searchFocused = false
+                        #if os(iOS)
+                        withAnimation(AppAnimation.standard) { showSearch = false }
+                        #endif
+                    }
+                    .padding(.trailing, Theme.Spacing.page)
+                    .padding(.bottom, Theme.Spacing.component)
+                }
         }
         .phoneCoverFlow(title: displayedDetail?.name ?? "", tracks: model.loadedScope == account.offlineScope ? playable : [],
                         isLoading: model.isLoading, cover: displayedDetail?.coverURL, source: displayedDetail?.playSource ?? .playlist(playlistID),
@@ -267,7 +288,8 @@ struct PlaylistDetailView: View {
                             removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
                             onRemoved: { track in Task { await model.remove(track) } },
                             recommendationContext: recommendationContext,
-                            onRecommendationReduced: { model.replaceRecommendation($0, with: $1) }
+                            onRecommendationReduced: { model.replaceRecommendation($0, with: $1) },
+                            locateState: locateState
                         )
                     }
 

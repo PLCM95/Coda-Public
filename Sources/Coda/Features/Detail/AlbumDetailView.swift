@@ -18,6 +18,7 @@ struct AlbumDetailView: View {
     @State private var searchFocused = false
     @State private var showSearch = false
     @State private var isSubscribing = false
+    @StateObject private var locateState = CurrentTrackLocateState()
     #if os(iOS)
     @State private var motionCoverURL: URL?
     @ObservedObject private var settings = SettingsManager.shared
@@ -85,7 +86,30 @@ struct AlbumDetailView: View {
         Group {
             if let savedCollectionID, !downloads.network.connected || errorMessage != nil {
                 DownloadedMusicView(collectionID: savedCollectionID)
-            } else { onlineContent }
+            } else {
+                ScrollViewReader { proxy in
+                    onlineContent
+                        .overlay(alignment: .bottomTrailing) {
+                            LocateCurrentTrackButton(
+                                displayedTracks: displayedTracks,
+                                loadedTracks: tracks,
+                                isInCollection: { trackID in tracks.contains { $0.id == trackID } },
+                                isLoading: isLoading,
+                                isLoadingMore: false,
+                                state: locateState,
+                                proxy: proxy
+                            ) {
+                                filter = ""
+                                searchFocused = false
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    showSearch = false
+                                }
+                            }
+                            .padding(.trailing, Theme.Spacing.page)
+                            .padding(.bottom, Theme.Spacing.component)
+                        }
+                }
+            }
         }
         .panelRefresh(key: "album:\(albumID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") { force in
             if downloads.network.connected || savedCollectionID == nil || force { await load(force: force) }
@@ -160,7 +184,8 @@ struct AlbumDetailView: View {
                                             showsLikeButton: true,
                                             showsAlbumSubtitle: false,
                                             showsMoreMenu: true,
-                                            omittedArtistName: albumArtistName)
+                                            omittedArtistName: albumArtistName,
+                                            locateState: locateState)
                         }
                     }
                     if !otherAlbums.isEmpty {

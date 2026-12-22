@@ -28,7 +28,7 @@ struct NowPlayingPortraitArtwork: View {
             shadowOpacity: Float(shadowOpacity),
             shadowRadius: shadowRadius,
             shadowOffsetY: shadowOffset,
-            shadowDelay: isArtworkPage ? 0.37 : 0,
+            shadowDelay: isArtworkPage ? 0.20 : 0,
             reduceMotion: reduceMotion
         )
         .overlay {
@@ -63,15 +63,31 @@ struct PortraitLyricsEntranceID: Equatable {
 
 
 /// UIImageView whose layer carries the continuous corner radius and a
-/// shadowPath shadow; both animate as layer properties.
-private struct PortraitArtworkLayerView: UIViewRepresentable {
+/// shadowPath shadow. Corner radius and shadow geometry are
+/// Animatable, so SwiftUI interpolates them on the very same spring
+/// that travels the cover (and retargets them with it on a mid-travel
+/// reversal) instead of a separate CATransaction easeInEaseOut whose
+/// velocity profile disagreed with the travel and made the cover's
+/// edge breathe. Only the shadow's opacity keeps its own clock (see
+/// apply): it fades in over the travel's last stretch and out at
+/// once on leaving, so no shadow trails the moving cover (fix39).
+private struct PortraitArtworkLayerView: UIViewRepresentable, Animatable {
     let image: PlatformImage?
-    let cornerRadius: CGFloat
+    var cornerRadius: CGFloat
     let shadowOpacity: Float
-    let shadowRadius: CGFloat
-    let shadowOffsetY: CGFloat
+    var shadowRadius: CGFloat
+    var shadowOffsetY: CGFloat
     let shadowDelay: TimeInterval
     let reduceMotion: Bool
+
+    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
+        get { AnimatablePair(cornerRadius, AnimatablePair(shadowRadius, shadowOffsetY)) }
+        set {
+            cornerRadius = newValue.first
+            shadowRadius = newValue.second.first
+            shadowOffsetY = newValue.second.second
+        }
+    }
 
     func makeUIView(context: Context) -> ArtworkUIView { ArtworkUIView() }
 
@@ -84,6 +100,10 @@ private struct PortraitArtworkLayerView: UIViewRepresentable {
 
     final class ArtworkUIView: UIView {
         private let imageView = UIImageView()
+        /// Last shadow-opacity target; apply runs every frame of the
+        /// travel, and the opacity fade must start once per target
+        /// change, not restart on every interpolated frame.
+        private var shadowOpacityTarget: Float?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -110,14 +130,10 @@ private struct PortraitArtworkLayerView: UIViewRepresentable {
                    shadowOffsetY: CGFloat, shadowDelay: TimeInterval,
                    animated: Bool) {
             imageView.image = image
+            // SwiftUI drives these per frame through animatableData;
+            // implicit layer actions would double-animate them.
             CATransaction.begin()
-            if animated {
-                CATransaction.setAnimationDuration(0.37)
-                CATransaction.setAnimationTimingFunction(
-                    CAMediaTimingFunction(name: .easeInEaseOut))
-            } else {
-                CATransaction.setDisableActions(true)
-            }
+            CATransaction.setDisableActions(true)
             layer.cornerRadius = cornerRadius
             imageView.layer.cornerRadius = cornerRadius
             layer.shadowRadius = shadowRadius
@@ -126,20 +142,30 @@ private struct PortraitArtworkLayerView: UIViewRepresentable {
                                             cornerRadius: cornerRadius).cgPath
             CATransaction.commit()
 
-            // Shadow returns after the travel settles (see fix39);
-            // leaving drops it immediately.
-            CATransaction.begin()
-            if animated {
+            // Shadow opacity on its own clock, once per target change:
+            // entering the artwork page it fades in over the travel's
+            // last 0.12s (shadowDelay is travel minus that fade, so it
+            // lands with the cover instead of trailing it — fix39's
+            // no-drag intent without the post-landing tail); leaving
+            // fades it out over the same 0.12s; play/pause retargets
+            // between two visible values with no delay.
+            guard shadowOpacityTarget != shadowOpacity else { return }
+            let previousTarget = shadowOpacityTarget
+            shadowOpacityTarget = shadowOpacity
+            if animated, let previousTarget {
                 let anim = CABasicAnimation(keyPath: "shadowOpacity")
                 anim.fromValue = layer.presentation()?.shadowOpacity ?? layer.shadowOpacity
                 anim.toValue = shadowOpacity
-                anim.duration = 0.2
-                anim.beginTime = CACurrentMediaTime() + shadowDelay
+                anim.duration = previousTarget == 0 || shadowOpacity == 0 ? 0.12 : 0.32
+                anim.beginTime = CACurrentMediaTime() + (previousTarget == 0 ? shadowDelay : 0)
+                anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 anim.fillMode = .backwards
                 layer.add(anim, forKey: "shadowOpacity")
             } else {
-                CATransaction.setDisableActions(true)
+                layer.removeAnimation(forKey: "shadowOpacity")
             }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             layer.shadowOpacity = shadowOpacity
             CATransaction.commit()
         }

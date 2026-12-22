@@ -69,7 +69,8 @@ struct CustomAudioSource: AudioSource {
     /// Every enabled script on every platform Coda can find the song on, each
     /// a separate entry, most likely first: an address already known that
     /// serves the tier, the one the song last played from, the track's own
-    /// platform, then each platform by how often the script found songs there.
+    /// platform, then each platform by how often and how quickly the script
+    /// found songs there.
     static func entries(_ query: AudioSourceQuery, quality: AudioQuality, spatial: Bool = false,
                         store: CustomSourceStore = .shared) async -> [Entry] {
         let goal = QualityRace.Goal(wanted: quality, spatial: spatial)
@@ -83,6 +84,7 @@ struct CustomAudioSource: AudioSource {
                 let declared = script.capabilities ?? everyPlatform
                 return platforms(for: query.origin, declared: declared).map { platform in
                     var score = stats.successRate(script.id, platform: platform) * 10
+                        - stats.latencyPenalty(script.id, platform: platform)
                     if platform == platforms(for: query.origin, declared: everyPlatform).first { score += 20 }
                     if last?.sourceID == script.id, last?.platform == platform { score += 50 }
                     let known = tokenOrder.compactMap { token -> AudioSourceStream? in
@@ -422,8 +424,12 @@ struct CustomAudioSource: AudioSource {
                 let answer = found
                 await MainActor.run {
                     CustomSourceResults.shared.record(query, pin, .found(answer))
+                    // An address whose server never answered the check is
+                    // neither a success nor a timed sample: its elapsed is
+                    // mostly the probe waiting, not the script answering.
                     CustomSourceStats.shared.note(pin.sourceID, platform: pin.platform, token: pin.token,
-                                                  found: answer.stream.quality == nil ? nil : true)
+                                                  found: answer.stream.quality == nil ? nil : true,
+                                                  latency: answer.stream.quality == nil ? nil : answer.elapsed)
                 }
                 return answer
             } catch {

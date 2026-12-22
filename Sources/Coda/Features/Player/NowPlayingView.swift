@@ -6,12 +6,14 @@ import SwiftUI
 // NowPlayingMotionSpec.swift and the shared overlay in NowPlayingView.swift.
 // See ThirdPartyNotices/MeloX.md for renderer adaptations.
 private enum PortraitPageMotion {
-    /// Apple Music's measured artwork travel: ~0.37s both directions.
+    /// Artwork travel: 0.32s both directions (trimmed from Apple
+    /// Music's measured ~0.37s; the sequenced clocks below shrink
+    /// with it so every tail lands by ~0.35s).
     /// The other elements are deliberately NOT on this clock — Apple
     /// sequences them around the cover (see below), which is what keeps
     /// the header from flying across the lyrics.
     static func pageSwitch(reduced: Bool) -> Animation? {
-        reduced ? nil : .smooth(duration: 0.37)
+        reduced ? nil : .smooth(duration: 0.32)
     }
 
     static func smooth(duration: Double) -> Animation {
@@ -35,16 +37,16 @@ private enum PortraitPageMotion {
     /// farther than the header (~0.13s), so the header never crosses
     /// visible lyrics. Entry: zero displacement — the offset snaps
     /// back while invisible, then the panel fades in place starting
-    /// ~0.15s into the cover shrink, overlapping its tail so the
+    /// ~0.14s into the cover shrink, overlapping its tail so the
     /// lyrics do not read as late.
     /// Artwork metadata row (title/favorite/…): Apple fades it out in
     /// ~0.10s as it rides up, and in near the end of the expansion.
-    /// On the shared 0.37s clock it lingered mid-screen as a second
+    /// On the shared travel clock it lingered mid-screen as a second
     /// copy beside the mini header.
     static func artworkOpacity(showsArtwork: Bool, reduced: Bool) -> Animation? {
         guard !reduced else { return nil }
         return showsArtwork
-            ? .easeOut(duration: 0.13).delay(0.24)
+            ? .easeOut(duration: 0.13).delay(0.20)
             : .easeOut(duration: 0.10)
     }
 }
@@ -52,6 +54,16 @@ private enum PortraitPageMotion {
 /// Restarts the portrait lyrics entrance whenever any input to its reveal
 /// decision changes — including returning to the lyrics page from queue /
 /// comments / playlist, which the old id could not see.
+/// Identity of the portrait page switch: artwork shown or not, plus
+/// the content page. Behind-artwork tracking keys off this pair so
+/// its onChange reads the new values, never a body-local capture of
+/// the previous render (which flashed the lyrics column for a frame
+/// or two when returning from queue/comments to the artwork).
+private struct PortraitPageSwitchKey: Equatable {
+    let showsArtwork: Bool
+    let page: NowPlayingContentPage
+}
+
 private struct PortraitLyricsEntranceTaskID: Equatable {
     let expanded: Bool
     let trackID: Int?
@@ -269,12 +281,12 @@ struct NowPlayingView: View {
                     NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying && !blurGate.held,
                                           onReady: { motionCover.markReady(cover) })
                         .opacity(immersive ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.45), value: immersive)
+                        .animation(.easeOut(duration: 0.32), value: immersive)
                         .id(cover.url)
                         .transition(.opacity)
                 }
             }
-            .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
+            .animation(.easeOut(duration: 0.32), value: motionCover.cover)
             #endif
     }
 
@@ -642,21 +654,45 @@ struct NowPlayingView: View {
         .padding(.bottom, bottomPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
-        .onChange(of: contentPage) { page in
-            if !showsArtwork { portraitPageBehindArtwork = page }
-            // Leaving the lyrics page (queue/comments/playlist) invalidates
-            // the entrance outright; returning starts a fresh gated entry
-            // instead of revealing wherever the column was left.
-            portraitLyricsEntrancePresented = false
-            portraitPreparedLyricsTrackID = nil
-            portraitLyricsEntranceStartedAt = page == .lyrics && !showsArtwork ? .now : nil
+        .onChange(of: PortraitPageSwitchKey(showsArtwork: showsArtwork, page: contentPage)) { old, new in
+            // The page behind the artwork only tracks switches that land
+            // off the artwork; landing on it keeps the outgoing panel
+            // behind the cover until its exit finishes.
+            if !new.showsArtwork { portraitPageBehindArtwork = new.page }
+            if old.page != new.page {
+                // Leaving the lyrics page (queue/comments/playlist) invalidates
+                // the entrance outright; returning starts a fresh gated entry
+                // instead of revealing wherever the column was left.
+                portraitLyricsEntrancePresented = false
+                portraitPreparedLyricsTrackID = nil
+                portraitLyricsEntranceStartedAt = new.page == .lyrics && !new.showsArtwork ? .now : nil
+            }
+            if old.showsArtwork != new.showsArtwork {
+                drivePortraitPageMotion(showsArtwork: new.showsArtwork)
+                // Blur/fluid unload outlasts the 0.32s switch (0.40s), so blur
+                // restoration lands after the motion, never in its tail.
+                LyricBlurGate.shared.beginArtworkTransition()
+                portraitArtworkWasShown = new.showsArtwork
+                registerPortraitControlsActivity()
+                if !new.showsArtwork {
+                    // No entrance gate on the artwork <-> lyrics switch: the
+                    // column is resident and re-centres itself on entry within
+                    // the first runloops, while the panel is still fading in
+                    // on the shared clock. Gating here started the lyrics'
+                    // motion mid-travel — the second velocity bump. The gate
+                    // remains for reopening now-playing and returning from
+                    // queue/comments, where no switch motion covers the entry.
+                    portraitLyricsEntrancePresented = true
+                    portraitLyricsEntranceStartedAt = nil
+                }
+            }
         }
         .onChange(of: player.showNowPlaying) { shown in
             // Closing drops the prepared marker; reopening on the lyrics
             // page is a fresh gated entry, so a swipe-down/reopen can
             // never reveal the position from before dismissal.
             portraitPreparedLyricsTrackID = nil
-            if shown && !showsArtwork {
+            if shown && !portraitShowsArtwork {
                 portraitLyricsEntrancePresented = false
                 portraitLyricsEntranceStartedAt = .now
             }
@@ -675,30 +711,10 @@ struct NowPlayingView: View {
         .onChange(of: lyricsVisible) { visible in
             drivePortraitPanelOpacity(visible: visible)
         }
-        .onChange(of: showsArtwork) { expanded in
-            drivePortraitPageMotion(showsArtwork: expanded)
-            // Blur/fluid unload outlasts the 0.37s switch (0.45s), so blur
-            // restoration lands after the motion, never in its tail.
-            LyricBlurGate.shared.beginArtworkTransition()
-            portraitArtworkWasShown = expanded
-            registerPortraitControlsActivity()
-            if !expanded {
-                portraitPageBehindArtwork = contentPage
-                // No entrance gate on the artwork <-> lyrics switch: the
-                // column is resident and re-centres itself on entry within
-                // the first runloops, while the panel is still fading in
-                // on the shared clock. Gating here started the lyrics'
-                // motion mid-travel — the second velocity bump. The gate
-                // remains for reopening now-playing and returning from
-                // queue/comments, where no switch motion covers the entry.
-                portraitLyricsEntrancePresented = true
-                portraitLyricsEntranceStartedAt = nil
-            }
-        }
         .task(id: showsArtwork) {
-            guard showsArtwork, portraitPageBehindArtwork != .lyrics else { return }
+            guard portraitShowsArtwork, portraitPageBehindArtwork != .lyrics else { return }
             do { try await Task.sleep(for: .seconds(0.6)) } catch { return }
-            guard showsArtwork else { return }
+            guard portraitShowsArtwork else { return }
             portraitPageBehindArtwork = .lyrics
         }
         .task(id: PortraitLyricsEntranceTaskID(
@@ -728,7 +744,7 @@ struct NowPlayingView: View {
 
     /// Explicit drives for the page-switch presentation state. Entry
     /// offsets animate back in 0.10s while their opacity fades are still
-    /// in their delay (panel 0.15s, header 0.28s), so the return travel
+    /// in their delay (panel 0.14s, header 0.24s), so the return travel
     /// is invisible and rapid reversals retarget smoothly instead of
     /// snapping mid-fade.
     private func drivePortraitPageMotion(showsArtwork: Bool) {
@@ -752,7 +768,7 @@ struct NowPlayingView: View {
                 portraitHeaderOffsetY = 0
                 portraitPanelOffsetY = 0
             }
-            withAnimation(.easeOut(duration: 0.10).delay(0.28)) {
+            withAnimation(.easeOut(duration: 0.10).delay(0.24)) {
                 portraitHeaderOpacity = 1
             }
         }
@@ -766,7 +782,7 @@ struct NowPlayingView: View {
             portraitPanelOpacity = visible ? 1 : 0
             return
         }
-        withAnimation(visible ? .easeOut(duration: 0.23).delay(0.15) : .easeOut(duration: 0.07)) {
+        withAnimation(visible ? .easeOut(duration: 0.20).delay(0.14) : .easeOut(duration: 0.07)) {
             portraitPanelOpacity = visible ? 1 : 0
         }
     }
@@ -1034,12 +1050,12 @@ struct NowPlayingView: View {
     /// in a switch; nothing else is mounted underneath.
     /// One fade clock for every portrait page switch, shared with the
     /// container drive (drivePortraitPanelOpacity): the outgoing page
-    /// leaves in 0.07s, the incoming one fades in after a 0.15s delay
-    /// over 0.23s. Artwork switches pass animated=false and ride the
+    /// leaves in 0.07s, the incoming one fades in after a 0.14s delay
+    /// over 0.20s. Artwork switches pass animated=false and ride the
     /// container clock alone, so no path ever runs two clocks at once.
     private var unifiedPageTransition: AnyTransition {
         .asymmetric(
-            insertion: .opacity.animation(.easeOut(duration: 0.23).delay(0.15)),
+            insertion: .opacity.animation(.easeOut(duration: 0.20).delay(0.14)),
             removal: .opacity.animation(.easeOut(duration: 0.07))
         )
     }

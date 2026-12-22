@@ -117,6 +117,15 @@ enum PlaybackSourceResolver {
     /// rather than the rest of the race's window.
     static let catchUp: TimeInterval = 2.5
 
+    /// Once an external winner already meets the goal (`QualityRace.Goal.meets`,
+    /// so the spatial mix only counts as the sky mix), how much longer the
+    /// track's own platform still gets to answer and take the start instead,
+    /// and the cap that wait never passes from the race's start: a slow race
+    /// that only produced its winner past the cap waits no longer at all.
+    /// Playback only; prefetch keeps waiting for the own platform in full.
+    static let officialGrace: TimeInterval = 0.5
+    static let officialGraceCap: TimeInterval = 1.5
+
     /// Short-lived cache of successful playback resolutions, so skipping
     /// back to a track just played does not re-ask every source. Entries
     /// live three minutes (stream URLs outlive that comfortably) and are
@@ -347,13 +356,93 @@ enum PlaybackSourceResolver {
         }
     }
 
+    private struct RaceOutcome: Sendable {
+        let winner: Int?
+        let answers: [QualityRace.Answer<Candidate>?]
+    }
+
+    /// Whichever of the own platform and the external race answers first.
+    private enum FirstAnswer: Sendable {
+        case official(Official)
+        case race(RaceOutcome)
+    }
+
+    /// The first of a few unstructured tasks to finish resumes the waiter;
+    /// later finishes are dropped. The `TimeoutGate`/`DetachedWait` pattern:
+    /// no task group or `async let` (group child-result delivery can abort
+    /// in newer-compiler builds), and a cancelled waiter resumes at once
+    /// instead of waiting for a task that ignores cancellation.
+    private final class AnswerGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var result: Result<T, Error>?
+        private var tasks: [Task<Void, Never>] = []
+
+        func start(_ continuation: CheckedContinuation<T, Error>) {
+            lock.lock()
+            // Cancelled before it began.
+            if let result { lock.unlock(); continuation.resume(with: result); return }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func own(_ tasks: [Task<Void, Never>]) {
+            lock.lock()
+            self.tasks = tasks
+            let done = result != nil
+            lock.unlock()
+            if done { tasks.forEach { $0.cancel() } }
+        }
+
+        func finish(_ value: Result<T, Error>) {
+            lock.lock()
+            guard result == nil else { lock.unlock(); return }
+            result = value
+            let waiting = continuation
+            continuation = nil
+            let tasks = tasks
+            lock.unlock()
+            tasks.forEach { $0.cancel() }
+            waiting?.resume(with: value)
+        }
+    }
+
+    /// Waits for the first task `spawn` starts to finish `gate`, or returns
+    /// nil as soon as the caller is cancelled. Cancelling a spawned wrapper
+    /// does not cancel the task it awaits; the caller cancels those itself.
+    private static func firstAnswer<T: Sendable>(
+        _ gate: AnswerGate<T>, spawn: @Sendable () -> [Task<Void, Never>]
+    ) async -> T? {
+        do {
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    gate.start(continuation)
+                    gate.own(spawn())
+                }
+            } onCancel: {
+                gate.finish(.failure(CancellationError()))
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    private static func cancelledResolution(_ track: Track) -> Resolution {
+        Resolution(failure: PlaybackFailure(platform: platformName(track),
+                                            reason: PlaybackFailure.describe(CancellationError())))
+    }
+
     /// Prefers the track's own platform first: if it returns a full stream that
     /// satisfies `goal`, plays it immediately without querying other platforms
     /// or custom sources. Otherwise (failed, trial-only, or below `goal`),
     /// races the other enabled platforms and (unless excluded) custom sources
     /// for a better stream. When the own platform already has a lower-tier full
     /// stream, an external source replaces it only if it delivers a strictly
-    /// higher quality tier; ties stay on the own platform.
+    /// higher quality tier; ties stay on the own platform. The one exception
+    /// to waiting for the own platform: an external winner that already meets
+    /// the goal only waits the short `officialGrace` for it (playback only),
+    /// so a slow own platform no longer holds up a start that is already
+    /// served at the expected tier.
     ///
     /// The track's own platform is asked only while it is enabled, unless the
     /// caller already has its answer (`known`).
@@ -372,7 +461,9 @@ enum PlaybackSourceResolver {
         // own platform added its whole round trip to every start. The own
         // answer keeps its priority — it wins outright when it satisfies
         // the goal, and an external winner still replaces it only on a
-        // strictly higher tier (the comparison below is unchanged).
+        // strictly higher tier (the comparison below is unchanged) — but
+        // once an external winner meets the goal, the own platform only
+        // gets the short grace below instead of its full timeout.
         let officialTask: Task<Official, Never>? = (asksOwn && known == nil)
             ? Task { await Self.officialWithTimeout(track) } : nil
 
@@ -422,10 +513,6 @@ enum PlaybackSourceResolver {
                 return answer
             }
         }
-        struct RaceOutcome: Sendable {
-            let winner: Int?
-            let answers: [QualityRace.Answer<Candidate>?]
-        }
         let raceTask: Task<RaceOutcome, Never>? = entries.isEmpty ? nil : Task {
             let outcome = await QualityRace.run(
                 timed, goal: goal, deadline: deadline,
@@ -433,18 +520,120 @@ enum PlaybackSourceResolver {
             return RaceOutcome(winner: outcome.winner, answers: outcome.answers)
         }
 
+        // Decide on whichever answers first, rather than always awaiting
+        // the own platform: awaiting the race first would delay a fast own
+        // answer behind the race's whole window, and awaiting the own
+        // platform first is what held up starts the race had already
+        // served. Only a goal-meeting external winner cuts the own wait
+        // short, and only for playback with the own platform actually
+        // asked — a known answer, an excluded or disabled own platform
+        // (no `officialTask`) and prefetch all keep the old behavior of
+        // waiting for the own platform in full and comparing as below.
         var answered = known
-        if let officialTask {
+        var outcome: RaceOutcome?
+        let graceEligible = purpose == .playback && officialTask != nil
+        if let officialTask, let raceTask {
+            let gate = AnswerGate<FirstAnswer>()
+            let first = await Self.firstAnswer(gate) {
+                [Task {
+                    let answer = await officialTask.value
+                    gate.finish(.success(.official(answer)))
+                },
+                 Task {
+                    let raceOutcome = await raceTask.value
+                    gate.finish(.success(.race(raceOutcome)))
+                }]
+            }
+            guard let first else {
+                officialTask.cancel()
+                raceTask.cancel()
+                return Self.cancelledResolution(track)
+            }
+            switch first {
+            case .official(let answer):
+                if Task.isCancelled {
+                    raceTask.cancel()
+                    return Self.cancelledResolution(track)
+                }
+                answered = answer
+            case .race(let raceOutcome):
+                outcome = raceOutcome
+                var winnerMeetsGoal = false
+                if case .found(_, let served)? = raceOutcome.winner.flatMap({ raceOutcome.answers[$0] }) {
+                    winnerMeetsGoal = goal.meets(served)
+                }
+                if graceEligible, winnerMeetsGoal {
+                    let grace = min(Self.officialGrace,
+                                    Self.officialGraceCap - Date().timeIntervalSince(raceStart))
+                    if grace > 0 {
+                        // The own platform gets the grace, no more: if it
+                        // answers inside it, the comparison below decides
+                        // (it must meet the goal itself to take the start,
+                        // so a tier-only answer cannot steal a spatial
+                        // winner); if the grace runs out, the external
+                        // winner plays and the own request is cancelled.
+                        // Its late answer is dropped by the finished gate
+                        // and `answered` stays nil, so a retry asks the
+                        // own platform again instead of reusing it.
+                        let graceGate = AnswerGate<Official?>()
+                        let graceAnswer = await Self.firstAnswer(graceGate) {
+                            [Task {
+                                let answer = await officialTask.value
+                                graceGate.finish(.success(answer))
+                            },
+                             Task {
+                                try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000))
+                                graceGate.finish(.success(nil))
+                            }]
+                        }
+                        guard let graceAnswer else {
+                            officialTask.cancel()
+                            raceTask.cancel()
+                            return Self.cancelledResolution(track)
+                        }
+                        if Task.isCancelled {
+                            officialTask.cancel()
+                            raceTask.cancel()
+                            return Self.cancelledResolution(track)
+                        }
+                        answered = graceAnswer
+                        if answered == nil {
+                            officialTask.cancel()
+                            PlaybackDiagnostics.note("  official grace expired (\(String(format: "%.2f", grace))s), external winner plays")
+                        }
+                    } else {
+                        // The race itself took past the cap (a slow source):
+                        // no grace left to give.
+                        officialTask.cancel()
+                        PlaybackDiagnostics.note("  official grace already past cap, external winner plays")
+                    }
+                } else {
+                    // No goal-meeting winner (or no grace for this
+                    // purpose): wait for the own platform in full, as
+                    // before, and let the comparison below decide.
+                    answered = await withTaskCancellationHandler {
+                        await officialTask.value
+                    } onCancel: {
+                        officialTask.cancel()
+                    }
+                    if Task.isCancelled {
+                        raceTask.cancel()
+                        return Self.cancelledResolution(track)
+                    }
+                }
+            }
+        } else if let officialTask {
             answered = await withTaskCancellationHandler {
                 await officialTask.value
             } onCancel: {
                 officialTask.cancel()
             }
-        }
-        if Task.isCancelled {
+            if Task.isCancelled {
+                return Self.cancelledResolution(track)
+            }
+        } else if Task.isCancelled {
             raceTask?.cancel()
-            return Resolution(failure: PlaybackFailure(platform: platformName(track),
-                                                       reason: PlaybackFailure.describe(CancellationError())))
+            return Self.cancelledResolution(track)
         }
         let official = answered ?? Official()
         let officialURL = official.data?.url.flatMap { track.playbackURL($0) }
@@ -452,7 +641,8 @@ enum PlaybackSourceResolver {
         let officialQuality = officialFullStream
             ? (official.data?.resolvedAudioQuality?.rawValue ?? official.data?.level).flatMap(AudioQuality.init(rawValue:))
             : nil
-        if asksOwn {
+        // No log when the grace cut the own platform off: it never answered.
+        if asksOwn, answered != nil {
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(raceStart))
             if officialFullStream {
                 PlaybackDiagnostics.note("  official found \(officialQuality?.rawValue ?? "?") at \(elapsed)s")
@@ -466,8 +656,17 @@ enum PlaybackSourceResolver {
 
         // If the track's own platform already satisfies the expected quality tier
         // (having already checked its own spatial mix when preferSpatialAudio is on),
-        // play it immediately; the race running beside it is called off.
-        if officialFullStream && (goal.meets(officialQuality) || goal.meetsTier(officialQuality)) {
+        // play it immediately; the race running beside it is called off. The
+        // exception is the grace path, where the race has already produced a
+        // goal-meeting winner: there a tier-only own answer (a hires stream
+        // against a spatial winner) must not steal the start, and the rank
+        // comparison below decides instead.
+        var raceWinnerMeetsGoal = false
+        if let outcome, case .found(_, let served)? = outcome.winner.flatMap({ outcome.answers[$0] }) {
+            raceWinnerMeetsGoal = goal.meets(served)
+        }
+        if officialFullStream && (goal.meets(officialQuality) || goal.meetsTier(officialQuality))
+            && !(graceEligible && raceWinnerMeetsGoal && !goal.meets(officialQuality)) {
             raceTask?.cancel()
             PlaybackDiagnostics.note("  race winner=official (own platform satisfied goal)")
             return Resolution(url: officialURL, data: official.data, attemptedSources: [],
@@ -482,15 +681,20 @@ enum PlaybackSourceResolver {
             return Resolution(failure: asksOwn ? failure : noSourceFailure, official: answered)
         }
 
-        if officialFullStream {
-            deadline.pull(to: ContinuousClock.now + .seconds(catchUp))
+        let raceOutcome: RaceOutcome
+        if let outcome {
+            raceOutcome = outcome
+        } else {
+            if officialFullStream {
+                deadline.pull(to: ContinuousClock.now + .seconds(catchUp))
+            }
+            raceOutcome = await withTaskCancellationHandler {
+                await raceTask.value
+            } onCancel: {
+                raceTask.cancel()
+            }
         }
-        let outcome = await withTaskCancellationHandler {
-            await raceTask.value
-        } onCancel: {
-            raceTask.cancel()
-        }
-        let (winner, answers) = (outcome.winner, outcome.answers)
+        let (winner, answers) = (raceOutcome.winner, raceOutcome.answers)
         PlaybackDiagnostics.note("  race winner=\(winner.map { names[$0] } ?? "none") unanswered=\(answers.indices.filter { answers[$0] == nil }.map { names[$0] })")
 
         // Only sources that failed, and the one that plays, count as tried: a
