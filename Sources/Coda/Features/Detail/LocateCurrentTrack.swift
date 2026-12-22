@@ -1,11 +1,39 @@
 import SwiftUI
 
-/// Scroll target for the currently playing row. Only the first occurrence of
-/// the current track in a list carries this identity (on an invisible
-/// background layer, so the row's own identity never churns), which keeps
-/// duplicate track IDs in a playlist from producing duplicate scroll targets.
-struct CurrentTrackAnchorID: Hashable {
+/// Stable identity of one song row, shared by the list's `ForEach` and by
+/// `ScrollViewProxy.scrollTo`. The explicit `.id` must sit on the row's root
+/// view: an ID nested in a row background only exists once a lazy stack has
+/// materialized that row, so scrolling to a far-off current track silently
+/// did nothing. Every row of a locating list carries its own ID (the same
+/// value the `ForEach` already diffs by), so identities never churn when
+/// the current track changes. Locating lists must not use custom row IDs,
+/// whose scroll target the button cannot reconstruct from the track ID.
+struct TrackRowScrollID: Hashable {
+    let custom: String?
     let trackID: Int
+
+    init(custom: String?, trackID: Int) {
+        self.custom = custom
+        self.trackID = trackID
+    }
+
+    init(trackID: Int) {
+        self.init(custom: nil, trackID: trackID)
+    }
+}
+
+/// Applies a row's scroll ID at its root, when the list opted into locating.
+struct TrackRowScrollIDModifier: ViewModifier {
+    let id: TrackRowScrollID?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let id {
+            content.id(id)
+        } else {
+            content
+        }
+    }
 }
 
 /// Per-page state for "locate current track". Held by the detail page and
@@ -46,9 +74,12 @@ final class CurrentTrackLocateState: ObservableObject {
     }
 }
 
-/// Invisible anchor + transient highlight behind the current track's row.
-/// Living in the row's background keeps the row graph (hover, tap highlight,
-/// download state) untouched when the anchor moves to another song.
+/// Transient highlight behind the current track's row, plus its on-screen
+/// visibility report. Living in the row's background keeps the row graph
+/// (hover, tap highlight, download state) untouched when the current track
+/// moves to another song. The scroll ID itself lives on the row root
+/// (`TrackRowScrollID`); an ID here would not exist until the lazy stack
+/// materializes the row.
 struct CurrentTrackAnchorBackground: View {
     @ObservedObject var state: CurrentTrackLocateState
     let trackID: Int
@@ -56,7 +87,6 @@ struct CurrentTrackAnchorBackground: View {
     var body: some View {
         RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
             .fill(Theme.accent.opacity(state.highlightedTrackID == trackID ? 0.16 : 0))
-            .id(CurrentTrackAnchorID(trackID: trackID))
             .onScrollVisibilityChange(threshold: 0.5) { isVisible in
                 state.rowVisibilityChanged(trackID: trackID, isVisible: isVisible)
             }
@@ -83,7 +113,7 @@ struct LocateTrackIDReader<Content: View>: View {
     }
 }
 
-/// Floating "定位当前" button for playlist/album detail pages.
+/// Floating icon-only "定位当前" button for playlist/album detail pages.
 ///
 /// Hidden when there is no current track, when the current track does not
 /// belong to this collection, or while its row is already on screen. When
@@ -153,23 +183,21 @@ struct LocateCurrentTrackButton: View {
         Group {
             if showsButton {
                 Button(action: tap) {
-                    HStack(spacing: 6) {
+                    Group {
                         if isPending {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("载入中")
                         } else {
                             Image(systemName: "scope")
+                                .font(.system(size: 20, weight: .semibold))
                                 .foregroundStyle(Theme.accent)
-                            Text("定位当前")
                         }
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 40)
-                    .compatGlass(interactive: true, in: Capsule())
-                    .contentShape(Capsule())
+                    // Icon only, a touch larger than the old 40pt capsule's
+                    // height so the whole circle is an easy tap target.
+                    .frame(width: 48, height: 48)
+                    .compatGlass(interactive: true, in: Circle())
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.pressable)
                 .accessibilityLabel(isPending ? "正在等待当前歌曲载入，点按取消定位" : "定位到当前播放歌曲")
@@ -267,7 +295,7 @@ struct LocateCurrentTrackButton: View {
     private func scroll(to trackID: Int) {
         scrollGeneration += 1
         let generation = scrollGeneration
-        let anchor = CurrentTrackAnchorID(trackID: trackID)
+        let anchor = TrackRowScrollID(trackID: trackID)
         state.flashHighlight(trackID: trackID)
         withAnimation(.easeInOut(duration: 0.45)) {
             proxy.scrollTo(anchor, anchor: .center)

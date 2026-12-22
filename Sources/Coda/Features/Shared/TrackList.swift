@@ -1223,15 +1223,10 @@ struct TrackListView: View {
         }
     }
 
-    private struct IndexedRowID: Hashable {
-        let custom: String?
-        let trackID: Int
-    }
-
     private struct LazyIndexedRows: RandomAccessCollection {
         struct Element: Identifiable {
             let index: Int
-            let id: IndexedRowID
+            let id: TrackRowScrollID
         }
         let tracks: [Track]
         let rowIDs: [String]?
@@ -1240,9 +1235,9 @@ struct TrackListView: View {
         var endIndex: Int { range.upperBound }
         subscript(position: Int) -> Element {
             if let custom = rowIDs?[position] {
-                return Element(index: position, id: IndexedRowID(custom: custom, trackID: 0))
+                return Element(index: position, id: TrackRowScrollID(custom: custom, trackID: 0))
             }
-            return Element(index: position, id: IndexedRowID(custom: nil, trackID: tracks[position].id))
+            return Element(index: position, id: TrackRowScrollID(trackID: tracks[position].id))
         }
     }
 
@@ -1255,11 +1250,17 @@ struct TrackListView: View {
 
     private func rows(in range: Range<Int>, locateAnchorIndex: Int?) -> some View {
         ForEach(LazyIndexedRows(tracks: tracks, rowIDs: rowIDs, range: range)) { element in
-            row(at: element.index, isLocateAnchor: element.index == locateAnchorIndex)
+            // Locating lists put the element's own ID on the row root, where
+            // scrollTo can resolve it before the lazy stack materializes
+            // the row; other lists keep their rows exactly as before.
+            row(at: element.index,
+                scrollID: locateState == nil ? nil : element.id,
+                isLocateAnchor: element.index == locateAnchorIndex)
         }
     }
 
-    private func row(at index: Int, isLocateAnchor: Bool = false) -> some View {
+    private func row(at index: Int, scrollID: TrackRowScrollID? = nil,
+                     isLocateAnchor: Bool = false) -> some View {
         let track = tracks[index]
         let recommendationHandler = onRecommendationReduced
         let row = TrackRow(
@@ -1322,6 +1323,7 @@ struct TrackListView: View {
                     trailingInset: Theme.Layout.trackRowHorizontalInset)
             }
         }
+        .modifier(TrackRowScrollIDModifier(id: scrollID))
     }
 
     private var separatorLeadingInset: CGFloat {
