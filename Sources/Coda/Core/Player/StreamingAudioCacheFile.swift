@@ -3,6 +3,17 @@ import Foundation
 public struct CachedAudioSlice: Sendable {
     public let data: Data
     public let totalLength: Int64
+    /// Start of the next cached range after the one this slice came from,
+    /// so a reader that runs into the hole after this range knows where
+    /// the cache resumes. Nil when nothing is cached beyond it (or the
+    /// whole file is cached).
+    public let nextCachedOffset: Int64?
+
+    public init(data: Data, totalLength: Int64, nextCachedOffset: Int64? = nil) {
+        self.data = data
+        self.totalLength = totalLength
+        self.nextCachedOffset = nextCachedOffset
+    }
 }
 
 /// Receives only bytes already fetched for playback. Disk work stays off both
@@ -69,7 +80,8 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
                 try handle.seek(toOffset: UInt64(offset))
                 guard let data = try handle.read(upToCount: count), !data.isEmpty else { return nil }
                 currentWriteOffset = offset + Int64(data.count)
-                return CachedAudioSlice(data: data, totalLength: totalLength)
+                return CachedAudioSlice(data: data, totalLength: totalLength,
+                                        nextCachedOffset: ranges.nextCachedRange(after: offset)?.lowerBound)
             } catch {
                 currentWriteOffset = -1
                 return nil

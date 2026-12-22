@@ -356,7 +356,7 @@ struct NowPlayingView: View {
             // the controls sit at identical positions either way.
             Group {
                 if showsLyricLine {
-                    NowPlayingLyricLine(cursor: player.lyricsCursor, player: player)
+                    NowPlayingLyricLine(cursor: player.surfaceLyricsCursor, player: player)
                 } else {
                     Color.clear
                 }
@@ -1324,17 +1324,11 @@ struct NowPlayingView: View {
     }
 
     private var hasLyricsRomaji: Bool {
-        player.lyrics?.lines.contains { line in
-            guard let romaji = line.romaji else { return false }
-            return !romaji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        } == true
+        player.lyrics?.hasRomaji == true
     }
 
     private var hasLyricsTranslation: Bool {
-        player.lyrics?.lines.contains { line in
-            guard let translation = line.translation else { return false }
-            return !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        } == true
+        player.lyrics?.hasTranslation == true
     }
 
     private func iPadPanelButton(_ icon: String, label: String, selected: Bool,

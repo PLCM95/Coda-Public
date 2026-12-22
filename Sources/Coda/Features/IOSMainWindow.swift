@@ -114,11 +114,11 @@ private struct NowPlayingDragProbe: UIViewControllerRepresentable {
                 // Cancel: the page springs back; keep resting until it lands.
                 // Commit: completion below releases sooner.
                 if context.isCancelled {
-                    LyricBlurGate.shared.release("coordinator", after: 0.55)
+                    LyricBlurGate.shared.release("coordinator", after: 0.25)
                 }
             }
             coordinator.animate(alongsideTransition: nil) { context in
-                LyricBlurGate.shared.release("coordinator", after: context.isCancelled ? 0.55 : 0.15)
+                LyricBlurGate.shared.release("coordinator", after: context.isCancelled ? 0.25 : 0.15)
             }
         }
 

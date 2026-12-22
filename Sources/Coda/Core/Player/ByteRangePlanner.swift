@@ -35,6 +35,13 @@ struct ByteRangePlanner {
         cachedRanges.first { $0.lowerBound <= offset && offset < $0.upperBound }
     }
 
+    /// The first cached range starting after `offset` — where a network
+    /// fill of the hole at `offset` can stop and hand back to the cache.
+    /// For an offset inside a cached range this is the range after it.
+    func nextCachedRange(after offset: Int64) -> Range<Int64>? {
+        cachedRanges.first { $0.lowerBound > offset }
+    }
+
     func isComplete(contentLength: Int64) -> Bool {
         cachedRanges.count == 1
             && cachedRanges[0].lowerBound == 0

@@ -700,6 +700,9 @@ struct TrackRow: View {
                 Label("收藏…", systemImage: "text.badge.plus")
             }
         }
+        // Local favorites need no account, so this shows even where the
+        // platform offers no favorite or playlist route at all.
+        LocalFavoriteMenuItem(track: track)
         if let onDeleteFromCloud {
             Button(role: .destructive) {
                 onDeleteFromCloud(track)
@@ -708,11 +711,16 @@ struct TrackRow: View {
             }
         }
         #if os(iOS)
-        if let onUnlike, trackProvider.supportsFavoriteChanges {
+        // A locally-only favorite still gets the liked list's removal item,
+        // labelled for what it actually removes.
+        let isLocalOnly = LocalFavoritesStore.shared.contains(track.id) && !account.isLiked(track.id)
+        if let onUnlike, trackProvider.supportsFavoriteChanges || isLocalOnly {
             Button(role: .destructive) {
                 onUnlike(track)
             } label: {
-                Label(String(localized: "移除\(trackProvider.name)喜欢"), systemImage: "heart.slash")
+                Label(isLocalOnly ? String(localized: "移除本地喜欢")
+                                  : String(localized: "移除\(trackProvider.name)喜欢"),
+                      systemImage: "heart.slash")
             }
         }
         #endif
@@ -794,6 +802,27 @@ struct TrackRow: View {
             Label("复制链接", systemImage: "link")
         }
         #endif
+    }
+}
+
+/// 「Coda 本地喜欢」 toggle for track menus. Observes the store itself so
+/// rows never rebuild when a local favorite changes elsewhere.
+private struct LocalFavoriteMenuItem: View {
+    let track: Track
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
+
+    var body: some View {
+        let contains = localFavorites.contains(track.id)
+        Button(role: contains ? .destructive : nil) {
+            let favorited = localFavorites.toggle(track)
+            ToastCenter.shared.show(favorited
+                ? String(localized: "已收藏到「Coda 本地喜欢」")
+                : String(localized: "已从「Coda 本地喜欢」中移除"))
+        } label: {
+            Label(contains ? String(localized: "移除本地收藏")
+                           : String(localized: "收藏到本地"),
+                  systemImage: contains ? "heart.slash" : "heart")
+        }
     }
 }
 
@@ -1128,21 +1157,9 @@ struct TrackListView: View {
 
     @ViewBuilder
     var body: some View {
-        if let horizontalLayout {
-            let rows = max(1, horizontalLayout.rows)
-            let count = min(tracks.count, displayLimit ?? tracks.count)
-            let columns = (count + rows - 1) / rows
+        if horizontalLayout != nil {
             LazyHStack(alignment: .top, spacing: Theme.Spacing.group) {
-                ForEach(0..<columns, id: \.self) { column in
-                    let start = column * rows
-                    let end = min(start + rows, count)
-                    VStack(alignment: .leading, spacing: rowSpacing) {
-                        ForEach(start..<end, id: \.self) { index in
-                            row(at: index)
-                        }
-                    }
-                    .frame(width: horizontalLayout.columnWidth, alignment: .topLeading)
-                }
+                horizontalColumns
             }
         } else {
             switch layout {
@@ -1174,6 +1191,28 @@ struct TrackListView: View {
                 // ForEach here would discard the entire row graph on every reuse.
                 row(at: index)
             #endif
+            }
+        }
+    }
+
+    /// The horizontal shelf's columns as bare items, so
+    /// `HorizontalPagingScrollView` can own the one lazy stack they sit in
+    /// instead of this view nesting a second stack inside its own.
+    @ViewBuilder
+    var horizontalColumns: some View {
+        if let horizontalLayout {
+            let rows = max(1, horizontalLayout.rows)
+            let count = min(tracks.count, displayLimit ?? tracks.count)
+            let columns = (count + rows - 1) / rows
+            ForEach(0..<columns, id: \.self) { column in
+                let start = column * rows
+                let end = min(start + rows, count)
+                VStack(alignment: .leading, spacing: rowSpacing) {
+                    ForEach(start..<end, id: \.self) { index in
+                        row(at: index)
+                    }
+                }
+                .frame(width: horizontalLayout.columnWidth, alignment: .topLeading)
             }
         }
     }

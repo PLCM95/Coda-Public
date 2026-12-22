@@ -29,6 +29,13 @@ struct HorizontalPageWindow: Equatable {
 
 /// One scroll owner for all data shelves. The boundary is measured in the
 /// viewport, so eager card stacks cannot accidentally fetch every page at once.
+///
+/// `content` supplies the shelf's items directly, not a stack of its own:
+/// this view owns the one stack, as the scroll view's direct content, so a
+/// lazy shelf really virtualizes. A `LazyHStack` nested inside an ordinary
+/// `HStack` is measured whole and creates every card up front. Callers
+/// whose cards must size the shelf by their tallest member (variable-height
+/// cover cards) pass `isLazy: false` and keep local windowing instead.
 struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
     let itemCount: Int
     let resetKey: AnyHashable
@@ -38,6 +45,13 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
     /// Lazy stacks virtualize locally on their own; disable local windowing
     /// for them so mounting a shelf does not trigger repeated viewport/window passes.
     var paginatesLocally = true
+    var isLazy = true
+    /// The shelf's fixed composition height, when the caller knows it: a
+    /// lazy stack only measures its first cards, so without this a later
+    /// taller card would overflow onto the next section. A minimum, so a
+    /// taller loading placeholder still expands the shelf as it did when
+    /// it sat beside the card stack.
+    var contentHeight: CGFloat?
     @ViewBuilder var content: (Int) -> Content
     @ViewBuilder var placeholder: () -> Placeholder
 
@@ -51,6 +65,8 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
          spacing: CGFloat = Theme.Spacing.component,
          loading: HorizontalPageLoading = .init(),
          paginatesLocally: Bool = true,
+         isLazy: Bool = true,
+         contentHeight: CGFloat? = nil,
          @ViewBuilder content: @escaping (Int) -> Content,
          @ViewBuilder placeholder: @escaping () -> Placeholder) {
         self.itemCount = itemCount
@@ -59,6 +75,8 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
         self.spacing = spacing
         self.loading = loading
         self.paginatesLocally = paginatesLocally
+        self.isLazy = isLazy
+        self.contentHeight = contentHeight
         self.content = content
         self.placeholder = placeholder
         _window = State(initialValue: HorizontalPageWindow(pageSize: pageSize))
@@ -78,31 +96,21 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
         let visibleCount = paginatesLocally ? window.visibleCount(total: itemCount) : itemCount
         let needsPaging = visibleCount < itemCount || loading.hasMore
         ScenePreservingScrollView(.horizontal, showsIndicators: false) {
-            HStack(alignment: .top, spacing: 0) {
-                content(visibleCount)
-                if needsPaging {
-                    Color.clear
-                        .frame(width: 1, height: 1)
-                        .onGeometryChange(for: Bool.self) { geometry in
-                            let frame = geometry.frame(in: .named(coordinateSpace))
-                            return viewport.width > 0 && frame.minX <= viewport.maxX + 80
-                                && frame.maxX >= viewport.minX
-                        } action: { nearEnd = $0 }
+            // No wrapper stack or Group around the lazy stack: it is the
+            // scroll content itself, which is what lets it virtualize.
+            if isLazy {
+                LazyHStack(alignment: .top, spacing: spacing) {
+                    shelfItems(visibleCount: visibleCount, needsPaging: needsPaging)
                 }
-                if loading.isLoading {
-                    placeholder()
-                        .padding(.leading, spacing)
-                        .allowsHitTesting(false)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("正在加载更多")
-                } else if loading.error != nil {
-                    Button("加载更多失败，点击重试") {
-                        Task { await loading.loadMore?() }
-                    }
-                    .padding(.leading, spacing)
+                .frame(minHeight: contentHeight, alignment: .top)
+                .padding(.horizontal, horizontalInset)
+            } else {
+                HStack(alignment: .top, spacing: spacing) {
+                    shelfItems(visibleCount: visibleCount, needsPaging: needsPaging)
                 }
+                .frame(minHeight: contentHeight, alignment: .top)
+                .padding(.horizontal, horizontalInset)
             }
-            .padding(.horizontal, horizontalInset)
         }
         .modifier(HorizontalPagingObserver(enabled: needsPaging, coordinateSpace: coordinateSpace, viewport: $viewport))
         .scrollIsolated()
@@ -120,6 +128,43 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
             } else if loading.hasMore, !loading.isLoading, loading.error == nil {
                 await loading.loadMore?()
             }
+        }
+    }
+
+    /// The caller's items plus the paging sentinel and loading/error tail,
+    /// as siblings in the one stack. The sentinel's negative leading
+    /// padding cancels the stack spacing before it, so it sits exactly at
+    /// the last item's trailing edge and the tail keeps the single-spacing
+    /// gap it had beside the old nested stack.
+    @ViewBuilder
+    private func shelfItems(visibleCount: Int, needsPaging: Bool) -> some View {
+        content(visibleCount)
+        if needsPaging {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .onGeometryChange(for: Bool.self) { geometry in
+                    let frame = geometry.frame(in: .named(coordinateSpace))
+                    return viewport.width > 0 && frame.minX <= viewport.maxX + 80
+                        && frame.maxX >= viewport.minX
+                } action: { nearEnd = $0 }
+                .padding(.leading, -spacing)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        // With no items and no sentinel the tail is the first stack member
+        // and gets no stack spacing; keep its old offset from the inset.
+        let tailPadding: CGFloat = visibleCount == 0 && !needsPaging ? spacing : 0
+        if loading.isLoading {
+            placeholder()
+                .padding(.leading, tailPadding)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("正在加载更多")
+        } else if loading.error != nil {
+            Button("加载更多失败，点击重试") {
+                Task { await loading.loadMore?() }
+            }
+            .padding(.leading, tailPadding)
         }
     }
 }

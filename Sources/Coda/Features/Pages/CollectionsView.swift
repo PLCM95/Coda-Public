@@ -99,7 +99,11 @@ struct CollectionsView: View {
     private var wall: some View {
         ScrollViewReader { scroll in
             ScenePreservingScrollView {
-                VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+                // Lazy on iOS (the wall grid inside is already lazy, so
+                // this only stops the controls/failure rows being kept
+                // alive off-screen); PageSectionStack keeps the plain
+                // stack on Mac, where a lazy stack re-measures per frame.
+                PageSectionStack(spacing: Theme.Spacing.section) {
                     controls
                     content
                     failures

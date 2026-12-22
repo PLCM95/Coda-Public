@@ -68,7 +68,9 @@ struct KaraokeGlyphRenderer {
         func glow(for tile: Tile, blur: CGFloat, scale: CGFloat) -> Glow? {
             if built { return value }
             built = true
-            let pad = ceil(blur * 1.5 * scale)
+            // 2x blur: the softer 0.30-size halo's tail must fade inside
+            // the tile, not clip at its edge.
+            let pad = ceil(blur * 2 * scale)
             let width = Int(ceil(tile.rect.width * scale) + pad * 2)
             let height = Int(ceil(tile.rect.height * scale) + pad * 2)
             guard width > 0, height > 0, width < 8192, height < 8192,
@@ -183,12 +185,12 @@ struct KaraokeGlyphRenderer {
 
     /// Covers the glyph with its lift, swell and glow.
     private func paintedRect(_ tile: Tile) -> CGRect {
-        tile.rect.insetBy(dx: -(size * 0.56 + tile.rect.width * 0.06 + 4),
-                          dy: -(size * 0.56 + tile.rect.height * 0.06 + 4))
+        tile.rect.insetBy(dx: -(size * 0.72 + tile.rect.width * 0.06 + 4),
+                          dy: -(size * 0.72 + tile.rect.height * 0.06 + 4))
     }
 
     private static func glowPadding(for size: CGFloat) -> CGFloat {
-        floor(size * 0.28 + 2)
+        floor(size * 0.68 + 2)
     }
 
     /// Pre-bakes the soft white Gaussian glow halo once at 1x point resolution so
@@ -208,7 +210,7 @@ struct KaraokeGlyphRenderer {
         let shift = CGFloat(width) + size + 16
         glowContext.setShadow(
             offset: CGSize(width: -shift, height: 0),
-            blur: size * 0.24,
+            blur: size * 0.30,
             color: CGColor(red: 1, green: 1, blue: 1, alpha: 1)
         )
         glowContext.draw(
@@ -249,7 +251,7 @@ struct KaraokeGlyphRenderer {
             if state.reveal > 0 {
                 let tile = tiles[index]
                 let glow = state.glow > 0.004
-                    ? tile.glow.glow(for: tile, blur: size * 0.24, scale: tileScale) : nil
+                    ? tile.glow.glow(for: tile, blur: size * 0.30, scale: tileScale) : nil
                 // Glow rect in the same translated/scaled space as `rect`.
                 let glowRect = glow.map {
                     CGRect(x: $0.rect.minX - tile.rect.midX, y: $0.rect.minY - tile.rect.midY,
@@ -258,7 +260,7 @@ struct KaraokeGlyphRenderer {
                 context.setAlpha(1)
                 if state.reveal >= 1 {
                     if let glow, let glowRect {
-                        context.setAlpha(CGFloat(state.glow * 0.65))
+                        context.setAlpha(CGFloat(state.glow * 0.42))
                         context.draw(glow.image, in: glowRect)
                     }
                     context.setAlpha(1)
@@ -270,7 +272,7 @@ struct KaraokeGlyphRenderer {
                     // Bounded: an open-ended layer covers the whole line per glyph.
                     context.beginTransparencyLayer(in: glowRect ?? rect, auxiliaryInfo: nil)
                     if let glow, let glowRect {
-                        context.setAlpha(CGFloat(state.glow * 0.65))
+                        context.setAlpha(CGFloat(state.glow * 0.42))
                         context.draw(glow.image, in: glowRect)
                     }
                     context.setAlpha(1)
@@ -376,6 +378,6 @@ enum KaraokeGlyphVisualState {
         let tail = min(1, max(0, 1 - (time - timing.endTime) / 0.55))
         return State(reveal: reveal, lift: lift,
                      emphasis: emphasis.envelope * emphasis.expansionAmount,
-                     glow: max(emphasis.envelope * emphasis.glowAmount, attack * tail * 0.48))
+                     glow: max(emphasis.envelope * emphasis.glowAmount, attack * tail * 0.34))
     }
 }

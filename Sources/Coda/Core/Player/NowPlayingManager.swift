@@ -147,7 +147,7 @@ final class NowPlayingManager {
         // the callback still sees the previous line and the flip is
         // lost until the next one.
         Publishers.CombineLatest3(
-            player.lyricsCursor.$activeIndex.removeDuplicates(),
+            player.surfaceLyricsCursor.$activeIndex.removeDuplicates(),
             player.$lyrics,
             SettingsManager.shared.$lockScreenLyrics
         )
@@ -194,7 +194,7 @@ final class NowPlayingManager {
         // willSet-time payload.
         appliedLyricLine = nil
         appliedLyricTrackID = nil
-        refreshLockScreenLyric(activeIndex: player?.lyricsCursor.activeIndex,
+        refreshLockScreenLyric(activeIndex: player?.surfaceLyricsCursor.activeIndex,
                                lyrics: player?.lyrics,
                                enabled: SettingsManager.shared.lockScreenLyrics)
         #endif

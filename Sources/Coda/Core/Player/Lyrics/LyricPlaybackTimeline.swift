@@ -141,3 +141,56 @@ enum LyricPlaybackTimeline {
         return target.id
     }
 }
+
+/// A prelude/interlude long enough for Apple Music's three waiting dots:
+/// from the previous line's sung end (or 0 for the prelude) to the next
+/// line's start. Pure value so the column can arm/disarm it by equality
+/// without touching `LyricsCursor`'s published state.
+struct LyricInterludeWindow: Equatable {
+    /// Row the dots sit above; also the line whose start ends the wait.
+    let upcomingIndex: Int
+    /// The line before the gap; nil for the prelude.
+    let previousIndex: Int?
+    let start: TimeInterval
+    let end: TimeInterval
+}
+
+enum LyricInterlude {
+    static let minimumGap: TimeInterval = 6
+
+    static func window(lines: [LyricLine], activeIndex: Int?) -> LyricInterludeWindow? {
+        guard let first = lines.first else { return nil }
+        guard let activeIndex else {
+            guard first.time >= minimumGap else { return nil }
+            return LyricInterludeWindow(
+                upcomingIndex: 0, previousIndex: nil, start: 0, end: first.time)
+        }
+        let upcomingIndex = activeIndex + 1
+        guard lines.indices.contains(activeIndex),
+              lines.indices.contains(upcomingIndex) else { return nil }
+        let start = lineEnd(lines[activeIndex])
+        let end = lines[upcomingIndex].time
+        guard end - start >= minimumGap else { return nil }
+        return LyricInterludeWindow(
+            upcomingIndex: upcomingIndex, previousIndex: activeIndex,
+            start: start, end: end)
+    }
+
+    /// Sung end of a line: last word's end, extended by background vocals
+    /// that outlast the lead. Line-timed (LRC) lines have no words, so
+    /// estimate from text length instead of trusting the next line's start
+    /// (which would make every gap zero by construction).
+    static func lineEnd(_ line: LyricLine) -> TimeInterval {
+        var end = line.words?.last?.end
+            ?? line.time + estimatedDuration(of: line.text)
+        if let backgroundEnd = line.background?.words?.last?.end {
+            end = max(end, backgroundEnd)
+        }
+        return max(end, line.time)
+    }
+
+    private static func estimatedDuration(of text: String) -> TimeInterval {
+        let characters = text.filter { !$0.isWhitespace }.count
+        return min(max(Double(characters) * 0.32, 1.2), 6)
+    }
+}

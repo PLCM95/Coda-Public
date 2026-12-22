@@ -45,6 +45,10 @@ struct LyricBackground: Hashable {
 
 struct ParsedLyrics: Hashable {
     var lines: [LyricLine] = []
+    /// Whether any line carries a non-empty romaji/translation, computed
+    /// once by the parser so views do not rescan every line per render.
+    var hasRomaji = false
+    var hasTranslation = false
     var isInstrumental = false
     var contributor: String?
     var translationContributor: String?
@@ -61,6 +65,15 @@ struct ParsedLyrics: Hashable {
     }
 
     var isEmpty: Bool { lines.isEmpty }
+
+    mutating func refreshAnnotationFlags() {
+        hasRomaji = lines.contains {
+            !($0.romaji ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        hasTranslation = lines.contains {
+            !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 
     /// The playback timeline handles lyric lookup, including overlapping vocals.
     func activeIndex(at time: TimeInterval) -> Int? {
@@ -225,6 +238,7 @@ enum LyricsParser {
         }
         result.timeline = native
         result.lines = native.enumerated().map { adapt($0.element, id: $0.offset, wordTiming: true) }
+        result.refreshAnnotationFlags()
         guard includeAnnotations else { return result }
         if RomajiTranscriber.isJapanese(result.lines.map(\.text)) {
             for index in result.lines.indices {
@@ -236,6 +250,8 @@ enum LyricsParser {
         } else {
             for index in result.lines.indices { result.lines[index].romaji = nil }
         }
+        // Annotation filling/clearing above may have changed romaji.
+        result.refreshAnnotationFlags()
         return result
     }
 }

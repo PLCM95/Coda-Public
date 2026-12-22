@@ -237,7 +237,12 @@ private struct AppNavigationBarBackground: ViewModifier {
                         value: anchor.map { viewport[$0].maxY <= 0 })
                 }
             }
-            .onPreferenceChange(AppMainTitleHiddenKey.self) { mainTitleHidden = $0 }
+            // A nil report is no report — the title row of a lazy page
+            // stack unloads once scrolled far away — not "title visible".
+            // Keep the last reported state until the title reports again.
+            .onPreferenceChange(AppMainTitleHiddenKey.self) {
+                if let hidden = $0 { mainTitleHidden = hidden }
+            }
             // A retained parent page must not consume a pushed page's title.
             .transformPreference(AppMainTitleBoundsKey.self) { $0 = nil }
             .transformPreference(AppTabRootTitleBoundsKey.self) { $0 = nil }

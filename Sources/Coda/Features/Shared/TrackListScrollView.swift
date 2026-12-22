@@ -273,7 +273,7 @@ struct MusicTrackPanel: View {
                                           spacing: Theme.Spacing.group, loading: horizontalLoading,
                                           paginatesLocally: false) { visibleCount in
             songList(horizontalLayout: .init(rows: max(1, rows), columnWidth: columnWidth, rowHeight: rowHeight),
-                     displayLimit: visibleCount)
+                     displayLimit: visibleCount).horizontalColumns
         } placeholder: {
             VStack(spacing: 1) {
                 ForEach(0..<max(1, rows), id: \.self) { _ in

@@ -71,15 +71,13 @@ private struct QishuiSceneShelf: View {
         let columns = (scenes.count + Self.rows - 1) / Self.rows
         return HorizontalPagingScrollView(itemCount: columns, resetKey: scenes.first?.id, pageSize: 10,
                                           horizontalInset: Theme.Layout.contentInset,
-                                          spacing: Self.spacing, paginatesLocally: false) { visibleCount in
-            LazyHStack(alignment: .top, spacing: Self.spacing) {
-                ForEach(0..<visibleCount, id: \.self) { column in
-                    VStack(spacing: Self.spacing) {
-                        ForEach(scenes.dropFirst(column * Self.rows).prefix(Self.rows)) { scene in card(scene) }
-                    }
+                                          spacing: Self.spacing, paginatesLocally: false,
+                                          contentHeight: height) { visibleCount in
+            ForEach(0..<visibleCount, id: \.self) { column in
+                VStack(spacing: Self.spacing) {
+                    ForEach(scenes.dropFirst(column * Self.rows).prefix(Self.rows)) { scene in card(scene) }
                 }
             }
-            .frame(height: height, alignment: .top)
         } placeholder: {
             EmptyView()
         }

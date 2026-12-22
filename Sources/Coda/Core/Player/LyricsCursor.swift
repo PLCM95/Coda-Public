@@ -58,21 +58,37 @@ final class LyricsCursor: ObservableObject {
         // true position. Snapping to each one stutters the wipe and can bounce
         // focus back across a line boundary; slew small errors, never reversing.
         var anchor = time
+        var sampleDrift: TimeInterval?
         if !changed, timeOffset == self.timeOffset, advanceTime == self.advanceTime,
            nextRate > 0, self.rate > 0 {
             let projected = clock.position(at: date, duration: self.duration)
             let drift = time - projected
+            sampleDrift = drift
             if abs(drift) < Self.slewLimit {
                 let elapsed = max(date.timeIntervalSince(lastSample), 0)
                 anchor = projected + max(drift * 0.08, -elapsed * self.rate * 0.5)
             }
         }
         lastSample = date
+        let durationChanged = duration != self.duration
         self.duration = duration
         self.advanceTime = advanceTime
         self.timeOffset = timeOffset
         self.rate = nextRate
         clock.reanchor(to: anchor, rate: nextRate, at: date)
+        // Steady playback far from the next line change: the published
+        // focus cannot change, so reanchoring is enough and the timeline
+        // lookup (and its set building) is skipped on every clock sample.
+        // The scheduled transition still wakes at the next change and
+        // publishes the new line there; samples also resume publishing
+        // once inside the margin. Only a small-drift sample qualifies —
+        // a jump (seek, stall) always publishes at once.
+        if !changed, !stateChanged, !durationChanged, nextRate > 0,
+           transition != nil, let drift = sampleDrift, abs(drift) < Self.slewLimit,
+           let nextTransitionTime = lastNextTransitionTime,
+           (nextTransitionTime - (anchor + timeOffset + advanceTime)) / nextRate > 0.4 {
+            return
+        }
         let current = publishPosition(at: date)
         if changed || stateChanged || transition == nil
             || previousNextTransitionTime != current.nextTransitionTime {

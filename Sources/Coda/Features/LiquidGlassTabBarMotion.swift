@@ -796,15 +796,56 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         let scale: CGFloat
     }
 
+    /// Device, queue, shader library, pipeline and sampler are identical for
+    /// every renderer (the shader source and pixel format never vary), so
+    /// they are built once and shared; compiling the library per renderer
+    /// was pure waste. Per-instance state (texture, pacing, config) below
+    /// stays on the instance.
+    private struct SharedMetal {
+        let device: MTLDevice?
+        let queue: MTLCommandQueue?
+        let library: MTLLibrary?
+        let pipeline: MTLRenderPipelineState?
+        let sampler: MTLSamplerState?
+
+        static func make() -> SharedMetal {
+            guard let device = MTLCreateSystemDefaultDevice() else {
+                return SharedMetal(device: nil, queue: nil, library: nil, pipeline: nil, sampler: nil)
+            }
+            let library = try? device.makeLibrary(source: liquidGlassTabBarShader, options: nil)
+            var pipeline: MTLRenderPipelineState?
+            if let library {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = library.makeFunction(name: "vmain")
+                desc.fragmentFunction = library.makeFunction(name: "fmain")
+                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+                pipeline = try? device.makeRenderPipelineState(descriptor: desc)
+            }
+            let sd = MTLSamplerDescriptor()
+            sd.minFilter = .linear
+            sd.magFilter = .linear
+            sd.mipFilter = .linear
+            sd.sAddressMode = .clampToEdge
+            sd.tAddressMode = .clampToEdge
+            return SharedMetal(device: device,
+                               queue: device.makeCommandQueue(),
+                               library: library,
+                               pipeline: pipeline,
+                               sampler: device.makeSamplerState(descriptor: sd))
+        }
+    }
+
+    private static let sharedMetal = SharedMetal.make()
+
     let engine: LiquidGlassTabBarEngine
     let device: MTLDevice?
     private weak var view: MTKView?
     private static let maximumPendingFrames = 2
     private var pendingFrames = 0
     private var lastSubmitTime: CFTimeInterval = 0
-    private var queue: MTLCommandQueue?
-    private var pipeline: MTLRenderPipelineState?
-    private var sampler: MTLSamplerState?
+    private var queue: MTLCommandQueue? { Self.sharedMetal.queue }
+    private var pipeline: MTLRenderPipelineState? { Self.sharedMetal.pipeline }
+    private var sampler: MTLSamplerState? { Self.sharedMetal.sampler }
     private var tabTex: MTLTexture?
     private var builtKey: TextureKey?
 
@@ -823,9 +864,8 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     init(engine: LiquidGlassTabBarEngine) {
         self.engine = engine
-        self.device = MTLCreateSystemDefaultDevice()
+        self.device = Self.sharedMetal.device
         super.init()
-        setupMetal()
         engine.onWake = { [weak self] in
             self?.wake()
         }
@@ -902,29 +942,6 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
         view?.isPaused = true
     }
     #endif
-
-    private func setupMetal() {
-        guard let dev = device else { return }
-        queue = dev.makeCommandQueue()
-        do {
-            let lib = try dev.makeLibrary(source: liquidGlassTabBarShader, options: nil)
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = lib.makeFunction(name: "vmain")
-            desc.fragmentFunction = lib.makeFunction(name: "fmain")
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipeline = try dev.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            pipeline = nil
-        }
-
-        let sd = MTLSamplerDescriptor()
-        sd.minFilter = .linear
-        sd.magFilter = .linear
-        sd.mipFilter = .linear
-        sd.sAddressMode = .clampToEdge
-        sd.tAddressMode = .clampToEdge
-        sampler = dev.makeSamplerState(descriptor: sd)
-    }
 
     private func makeTexture(w: CGFloat, h: CGFloat, scale: CGFloat, draw: (CGContext) -> Void) -> MTLTexture? {
         guard let dev = device, w > 1, h > 1 else { return nil }

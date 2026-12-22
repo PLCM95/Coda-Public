@@ -223,6 +223,10 @@ final class PlayerService: ObservableObject {
     @Published private(set) var isTrial = false
     let clock = PlaybackClock()
     let lyricsCursor = LyricsCursor()
+    /// One-line surfaces (lock screen, mini player, artwork-page line)
+    /// lead the lyrics page by 0.05s; the page itself keeps the
+    /// author's timing (line 0.2s, word 0s).
+    let surfaceLyricsCursor = LyricsCursor()
     let sleepTimer = SleepTimer()
     /// Passthrough to the clock so existing `progress` reads/writes keep working.
     var progress: TimeInterval {
@@ -253,9 +257,12 @@ final class PlayerService: ObservableObject {
     }
 
     /// User volume times the loudness-normalization gain, capped by the
-    /// engine ceiling of 1.
-    private func applyEffectiveVolume() {
-        engine.volume = min(volume * LoudnessNormalizer.shared.currentGain, 1)
+    /// engine ceiling of 1. Gain changes pass a ramp duration so the
+    /// level glides instead of stepping on both AutoMix decks at once;
+    /// the user's own volume changes apply immediately.
+    private func applyEffectiveVolume(rampDuration: TimeInterval = 0) {
+        engine.setVolume(min(volume * LoudnessNormalizer.shared.currentGain, 1),
+                         rampDuration: rampDuration)
     }
 
     @Published private(set) var isFMMode = false
@@ -277,7 +284,7 @@ final class PlayerService: ObservableObject {
     /// an instrumental track, or before the first line starts.
     var currentLyricLineText: String? {
         guard let lyrics, !lyrics.isEmpty, !lyrics.isInstrumental,
-              let index = lyricsCursor.activeIndex,
+              let index = surfaceLyricsCursor.activeIndex,
               lyrics.lines.indices.contains(index) else { return nil }
         let text = lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
@@ -343,7 +350,12 @@ final class PlayerService: ObservableObject {
         if let pendingSeek, engine.itemID == pendingSeek.itemID { return pendingSeek.target }
         return engine.currentPlaybackTime ?? progress
     }
-    private var pendingSeek: (target: TimeInterval, itemID: UUID)?
+    /// The seek still settling, stamped with its generation: only the
+    /// completion carrying the same generation may finish it, so a late
+    /// completion from an earlier seek (or a deck's own restart) cannot
+    /// clear a newer seek's pending state.
+    private var pendingSeek: (target: TimeInterval, itemID: UUID, generation: UInt)?
+    private var seekGeneration: UInt = 0
     private var seekCompletion: (@MainActor () -> Void)?
     private var clockSampling: Task<Void, Never>?
     private var lyricsResync: Task<Void, Never>?
@@ -461,7 +473,9 @@ final class PlayerService: ObservableObject {
         volume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
         #endif
         applyEffectiveVolume()
-        LoudnessNormalizer.shared.onGainChanged = { [weak self] in self?.applyEffectiveVolume() }
+        LoudnessNormalizer.shared.onGainChanged = { [weak self] in
+            self?.applyEffectiveVolume(rampDuration: 0.5)
+        }
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
 
@@ -900,10 +914,11 @@ final class PlayerService: ObservableObject {
     /// Uses the same media-time basis as karaoke word highlighting.
     private func updateLyricsCursor(at seconds: TimeInterval, wordByWord: Bool? = nil) {
         let wordTimed = (wordByWord ?? SettingsManager.shared.verbatimLyrics) && lyricsHaveWordTiming
-        // Lyrics lead by an extra 0.1s (user-tuned): line lyrics 0.3s,
-        // authored word timing 0.1s ahead of its original timestamps.
-        lyricsCursor.synchronize(lyrics: lyrics, revision: lyricsRevision, at: seconds, playing: isPlaying && !isBuffering && pendingSeek == nil,
-            rate: Double(engine.rate), duration: duration, advanceTime: wordTimed ? 0.1 : 0.3, timeOffset: lyricsTimeOffset)
+        let playing = isPlaying && !isBuffering && pendingSeek == nil
+        lyricsCursor.synchronize(lyrics: lyrics, revision: lyricsRevision, at: seconds, playing: playing,
+            rate: Double(engine.rate), duration: duration, advanceTime: wordTimed ? 0 : 0.2, timeOffset: lyricsTimeOffset)
+        surfaceLyricsCursor.synchronize(lyrics: lyrics, revision: lyricsRevision, at: seconds, playing: playing,
+            rate: Double(engine.rate), duration: duration, advanceTime: wordTimed ? 0.05 : 0.25, timeOffset: lyricsTimeOffset)
     }
 
     /// After a user adjustment (progress, lyrics timing/source, audio quality),
@@ -972,9 +987,10 @@ final class PlayerService: ObservableObject {
         lastPrefetchSeekAt = ProcessInfo.processInfo.systemUptime
         resetPrefetchFallback()
         scheduleUpdatePrefetch()
-        pendingSeek = (target, itemID)
+        seekGeneration &+= 1
+        pendingSeek = (target, itemID, seekGeneration)
         seekCompletion = completion
-        engine.seek(to: target)
+        engine.seek(to: target, generation: seekGeneration)
         updateLyricsCursor(at: target)
         lyricsCursor.seekRevision &+= 1
         NowPlayingManager.shared.updateElapsed(target, rate: 0)
@@ -1427,8 +1443,9 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    private func finishSeek() {
-        guard let pendingSeek, engine.itemID == pendingSeek.itemID else { return }
+    private func finishSeek(generation: UInt?) {
+        guard let pendingSeek, generation == pendingSeek.generation,
+              engine.itemID == pendingSeek.itemID else { return }
         self.pendingSeek = nil
         progress = livePlaybackTime
         zzTrace("finishSeek progress=\(progress)")
@@ -2097,6 +2114,11 @@ final class PlayerService: ObservableObject {
         if case .external(let source) = cached.metadata.source {
             externalSource = source
             externalQualityTitle = cachedQualityTitle(cached, track: track)
+        } else {
+            // Own-platform cache: drop any previous track's source name so
+            // surfaces label this platform, not the last external winner.
+            externalSource = nil
+            currentExternalSourceID = nil
         }
         _ = await installResolvedAsset(
             AVURLAsset(url: cached.fileURL),
@@ -2306,6 +2328,9 @@ final class PlayerService: ObservableObject {
             if case .external(let source) = cached.metadata.source {
                 externalSource = source
                 externalQualityTitle = cachedQualityTitle(cached, track: track)
+            } else {
+                externalSource = nil
+                currentExternalSourceID = nil
             }
             _ = await installResolvedAsset(
                 AVURLAsset(url: cached.fileURL),
@@ -2447,9 +2472,9 @@ final class PlayerService: ObservableObject {
             self.updateLyricsCursor(at: self.livePlaybackTime)
             NowPlayingManager.shared.updateElapsed(self.livePlaybackTime, rate: Double(self.engine.rate))
         }
-        engine.onSeekCompleted = { [weak self] in
+        engine.onSeekCompleted = { [weak self] seekGeneration in
             guard let self, installationID == self.engineInstallationID else { return }
-            self.finishSeek()
+            self.finishSeek(generation: seekGeneration)
         }
         engine.onEnded = { [weak self] in
             guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
@@ -2612,8 +2637,18 @@ final class PlayerService: ObservableObject {
         releaseOfflineLease()
     }
 
-    private func displayLyrics(_ response: LyricResponse) {
-        lyrics = LyricsParser.parse(response, track: currentTrack)
+    /// Parses off the main thread, like the interim-lyrics path, and only
+    /// publishes if the request that asked is still the current one.
+    /// Returns whether the parsed lyrics were shown.
+    @discardableResult
+    private func displayLyrics(_ response: LyricResponse, track: Track?,
+                               isCurrent: @MainActor () -> Bool) async -> Bool {
+        let parsed = await Task.detached(priority: .userInitiated) {
+            LyricsParser.parse(response, track: track)
+        }.value
+        guard isCurrent() else { return false }
+        lyrics = parsed
+        return true
     }
 
     func selectLyricsSource(_ source: LyricsSource) async {
@@ -2681,7 +2716,8 @@ final class PlayerService: ObservableObject {
         if offline || !userInitiated, let stored = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
            offline || stored.requested == source.rawValue {
             guard !Task.isCancelled, isCurrent() else { return }
-            showStoredLyrics(stored, source: source)
+            await showStoredLyrics(stored, source: source, track: track, isCurrent: isCurrent)
+            guard isCurrent() else { return }
             showedStored = stored.response != nil
             if offline || stored.isFresh(activeProviders: activeProviders) { return }
         }
@@ -2713,7 +2749,7 @@ final class PlayerService: ObservableObject {
                 }
             })
             guard !Task.isCancelled, isCurrent() else { return }
-            displayLyrics(selection.response)
+            guard await displayLyrics(selection.response, track: track, isCurrent: isCurrent) else { return }
             lyricsSource = source
             resolvedLyricsSource = selection.source
             updateLyricsCursor(at: livePlaybackTime)
@@ -2739,7 +2775,8 @@ final class PlayerService: ObservableObject {
     }
 
     /// Shows lyrics kept on disk, as a finished load would.
-    private func showStoredLyrics(_ stored: OfflineLyrics, source: LyricsSource) {
+    private func showStoredLyrics(_ stored: OfflineLyrics, source: LyricsSource, track: Track,
+                                  isCurrent: @MainActor () -> Bool) async {
         for (raw, hasLyrics) in stored.checks {
             guard let checked = LyricsSource(rawValue: raw) else { continue }
             if hasLyrics { lyricsSourcesWithoutLyrics.remove(checked) } else { lyricsSourcesWithoutLyrics.insert(checked) }
@@ -2748,7 +2785,7 @@ final class PlayerService: ObservableObject {
             lyricsLoadFailed = lyrics == nil
             return
         }
-        displayLyrics(response)
+        guard await displayLyrics(response, track: track, isCurrent: isCurrent) else { return }
         lyricsSource = LyricsSource(rawValue: stored.requested) ?? source
         resolvedLyricsSource = stored.source.flatMap(LyricsSource.init(rawValue:))
         lyricsLoadFailed = false
@@ -2838,7 +2875,11 @@ final class PlayerService: ObservableObject {
         } else if let stored = await OfflineMetadataStore.shared.lyrics(
             trackID: track.id, scope: DownloadManager.scope),
                   let response = stored.response {
-            parsed = LyricsParser.parse(response, track: track)
+            // Off the main thread, and without romaji/furigana annotation:
+            // vocal intervals only need line text, times and word timings.
+            parsed = await Task.detached(priority: .userInitiated) {
+                LyricsParser.parse(response, track: track, includeAnnotations: false)
+            }.value
         } else {
             parsed = nil
         }
@@ -3355,6 +3396,8 @@ final class PlayerService: ObservableObject {
 
     private func playOfflineFile(_ lease: OfflinePlaybackLease, for track: Track, generation: Int,
                                  resumeAt: TimeInterval = 0) async {
+        externalSource = nil
+        currentExternalSourceID = nil
         servedQishuiQualityOption = nil
         servedQuality = AudioQualityCheck.localLevel(url: lease.url, reported: lease.descriptor.identity.quality)
         _ = await installResolvedAsset(AVURLAsset(url: lease.url), for: track, generation: generation,

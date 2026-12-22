@@ -80,31 +80,78 @@ struct PlaylistCoverCard: View {
 
 // MARK: - Horizontal shelf
 
+/// What a shelf's cards are made of, so the shelf can fix its height
+/// without measuring every card: artwork, the small gap under it, then
+/// the text lines the card reserves.
+enum ShelfCardKind {
+    /// Circular portrait (`cardWidth` across) over one body line.
+    case artist
+    /// Square cover over a cover-card title and one caption subtitle.
+    case coverWithSubtitle
+    /// Square cover over a cover-card title only (space reserved).
+    case coverTitleOnly
+}
+
 /// A horizontal scroll section whose track reaches the column edges;
-/// the resting inset lives inside the HStack (kaset's slide-under trick).
+/// the resting inset lives inside the stack (kaset's slide-under trick).
 struct Shelf<Content: View>: View {
     let title: LocalizedStringKey
     var seeAll: (() -> Void)?
     var spacing: CGFloat = Theme.Spacing.component
-    var rowHeight: CGFloat?
     var itemCount: Int
     var resetKey: AnyHashable = 0
     var loading = HorizontalPageLoading()
     var cornerRadius: CGFloat = Theme.Radius.cover
     var cardWidth: CGFloat = Theme.Layout.cardSize
+    var cardKind: ShelfCardKind = .coverWithSubtitle
     @ViewBuilder var content: (Int) -> Content
-    @ScaledMetric(relativeTo: .body) private var textScale: CGFloat = 1
+    // Line heights of the card fonts at the default text size, scaled
+    // with Dynamic Type exactly as the text itself grows.
+    #if os(iOS)
+    @ScaledMetric(relativeTo: .body) private var bodyLineHeight: CGFloat = 22
+    @ScaledMetric(relativeTo: .subheadline) private var titleLineHeight: CGFloat = 20
+    @ScaledMetric(relativeTo: .footnote) private var captionLineHeight: CGFloat = 18
+    #else
+    @ScaledMetric(relativeTo: .body) private var bodyLineHeight: CGFloat = 16
+    @ScaledMetric(relativeTo: .subheadline) private var titleLineHeight: CGFloat = 16
+    @ScaledMetric(relativeTo: .footnote) private var captionLineHeight: CGFloat = 14
+    #endif
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var shelfWidth: CGFloat = 0
     #endif
 
-    private var usesCompactCoverWidth: Bool {
+    private var isCompactPhone: Bool {
         #if os(iOS)
-        horizontalSizeClass == .compact && cardWidth == Theme.Layout.cardSize
+        horizontalSizeClass == .compact
         #else
         false
         #endif
+    }
+
+    private var usesCompactCoverWidth: Bool {
+        isCompactPhone && cardWidth == Theme.Layout.cardSize
+    }
+
+    /// The tallest card the kind can make, from its parts. A lazy stack
+    /// only measures the first cards, so without this a later two-line
+    /// title would overflow onto the next section header; fixing the
+    /// height to the card's own composition keeps the shelf exactly as
+    /// tall as the eager stack was. Compact cover cards reserve two
+    /// title lines, regular ones a single line.
+    private func rowHeight(compactWidth: CGFloat?) -> CGFloat {
+        let artwork = compactWidth ?? cardWidth
+        switch cardKind {
+        case .artist:
+            return artwork + Theme.Spacing.small + bodyLineHeight
+        case .coverWithSubtitle, .coverTitleOnly:
+            var height = artwork + Theme.Spacing.small
+                + titleLineHeight * (isCompactPhone ? 2 : 1)
+            if cardKind == .coverWithSubtitle {
+                height += Theme.Spacing.micro + captionLineHeight
+            }
+            return height
+        }
     }
 
     var body: some View {
@@ -114,35 +161,25 @@ struct Shelf<Content: View>: View {
         let compactWidth: CGFloat? = nil
         #endif
         VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+            // SectionHeader carries aboveHorizontalScroller() itself:
+            // the shelf below must not swallow its tap on iOS 16.
             SectionHeader(title: title, action: seeAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
             HorizontalPagingScrollView(itemCount: itemCount, resetKey: resetKey,
-                                       spacing: spacing, loading: loading) { visibleCount in
-                cards(visibleCount)
-                    .environment(\.shelfCardWidth, compactWidth)
+                                       spacing: spacing, loading: loading,
+                                       paginatesLocally: false,
+                                       contentHeight: rowHeight(compactWidth: compactWidth)) { visibleCount in
+                content(visibleCount)
             } placeholder: {
                 HorizontalCardLoadingColumn(width: compactWidth ?? cardWidth,
                                             cornerRadius: compactWidth != nil ? Theme.Radius.shelfCover : cornerRadius)
             }
+            .environment(\.shelfCardWidth, compactWidth)
             .compatScrollClipDisabled()
         }
         #if os(iOS)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
         #endif
-    }
-
-    @ViewBuilder
-    private func cards(_ visibleCount: Int) -> some View {
-        if let rowHeight {
-            LazyHStack(alignment: .top, spacing: spacing) {
-                content(visibleCount)
-            }
-            .frame(height: rowHeight + 96 * max(0, textScale - 1))
-        } else {
-            HStack(alignment: .top, spacing: spacing) {
-                content(visibleCount)
-            }
-        }
     }
 }
 

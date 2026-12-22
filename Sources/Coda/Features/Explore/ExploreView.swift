@@ -32,7 +32,8 @@ struct ToplistsView: View {
     @ViewBuilder
     private func content(of provider: MusicProvider, providers: [MusicProvider]) -> some View {
         if let charts = model.toplistsByProvider[provider], !charts.isEmpty {
-            HomeCoverShelf(items: charts, cardWidth: HomeLayout.coverSize) { toplist in
+            HomeCoverShelf(items: charts, cardWidth: HomeLayout.coverSize,
+                           showsSubtitle: charts.contains { !($0.updateFrequency ?? "").isEmpty }) { toplist in
                 NavigationLink(value: Destination.playlist(toplist.id)) {
                     ToplistCoverCard(toplist: toplist, size: HomeLayout.coverSize,
                                      cornerRadius: HomeLayout.coverCornerRadius)

@@ -385,39 +385,57 @@ struct SearchView: View {
     @State private var confirmingClearHistory = false
     @EnvironmentObject private var account: AccountStore
     @State private var searchText: String = ""
+    /// The trimmed term whose results are shown, or nil while the field is
+    /// still being edited (suggestions only). Typing never searches: only
+    /// submitting the field or tapping a suggestion sets this.
+    @State private var submittedQuery: String?
+    /// The submitted term already written to history, so the field's own
+    /// submit and the `.search` submit firing for one key press record once.
+    @State private var recordedSubmittedQuery: String?
     @State private var searchKeywords: [String] = []
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
-    #if os(iOS)
-    @Environment(\.iPadChrome) private var iPadChrome
-    #endif
 
     init(query: String, focusRequested: Binding<Bool> = .constant(false)) {
         _focusRequested = focusRequested
         _session = StateObject(wrappedValue: SearchSession(query: query))
         _searchText = State(initialValue: query)
+        // A deep link (Destination.search) lands on its results at once;
+        // the empty tab roots start unsubmitted. Neither records history
+        // until the user actually submits.
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        _submittedQuery = State(initialValue: trimmed.isEmpty ? nil : trimmed)
     }
 
     var body: some View {
         searchPage
         .onSubmit(of: .search) {
-            searchHistory.record(searchText)
-            session.setQuery(searchText)
-            #if os(iOS)
-            if UIDevice.current.userInterfaceIdiom == .pad, iPadChrome == .legacy {
-                searchFocused = false
-            }
-            #endif
+            submitSearch(searchText)
         }
         .onChange(of: searchText) { newValue in
-            session.setQuery(newValue)
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                // Clearing the field releases every model's results.
+                submittedQuery = nil
+                recordedSubmittedQuery = nil
+                session.setQuery("")
+            } else if let submittedQuery, trimmed != submittedQuery {
+                // Editing a submitted term returns to suggestions. The
+                // models keep the old results until the next submission
+                // replaces them (or the field is cleared).
+                self.submittedQuery = nil
+                recordedSubmittedQuery = nil
+            }
         }
         .appTabRootNavigationTitle(searchText.isEmpty
                                 ? String(localized: "搜索")
                                 : String(localized: "搜索：\(searchText)"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
-        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText)") {
+        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText.trimmingCharacters(in: .whitespacesAndNewlines)):\(submittedQuery ?? "")") {
             searchKeywords = []
+            // Suggestions are only listed while editing; a submitted term
+            // needs none until it is edited again.
+            guard submittedQuery == nil else { return }
             let provider = MusicProviderContext.shared.current
             let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard provider.supports(.searchSuggestions) else { return }
@@ -464,10 +482,9 @@ struct SearchView: View {
                 .autocorrectionDisabled()
                 .onSubmit {
                     // The inline field is a plain TextField, so its submit
-                    // may not reach the .search handler above; recording is
-                    // idempotent if both fire.
-                    searchHistory.record(searchText)
-                    searchFocused = false
+                    // may not reach the .search handler above; submitting
+                    // twice for one key press records history only once.
+                    submitSearch(searchText)
                 }
                 .accessibilityLabel("搜索歌曲、歌手、专辑、歌单")
             if !searchText.isEmpty {
@@ -539,23 +556,28 @@ struct SearchView: View {
                         .aboveHorizontalScroller()
                 }
                 #endif
-                if MusicProviderContext.shared.current.supports(.searchSuggestions) {
+                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   MusicProviderContext.shared.current.supports(.searchSuggestions) {
+                    // Hot words only while the field is empty; typing swaps
+                    // the chips for the vertical suggestion list below.
                     keywordChips
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("searchKeywordChips")
-                        .accessibilityLabel(searchText.isEmpty ? "热搜" : "搜索建议")
+                        .accessibilityLabel("热搜")
                         .accessibilityHidden(searchKeywords.isEmpty)
                 }
-                if !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+                if let submittedQuery {
                     let aggregating = !mode.searchProviders.isEmpty
                     let model = session.model(aggregating: aggregating)
                     if aggregating { scopePicker } else { SearchTabPicker(model: model) }
-                    SearchResultsView(model: model, query: searchText,
+                    SearchResultsView(model: model, query: submittedQuery,
                                       merged: aggregating && session.scope == .all ? session : nil,
                                       providers: mode.searchProviders,
                                       source: resultsSource(aggregating: aggregating))
                         .id(aggregating ? session.scope.title : "")
                         .contentCrossfade(on: session.scope)
+                } else if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    suggestionList
                 } else {
                     if !searchHistory.terms.isEmpty {
                         searchHistorySection
@@ -626,13 +648,79 @@ struct SearchView: View {
         return .merged
     }
 
-    /// End text input before replacing the query: an active iPad input
-    /// session can otherwise keep its own text and swallow the chip tap.
-    private func applyKeyword(_ keyword: String) {
+    /// While editing, only suggestions are listed: the typed term itself
+    /// first, then history terms it prefixes, then the platform's
+    /// suggestions. Tapping a row (or the keyboard's search key) submits.
+    private var suggestionList: some View {
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let historyMatches = Array(searchHistory.terms.filter { term in
+            term.caseInsensitiveCompare(keyword) != .orderedSame
+                && term.lowercased().hasPrefix(keyword.lowercased())
+        }.prefix(4))
+        let suggestions = Array(searchKeywords.filter { suggestion in
+            !historyMatches.contains { $0.caseInsensitiveCompare(suggestion) == .orderedSame }
+        }.prefix(max(0, 8 - historyMatches.count)))
+        return VStack(alignment: .leading, spacing: 0) {
+            suggestionRow(icon: "magnifyingglass", title: "搜索“\(keyword)”") {
+                submitSearch(searchText)
+            }
+            ForEach(historyMatches, id: \.self) { term in
+                Divider().padding(.leading, Theme.Layout.contentInset + 28)
+                suggestionRow(icon: "clock", title: term) { submitSearch(term) }
+            }
+            ForEach(suggestions, id: \.self) { suggestion in
+                Divider().padding(.leading, Theme.Layout.contentInset + 28)
+                suggestionRow(icon: "magnifyingglass", title: suggestion) { submitSearch(suggestion) }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("searchSuggestions")
+        .accessibilityLabel("搜索建议")
+    }
+
+    private func suggestionRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Spacing.control) {
+                Image(systemName: icon)
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+                Text(title)
+                    .font(Theme.Typography.body)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel(title)
+    }
+
+    /// The one way a search starts: the keyboard's search key, a
+    /// suggestion/history/hot-word tap. History is recorded once per
+    /// submission, however many submit handlers fire for it.
+    private func submitSearch(_ raw: String) {
+        let keyword = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return }
+        // End text input before replacing the query: an active iPad input
+        // session can otherwise keep its own text and swallow the tap.
         searchFocused = false
-        searchHistory.record(keyword)
-        searchText = keyword
+        if recordedSubmittedQuery != keyword {
+            searchHistory.record(keyword)
+            recordedSubmittedQuery = keyword
+        }
+        // Set the submission before the text, so the text change cannot
+        // read as an edit of the term being submitted.
+        submittedQuery = keyword
+        if searchText != raw { searchText = raw }
         session.setQuery(keyword)
+    }
+
+    private func applyKeyword(_ keyword: String) {
+        submitSearch(keyword)
     }
 
     /// Recent terms above the toplists while the query is empty. Chips
@@ -814,7 +902,7 @@ private struct SearchResultsView: View {
         let providers: [MusicProvider]
     }
 
-    /// Nothing is known yet: typing and the request itself both show the skeleton.
+    /// Nothing is known yet: the request itself shows the skeleton.
     private var isPending: Bool {
         currentEmpty && model.errorMessage == nil && (model.isLoading || !model.loadedTabs.contains(model.tab))
     }
@@ -844,10 +932,9 @@ private struct SearchResultsView: View {
         .environment(\.showsTrackPlatformMarks, false)
         .contentCrossfade(on: model.tab)
         .loadingCrossfade(isPending)
+        // The query only changes on submission, so load at once: no
+        // typing debounce to wait out. A loaded tab restores its snapshot.
         .task(id: LoadKey(tab: model.tab, query: query, providers: merged == nil ? [] : providers)) {
-            if !model.loadedTabs.contains(model.tab) {
-                do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return }
-            }
             await model.load(tab: model.tab)
         }
     }
@@ -929,7 +1016,7 @@ private struct SearchResultsView: View {
             if !model.artists.isEmpty {
                 Shelf(title: "歌手", seeAll: { showAll(.artists) },
                       itemCount: model.artists.count, resetKey: model.artists.first?.id,
-                      loading: model.horizontalLoading(for: .artists), cornerRadius: SearchLayout.artistSize / 2, cardWidth: SearchLayout.artistSize) { visibleCount in
+                      loading: model.horizontalLoading(for: .artists), cornerRadius: SearchLayout.artistSize / 2, cardWidth: SearchLayout.artistSize, cardKind: .artist) { visibleCount in
                     artistCards(model.artists.prefix(visibleCount))
                 }
             }
@@ -943,7 +1030,7 @@ private struct SearchResultsView: View {
             if !model.playlists.isEmpty {
                 Shelf(title: "歌单", seeAll: { showAll(.playlists) },
                       itemCount: model.playlists.count, resetKey: model.playlists.first?.id,
-                      loading: model.horizontalLoading(for: .playlists)) { visibleCount in
+                      loading: model.horizontalLoading(for: .playlists), cardKind: .coverTitleOnly) { visibleCount in
                     playlistCards(model.playlists.prefix(visibleCount))
                 }
             }

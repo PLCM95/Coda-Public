@@ -23,7 +23,9 @@ final class AudioPlaybackEngine {
     // MARK: Active-deck callbacks (the player's)
 
     var onStateChanged: (() -> Void)?
-    var onSeekCompleted: (() -> Void)?
+    /// The generation of the seek that settled on the active deck; nil
+    /// for a seek the deck started itself (see `AudioPlaybackDeck`).
+    var onSeekCompleted: ((UInt?) -> Void)?
     var onEnded: (() -> Void)?
     var onFailure: ((Error) -> Void)?
     var onBufferEvent: ((AudioBufferEvent) -> Void)?
@@ -98,10 +100,15 @@ final class AudioPlaybackEngine {
 
     var volume: Float {
         get { outputVolume }
-        set {
-            outputVolume = newValue
-            controller.setVolume(Double(newValue))
-        }
+        set { setVolume(newValue) }
+    }
+
+    /// `rampDuration` glides the shared deck level instead of stepping
+    /// it (loudness-normalization gain changes); the plain `volume`
+    /// setter, for the user's own volume, steps immediately.
+    func setVolume(_ volume: Float, rampDuration: TimeInterval = 0) {
+        outputVolume = volume
+        controller.setVolume(Double(volume), rampDuration: rampDuration)
     }
 
     func load(_ source: URL, identifier: Int? = nil,
@@ -131,9 +138,9 @@ final class AudioPlaybackEngine {
         for deck in decks { deck.setSpectrumTapEnabled(enabled) }
     }
 
-    func seek(to seconds: TimeInterval) {
+    func seek(to seconds: TimeInterval, generation: UInt? = nil) {
         cancelAutoMix()
-        activeDeck.seek(to: seconds)
+        activeDeck.seek(to: seconds, generation: generation)
     }
 
     /// Drops both decks; the next load starts on a clean engine.
@@ -209,9 +216,12 @@ final class AudioPlaybackEngine {
                 guard let self, let deck, self.isActive(deck) else { return }
                 self.onBufferEvent?(event)
             }
-            deck.onSeekCompleted = { [weak self, weak deck] in
+            deck.onSeekCompleted = { [weak self, weak deck] generation in
+                // Only the active deck may finish the player's seek: the
+                // AutoMix standby/outgoing deck settling its own load or
+                // restart must not clear a pending seek on this song.
                 guard let self, let deck, self.isActive(deck) else { return }
-                self.onSeekCompleted?()
+                self.onSeekCompleted?(generation)
             }
             deck.onEnded = { [weak self, weak deck] in
                 guard let self, let deck else { return }

@@ -76,6 +76,7 @@ actor DetailArtworkProvider {
     }()
 
     private var inflight: [URL: Task<DetailArtworkAssets?, Never>] = [:]
+    private var blurInflight: [String: Task<CGImage?, Never>] = [:]
 
     nonisolated func cachedAssets(for url: URL) -> DetailArtworkAssets? {
         cache.object(forKey: url as NSURL)?.assets
@@ -103,6 +104,19 @@ actor DetailArtworkProvider {
     func blurredArtwork(for url: URL, pixelLimit: Int = 256, radius: Float = 16) async -> CGImage? {
         let key = Self.blurCacheKey(url: url, pixelLimit: pixelLimit, radius: radius)
         if let cached = blurCache.object(forKey: key) { return cached.image }
+        // Same in-flight de-duplication as `assets(for:)`: concurrent
+        // requests for one blur share a single load + Gaussian pass.
+        if let existing = blurInflight[key as String] { return await existing.value }
+        let task = Task<CGImage?, Never> {
+            await computeBlurredArtwork(for: url, key: key, pixelLimit: pixelLimit, radius: radius)
+        }
+        blurInflight[key as String] = task
+        let result = await task.value
+        blurInflight[key as String] = nil
+        return result
+    }
+
+    private func computeBlurredArtwork(for url: URL, key: NSString, pixelLimit: Int, radius: Float) async -> CGImage? {
         do {
             guard var image = try await loadCIImage(for: url, pixelLimit: pixelLimit) else { return nil }
             try Task.checkCancellation()

@@ -7,7 +7,11 @@ enum AudioPlaybackState: Equatable { case idle, loading, paused, playing }
 @MainActor
 final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var onStateChanged: (() -> Void)?
-    var onSeekCompleted: (() -> Void)?
+    /// Carries the generation of the seek that settled, or nil when the
+    /// settling seek was not issued through the player (a load's initial
+    /// position, a finished item restarting), so the player can tell its
+    /// own pending seek from any other.
+    var onSeekCompleted: ((UInt?) -> Void)?
     var onEnded: (() -> Void)?
     var onFailure: ((Error) -> Void)?
     var onBufferEvent: ((AudioBufferEvent) -> Void)?
@@ -26,6 +30,10 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var currentEntryID: AudioEntryId?
     private var initialSeek: TimeInterval?
     private var isSeeking = false
+    /// Generation of the seek currently settling, as issued by the player.
+    /// A newer seek replaces it, so a completion can only ever report the
+    /// latest seek; nil for seeks the deck starts itself.
+    private var seekGeneration: UInt?
     private var seekLoadingTask: Task<Void, Never>?
     private var wantsPlayback = false
     private var playbackRate: Float = 1
@@ -143,7 +151,10 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         #if os(iOS)
         zzTrace("deck.play playerState=\(String(describing: player?.state)) progress=\(String(describing: player?.progress))")
         #endif
-        if player?.state == .stopped { seek(to: 0) }
+        // Restarting a finished item keeps the generation of a seek that
+        // is still settling (repeat-one seeks to 0, then plays), so its
+        // completion still matches the player's pending seek.
+        if player?.state == .stopped { seek(to: 0, generation: seekGeneration) }
         player?.resume()
         // resume() can fail while the system audio session is unavailable.
         // Only report playing once the underlying player accepted the resume.
@@ -201,8 +212,17 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         }
     }
 
-    func seek(to seconds: TimeInterval) {
-        guard let player else { initialSeek = max(seconds, 0); return }
+    func seek(to seconds: TimeInterval, generation: UInt? = nil) {
+        seekGeneration = generation
+        let target = max(seconds, 0)
+        guard let player else {
+            // A load is still opening its player; the seek lands as its
+            // initial position and must still report completion. Seeking
+            // to 0 needs no initial seek (see `load`).
+            initialSeek = target > 0 ? target : nil
+            isSeeking = true
+            return
+        }
         seekLoadingTask?.cancel()
         seekLoadingTask = nil
         isSeeking = true
@@ -210,12 +230,23 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player.setRenderGain(0, rampDuration: 0.010)
         if player.state == .stopped, let source {
             transition(to: .loading)
-            initialSeek = max(seconds, 0)
+            initialSeek = target
             currentEntryID = nil
             player.play(url: source)
             return
         }
-        player.seek(to: max(seconds, 0))
+        if currentEntryID == nil {
+            // The load has not started playing yet, so there is no entry
+            // to reposition: `player.seek` would be dropped, or
+            // overwritten by the load's initial seek when
+            // `audioPlayerDidStartPlaying` fires, bouncing playback back
+            // to the load's start position. Retarget that initial seek
+            // instead; the latest seek wins and completion still reports
+            // when playback settles in `.playing`.
+            initialSeek = target > 0 ? target : nil
+            return
+        }
+        player.seek(to: target)
         player.resume()
     }
 
@@ -233,6 +264,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player = nil
         initialSeek = nil
         isSeeking = false
+        seekGeneration = nil
         wantsPlayback = false
         playbackRate = 1
         error = nil
@@ -267,10 +299,19 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             seekLoadingTask?.cancel()
             seekLoadingTask = nil
             let completedSeek = isSeeking
+            let completedSeekGeneration = seekGeneration
             isSeeking = false
+            seekGeneration = nil
             player.volume = outputVolume
             if wantsPlayback {
-                player.setRenderGain(1, rampDuration: 0.025)
+                // A fresh load fades in over 120 ms so a track change does
+                // not click or jump out; a seek, a resume and an underrun
+                // recovery keep the short 25 ms ramp. `loadContinuation`
+                // is what tells them apart: it is still waiting only for
+                // a load's first sound. An AutoMix standby deck loads
+                // paused, so it never takes the long ramp audibly — its
+                // entry is the transition envelope over the 25 ms ramp.
+                player.setRenderGain(1, rampDuration: loadContinuation == nil ? 0.025 : 0.120)
             } else {
                 player.pause()
             }
@@ -278,7 +319,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             startingID = nil
             loadContinuation?.resume(returning: true)
             loadContinuation = nil
-            if completedSeek { onSeekCompleted?() }
+            if completedSeek { onSeekCompleted?(completedSeekGeneration) }
         case .bufferring, .running:
             if isSeeking, initialSeek == nil {
                 seekLoadingTask?.cancel()
@@ -310,11 +351,20 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         seekLoadingTask?.cancel()
         seekLoadingTask = nil
         finishedPosition = progress
+        // A seek to the end settles here, not in `.playing`: report its
+        // completion, before `onEnded` (whose handler may seek again for
+        // repeat-one), or the player's pending seek never clears and the
+        // clock stays pinned at the seek target.
+        let completedSeek = isSeeking
+        let completedSeekGeneration = seekGeneration
         isSeeking = false
+        seekGeneration = nil
+        initialSeek = nil
         wantsPlayback = false
         loadContinuation?.resume(returning: false)
         loadContinuation = nil
         transition(to: .paused)
+        if completedSeek { onSeekCompleted?(completedSeekGeneration) }
         onEnded?()
     }
     func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError) {
@@ -332,11 +382,19 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             player?.stop()
         }
         self.error = error
+        // As at EOF: a seek settling into a failure still completes,
+        // before `onFailure`, or the player's pending seek outlives the
+        // item.
+        let completedSeek = isSeeking
+        let completedSeekGeneration = seekGeneration
         isSeeking = false
+        seekGeneration = nil
+        initialSeek = nil
         wantsPlayback = false
         transition(to: .paused)
         loadContinuation?.resume(returning: false)
         loadContinuation = nil
+        if completedSeek { onSeekCompleted?(completedSeekGeneration) }
         onFailure?(error)
     }
     func audioPlayerDidFinishBuffering(player: AudioPlayer, with entryId: AudioEntryId) {}

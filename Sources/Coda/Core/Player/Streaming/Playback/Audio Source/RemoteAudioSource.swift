@@ -84,6 +84,14 @@ public class RemoteAudioSource: AudioStreamSource {
     /// Before any audio arrived there is nothing to keep playing while waiting.
     private static let maximumOpeningFailures = 2
     private static let openingTimeout: TimeInterval = 12
+    /// Bytes one network fill fetches when the next cached range is not
+    /// known (a seek straight into a hole): after each fill the cache is
+    /// checked again, so playback returns to cached bytes instead of
+    /// re-downloading the rest of the file.
+    private static let holeProbeBytes: Int64 = 1 << 20
+    /// Bytes received for the bounded fill in flight, counted on the
+    /// network queue as chunks arrive.
+    private var boundedFillReceived: Int64 = 0
 
     init(networking: NetworkingClient,
          metadataStreamSource: MetadataStreamSource,
@@ -306,7 +314,7 @@ public class RemoteAudioSource: AudioStreamSource {
             pumpCachedChunk(at: Int64(seekOffset), slice: slice, generation: generation)
             return
         }
-        doPerfomOpen(seek: seekOffset, generation: generation)
+        openNetworkFillingHole(from: Int64(seekOffset), nextCachedOffset: nil, generation: generation)
     }
 
     private func pumpCachedChunk(at offset: Int64, slice: CachedAudioSlice, generation: Int) {
@@ -323,9 +331,70 @@ public class RemoteAudioSource: AudioStreamSource {
                let nextSlice = reader(nextOffset, 262_144) {
                 self.pumpCachedChunk(at: nextOffset, slice: nextSlice, generation: generation)
             } else {
-                self.doPerfomOpen(seek: Int(nextOffset), generation: generation)
+                // The cache ran out mid-file: fill only the hole, up to
+                // where the cache resumes, then pump cached bytes again.
+                self.openNetworkFillingHole(from: nextOffset,
+                                            nextCachedOffset: slice.nextCachedOffset,
+                                            generation: generation)
             }
         }
+    }
+
+    /// Whether a bounded range fill can safely hand back to the cache:
+    /// a cache to return to, a server proven to honour ranges, a known
+    /// total length, and a plain stream whose byte offsets are file
+    /// offsets (no decryption, MP4 restructuring or icy metadata).
+    private var canFillHoleFromNetwork: Bool {
+        networkingClient.cachedChunkReader != nil && supportsSeek && length > 0
+            && qmcDecryptor == nil && qishuiSourceURL == nil
+            && !mp4Restructure.dataOptimized
+            && (parsedHeaderOutput?.metadataStep ?? 0) == 0
+    }
+
+    /// Fetches from `offset` only as far as the next cached range (or one
+    /// probe chunk when that is unknown), then continues from the cache.
+    /// Falls back to the plain open-ended stream whenever that is not
+    /// provably safe.
+    private func openNetworkFillingHole(from offset: Int64, nextCachedOffset: Int64?, generation: Int) {
+        guard canFillHoleFromNetwork, offset >= 0, offset < Int64(length) else {
+            doPerfomOpen(seek: Int(offset), generation: generation)
+            return
+        }
+        let end = min(nextCachedOffset ?? (offset + Self.holeProbeBytes), Int64(length))
+        guard end > offset else {
+            doPerfomOpen(seek: Int(offset), generation: generation)
+            return
+        }
+        doPerfomOpen(seek: Int(offset), generation: generation, boundedRange: offset..<end)
+    }
+
+    /// A bounded fill finished: resume from the cache at its end, probe
+    /// the next chunk of hole, or report the end of the file. Runs on
+    /// the stream queue after the fill's bytes were processed.
+    private func continueAfterBoundedFill(range: Range<Int64>, received: Int64, generation: Int) {
+        guard isCurrent(generation) else { return }
+        let deliveredEnd = range.lowerBound + received
+        if deliveredEnd < range.upperBound {
+            // Short read: never skip the missing bytes.
+            consecutiveFailures += 1
+            guard consecutiveFailures < Self.maximumFailures else {
+                delegate?.errorOccurred(source: self, error: URLError(.networkConnectionLost))
+                return
+            }
+            openNetworkFillingHole(from: deliveredEnd, nextCachedOffset: range.upperBound,
+                                   generation: generation)
+            return
+        }
+        if length > 0, range.upperBound >= Int64(length) {
+            delegate?.endOfFileOccurred(source: self)
+            return
+        }
+        if let reader = networkingClient.cachedChunkReader,
+           let slice = reader(range.upperBound, 262_144) {
+            pumpCachedChunk(at: range.upperBound, slice: slice, generation: generation)
+            return
+        }
+        openNetworkFillingHole(from: range.upperBound, nextCachedOffset: nil, generation: generation)
     }
 
     private func openFromStart(generation: Int) {
@@ -363,13 +432,14 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func doPerfomOpen(seek seekOffset: Int, generation: Int) {
+    private func doPerfomOpen(seek seekOffset: Int, generation: Int, boundedRange: Range<Int64>? = nil) {
         guard isCurrent(generation) else { return }
-        let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
+        boundedFillReceived = 0
+        let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset, boundedRange: boundedRange)
         streamRequest = networkingClient.stream(request: urlRequest)
             .responseStream { [weak self] event in
                 guard let self = self, self.isCurrent(generation) else { return }
-                self.handleResponse(event: event, generation: generation)
+                self.handleResponse(event: event, generation: generation, boundedRange: boundedRange)
             }
             .resume()
 
@@ -431,18 +501,47 @@ public class RemoteAudioSource: AudioStreamSource {
 
     // MARK: - Network Handle Methods
 
-    private func handleResponse(event: NetworkDataStream.ResponseEvent, generation: Int) {
+    private func handleResponse(event: NetworkDataStream.ResponseEvent, generation: Int,
+                                boundedRange: Range<Int64>? = nil) {
         switch event {
         case let .response(urlResponse):
             parseResponseHeader(response: urlResponse)
+            if let boundedRange, let urlResponse,
+               !Self.isBoundedRangeResponse(urlResponse, for: boundedRange) {
+                // The server ignored or altered the range: its bytes do
+                // not start where the fill expects, and feeding them
+                // would corrupt the timeline. Fail so another source is
+                // tried, before any of its data is processed.
+                if urlResponse.statusCode == 200 || urlResponse.statusCode == 206 {
+                    close()
+                    delegate?.errorOccurred(source: self, error: URLError(.badServerResponse))
+                    return
+                }
+                if urlResponse.statusCode >= 300 {
+                    // `parseResponseHeader` already reported it; stop the
+                    // fill so its completion does not retry the hole.
+                    close()
+                    return
+                }
+            }
             streamOperationQueue.isSuspended = false
         case let .stream(.success(response)):
+            if boundedRange != nil, let data = response.data {
+                boundedFillReceived += Int64(data.count)
+            }
             handleSuccessfulStreamEvent(response: response, generation: generation)
         case let .stream(.failure(error)):
             handleFailedStreamEvent(error: error)
         case let .complete(event):
             if let error = event.error {
                 delegate?.errorOccurred(source: self, error: error)
+            } else if let boundedRange {
+                let received = boundedFillReceived
+                addCompletionOperation { [weak self] in
+                    guard let self = self, self.isCurrent(generation) else { return }
+                    self.continueAfterBoundedFill(range: boundedRange, received: received,
+                                                  generation: generation)
+                }
             } else {
                 addCompletionOperation { [weak self] in
                     guard let self = self, self.isCurrent(generation) else { return }
@@ -450,6 +549,20 @@ public class RemoteAudioSource: AudioStreamSource {
                 }
             }
         }
+    }
+
+    /// A bounded fill is only usable when the server answered 206 with
+    /// exactly the requested byte range.
+    private static func isBoundedRangeResponse(_ response: HTTPURLResponse,
+                                               for range: Range<Int64>) -> Bool {
+        guard response.statusCode == 206,
+              let header = response.value(forHTTPHeaderField: HeaderField.contentRange),
+              header.lowercased().hasPrefix("bytes ") else { return false }
+        let bounds = header.dropFirst(6).split(separator: "/").first?
+            .split(separator: "-", omittingEmptySubsequences: false)
+        guard let bounds, bounds.count == 2,
+              let start = Int64(bounds[0]), let last = Int64(bounds[1]) else { return false }
+        return start == range.lowerBound && last == range.upperBound - 1
     }
 
     private func handleSuccessfulStreamEvent(response: NetworkDataStream.Response, generation: Int) {
@@ -604,7 +717,8 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func buildUrlRequest(with url: URL, seekIfNeeded seekOffset: Int) -> URLRequest {
+    private func buildUrlRequest(with url: URL, seekIfNeeded seekOffset: Int,
+                                 boundedRange: Range<Int64>? = nil) -> URLRequest {
         var urlRequest = URLRequest(url: url)
         urlRequest.networkServiceType = .avStreaming
         urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
@@ -619,7 +733,10 @@ public class RemoteAudioSource: AudioStreamSource {
         urlRequest.addValue("1", forHTTPHeaderField: "Icy-MetaData")
         urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
-        if supportsSeek, seekOffset > 0 {
+        if let boundedRange {
+            urlRequest.addValue("bytes=\(boundedRange.lowerBound)-\(boundedRange.upperBound - 1)",
+                                forHTTPHeaderField: "Range")
+        } else if supportsSeek, seekOffset > 0 {
             urlRequest.addValue("bytes=\(seekOffset)-", forHTTPHeaderField: "Range")
         }
         return urlRequest

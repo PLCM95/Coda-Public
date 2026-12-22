@@ -95,21 +95,19 @@ private struct AggregateFeaturedRow: View, Equatable {
             HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
                                        pageSize: 10, horizontalInset: phoneLayout.contentInset,
                                        spacing: Theme.Spacing.control,
-                                       paginatesLocally: false) { visibleCount in
-                LazyHStack(spacing: Theme.Spacing.control) {
-                    ForEach(slots.prefix(visibleCount)) { slot in
-                        if let feature = slot.feature {
-                            AggregateFeatureCard(feature: feature)
-                                .equatable()
-                        } else {
-                            SkeletonView(cornerRadius: Theme.Radius.featured)
-                                .frame(width: FeaturedCard.width, height: FeaturedCard.height)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel("正在加载推荐卡片")
-                        }
+                                       paginatesLocally: false,
+                                       contentHeight: FeaturedCard.height) { visibleCount in
+                ForEach(slots.prefix(visibleCount)) { slot in
+                    if let feature = slot.feature {
+                        AggregateFeatureCard(feature: feature)
+                            .equatable()
+                    } else {
+                        SkeletonView(cornerRadius: Theme.Radius.featured)
+                            .frame(width: FeaturedCard.width, height: FeaturedCard.height)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("正在加载推荐卡片")
                     }
                 }
-                .frame(height: FeaturedCard.height)
             } placeholder: {
                 EmptyView()
             }
@@ -337,7 +335,10 @@ private struct AggregateSectionView: View, Equatable {
             AggregateSectionHeader(provider: provider, title: provider.homeTitle(for: slot)) {
                 openDestination(.aggregate(.discovery(provider, slot)))
             }
-            HomeCoverShelf(items: playlists, cardWidth: HomeLayout.coverSize) { playlist in
+            HomeCoverShelf(items: playlists, cardWidth: HomeLayout.coverSize,
+                           showsSubtitle: slot == .radios && playlists.contains {
+                               !($0.copywriter ?? $0.creator?.nickname ?? "").isEmpty
+                           }) { playlist in
                 NavigationLink(value: Destination.playlist(playlist.id)) {
                     PlaylistCoverCard(playlist: playlist,
                                       subtitle: slot == .radios ? playlist.copywriter ?? playlist.creator?.nickname : nil,
@@ -353,7 +354,8 @@ private struct AggregateSectionView: View, Equatable {
             AggregateSectionHeader(provider: provider, title: String(localized: "新碟上架")) {
                 openDestination(.aggregate(.albums(provider)))
             }
-            HomeCoverShelf(items: albums, cardWidth: HomeLayout.coverSize) { album in
+            HomeCoverShelf(items: albums, cardWidth: HomeLayout.coverSize,
+                           showsSubtitle: albums.contains { !$0.artistName.isEmpty }) { album in
                 NavigationLink(value: Destination.album(album.id)) {
                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
                                   subtitle: album.artistName, size: HomeLayout.coverSize,

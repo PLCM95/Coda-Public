@@ -78,13 +78,38 @@ final class LiveActivityManager: ObservableObject {
     private var pauseBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     #endif
     // Latest payloads, so every refresh works from settled values.
+    // `@Published` sinks fire in willSet, so reading the player inside a
+    // sink yields the previous value; when the source label was the last
+    // field a switch assigned, the banner kept the old source (e.g. QQ
+    // Music) after Apple Music took over, with no later refresh to fix it.
     private var isPlaying = false
     private var track: Track?
     private var enabled = true
+    private var externalSource: String?
+    private var externalSourceID: AudioSourceID?
+    private var servedQuality: String?
+    private var duration: TimeInterval = 0
+    private var shuffleEnabled = false
+    private var repeatMode: RepeatMode = .off
     /// The user swiped the activity away: respect it absolutely.
     /// Play/track changes never rebuild it; only returning to the
     /// foreground (reopening the app) clears this.
     private var userDismissed = false
+    /// Coalescing for content refreshes: a track change assigns track,
+    /// duration, source and quality one field at a time, and refreshing
+    /// inside each sink would send intermediate states (new song paired
+    /// with the previous source) to the island. Content sinks instead
+    /// schedule one refresh for the next main-actor job, after the whole
+    /// synchronous assignment burst — and every `willSet` — has settled,
+    /// which also makes the favorite heart read the new liked set rather
+    /// than the pre-toggle one. No data is dropped by merging: the
+    /// cached fields above are the source of truth and the merged
+    /// refresh sends their latest values. Lifecycle transitions
+    /// (play/pause, enable/disable, track cleared, foreground return,
+    /// system-ended rebuild, banner intents) still refresh immediately
+    /// and supersede any scheduled refresh via the generation bump.
+    private var refreshScheduled = false
+    private var refreshGeneration = 0
 
     #if os(iOS)
     /// Created lazily on first use.
@@ -98,13 +123,26 @@ final class LiveActivityManager: ObservableObject {
         isPlaying = player.isPlaying
         track = player.currentTrack
         enabled = SettingsManager.shared.liveActivityLyrics
+        externalSource = player.externalSource
+        externalSourceID = player.currentExternalSourceID
+        servedQuality = player.servedQuality
+        duration = player.duration
+        shuffleEnabled = player.shuffleEnabled
+        repeatMode = player.repeatMode
 
         player.$currentTrack
             .sink { [weak self] track in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.track = track
-                    self.refresh()
+                    // Clearing the track ends the ticket now; a new
+                    // track coalesces with the duration/source/quality
+                    // assignments that follow it in the same burst.
+                    if track == nil {
+                        self.refresh()
+                    } else {
+                        self.scheduleRefresh()
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -123,14 +161,18 @@ final class LiveActivityManager: ObservableObject {
         player.lyricsCursor.$seekRevision
             .dropFirst()
             .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+                MainActor.assumeIsolated { self?.scheduleRefresh() }
             }
             .store(in: &cancellables)
 
         player.$duration
             .dropFirst()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+            .sink { [weak self] duration in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.duration = duration
+                    self.scheduleRefresh()
+                }
             }
             .store(in: &cancellables)
 
@@ -138,36 +180,65 @@ final class LiveActivityManager: ObservableObject {
         // without a track change, and the banner must follow.
         player.$shuffleEnabled
             .dropFirst()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+            .sink { [weak self] shuffle in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.shuffleEnabled = shuffle
+                    self.scheduleRefresh()
+                }
             }
             .store(in: &cancellables)
 
         player.$repeatMode
             .dropFirst()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+            .sink { [weak self] mode in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.repeatMode = mode
+                    self.scheduleRefresh()
+                }
             }
             .store(in: &cancellables)
 
         player.$servedQuality
             .dropFirst()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+            .sink { [weak self] quality in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.servedQuality = quality
+                    self.scheduleRefresh()
+                }
             }
             .store(in: &cancellables)
 
         player.$externalSource
             .dropFirst()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+            .sink { [weak self] source in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.externalSource = source
+                    self.scheduleRefresh()
+                }
+            }
+            .store(in: &cancellables)
+
+        player.$currentExternalSourceID
+            .dropFirst()
+            .sink { [weak self] sourceID in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.externalSourceID = sourceID
+                    self.scheduleRefresh()
+                }
             }
             .store(in: &cancellables)
 
         AccountStore.shared.$likedTrackIDs
             .dropFirst()
             .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+                // Deferred: `isLiked` reads the store live, and inside
+                // this willSet sink it would still see the old set.
+                MainActor.assumeIsolated { self?.scheduleRefresh() }
             }
             .store(in: &cancellables)
 
@@ -230,7 +301,28 @@ final class LiveActivityManager: ObservableObject {
     }
 
     #if os(iOS)
+    /// Merges a burst of content-field changes into one refresh on the
+    /// next main-actor job, once the assignments (and their `willSet`s)
+    /// have settled. An immediate `refresh()` supersedes the scheduled
+    /// one; the generation check keeps a superseded job from clearing a
+    /// newer schedule.
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        let generation = refreshGeneration
+        Task { @MainActor [weak self] in
+            guard let self, self.refreshScheduled,
+                  generation == self.refreshGeneration else { return }
+            self.refreshScheduled = false
+            self.refresh()
+        }
+    }
+
     private func refresh() {
+        // Any immediate refresh sends the latest cached fields itself,
+        // so a pending coalesced refresh would only duplicate it.
+        refreshGeneration += 1
+        refreshScheduled = false
         let controller = activityController()
         // Single decision point: the activity exists iff playing.
         // Stop / queue end / disabled end it immediately.
@@ -286,7 +378,6 @@ final class LiveActivityManager: ObservableObject {
         pauseEndTask?.cancel()
         pauseEndTask = nil
         endPauseBackgroundTask()
-        let duration = player.duration
         let position = player.livePlaybackTime
         let fraction = duration > 0 ? min(max(position / duration, 0), 1) : 0
         let now = Date()
@@ -298,9 +389,9 @@ final class LiveActivityManager: ObservableObject {
             progressStart: isPlaying && duration > 0 ? now.addingTimeInterval(-position) : nil,
             progressEnd: isPlaying && duration > 0 ? now.addingTimeInterval(duration - position) : nil,
             progressFraction: fraction,
-            sourceLabel: sourceLabel(player: player, track: track),
-            qualityLabel: qualityLabel(player: player),
-            mode: bannerMode(player: player),
+            sourceLabel: sourceLabel(track: track),
+            qualityLabel: qualityLabel(),
+            mode: bannerMode(),
             isFavorite: AccountStore.shared.isLiked(track.id))
         do {
             try controller.apply(state, trackID: track.id,
@@ -349,9 +440,9 @@ final class LiveActivityManager: ObservableObject {
 
     /// The banner's four-state mode, derived from the player's shuffle
     /// switch and repeat mode: 顺序 / 随机 / 单曲循环 / 歌单循环.
-    private func bannerMode(player: PlayerService) -> String {
-        if player.shuffleEnabled { return "shuffle" }
-        switch player.repeatMode {
+    private func bannerMode() -> String {
+        if shuffleEnabled { return "shuffle" }
+        switch repeatMode {
         case .one: return "single"
         case .all: return "playlist"
         case .off: return "sequential"
@@ -362,7 +453,7 @@ final class LiveActivityManager: ObservableObject {
     /// the player's own switches so the app UI stays in sync.
     private func cycleBannerMode() {
         guard let player else { return }
-        switch bannerMode(player: player) {
+        switch bannerMode() {
         case "sequential":
             player.repeatMode = .off
             if !player.shuffleEnabled { player.toggleShuffle() }
@@ -378,17 +469,24 @@ final class LiveActivityManager: ObservableObject {
 
     /// Where the stream actually comes from: a third-party/custom source
     /// names itself in `externalSource`; otherwise the track's platform.
-    private func sourceLabel(player: PlayerService, track: Track) -> String {
-        if let external = player.externalSource, !external.isEmpty {
+    private func sourceLabel(track: Track) -> String {
+        if let external = externalSource, !external.isEmpty {
             return external
+        }
+        // A plugin platform serving another track (Apple Music included)
+        // names itself through its source id even when no display string
+        // was recorded; only the track's own stream falls back to the
+        // track's platform.
+        if let externalSourceID, externalSourceID != .custom {
+            return externalSourceID.displayName
         }
         return track.provider.name
     }
 
     /// Served tier named exactly as the player quality badge names it;
     /// nil while the stream is still resolving.
-    private func qualityLabel(player: PlayerService) -> String? {
-        guard let quality = player.servedQuality.flatMap(AudioQuality.init(rawValue:)) else {
+    private func qualityLabel() -> String? {
+        guard let quality = servedQuality.flatMap(AudioQuality.init(rawValue:)) else {
             return nil
         }
         return AudioQualityOption(quality: quality, title: "").badgeText
@@ -541,12 +639,12 @@ private final class PlaybackActivityController {
             adoptExisting()
         }
         // Data rides base64-encoded in the payload, so a 2.4 KB JPEG is
-        // ~3.2 KB on the wire and can still bust the 4 KB cap. Oversized
+        // ~3.2 KB on the wire and can still bust the 4 KB cap — and so
+        // can text alone (an overlong title or source name). Oversized
         // updates are dropped silently, freezing the banner on the
-        // previous track — measure the real encoded size and shed the
-        // artwork before sending.
+        // previous track — fit the state to the cap before sending.
         var state = state
-        state = shedArtworkIfNeeded(state, trackID: trackID)
+        state = fitToPayloadCap(state, trackID: trackID)
         if activity != nil, appliedTrackID == trackID, let appliedState,
            Self.isEquivalent(appliedState, state),
            let appliedStaleDate, staleDate.timeIntervalSince(appliedStaleDate) <= 1 {
@@ -687,6 +785,58 @@ private final class PlaybackActivityController {
         }
     }
 
+    /// Fits the state under the 4 KB payload cap, text included: an
+    /// overlong title/artist/source name busts the cap on its own, and
+    /// the system then drops the update silently, freezing the banner
+    /// on the previous track. Text is first capped at generous display
+    /// lengths (the island and banner visually truncate far earlier, so
+    /// this is invisible and lets the artwork survive beside a long
+    /// title), then the artwork is shed as needed, and only if the
+    /// encoded state is still over — pathological escaping can inflate
+    /// short text — is the longest field halved until it fits.
+    /// Deterministic, so the dedupe in `apply` compares like with like.
+    private func fitToPayloadCap(_ state: PlaybackActivityAttributes.ContentState,
+                                 trackID: Int) -> PlaybackActivityAttributes.ContentState {
+        var state = state
+        state.songTitle = Self.capped(state.songTitle, maxCharacters: 120)
+        state.artist = Self.capped(state.artist, maxCharacters: 80)
+        state.sourceLabel = Self.capped(state.sourceLabel, maxCharacters: 48)
+        if let quality = state.qualityLabel {
+            state.qualityLabel = Self.capped(quality, maxCharacters: 32)
+        }
+        state = shedArtworkIfNeeded(state, trackID: trackID)
+        while let encoded = try? JSONEncoder().encode(state), encoded.count > 3_900 {
+            let qualityCount = state.qualityLabel?.count ?? 0
+            if state.songTitle.count >= state.artist.count,
+               state.songTitle.count >= state.sourceLabel.count,
+               state.songTitle.count >= qualityCount {
+                guard state.songTitle.count > 1 else { break }
+                state.songTitle = Self.capped(state.songTitle,
+                                              maxCharacters: state.songTitle.count / 2)
+            } else if state.artist.count >= state.sourceLabel.count,
+                      state.artist.count >= qualityCount {
+                guard state.artist.count > 1 else { break }
+                state.artist = Self.capped(state.artist,
+                                           maxCharacters: state.artist.count / 2)
+            } else if state.sourceLabel.count >= qualityCount {
+                guard state.sourceLabel.count > 1 else { break }
+                state.sourceLabel = Self.capped(state.sourceLabel,
+                                                maxCharacters: state.sourceLabel.count / 2)
+            } else {
+                guard qualityCount > 1, let quality = state.qualityLabel else { break }
+                state.qualityLabel = Self.capped(quality, maxCharacters: qualityCount / 2)
+            }
+        }
+        return state
+    }
+
+    /// Prefix-truncates to `maxCharacters` including a trailing ellipsis;
+    /// idempotent, so re-fitting an already-fitted state changes nothing.
+    private static func capped(_ text: String, maxCharacters: Int) -> String {
+        guard text.count > maxCharacters else { return text }
+        return String(text.prefix(max(0, maxCharacters - 1))) + "…"
+    }
+
     /// Keeps the encoded state under the 4 KB payload cap. Instead of
     /// dropping the artwork outright, re-encode it a step smaller and
     /// write the downgraded JPEG back to the cache, so a track pays
@@ -784,7 +934,7 @@ private final class PlaybackActivityController {
             guard self.appliedTrackID == trackID, var state = self.appliedState,
                   state.artworkJPEG == nil, let activity = self.activity else { return }
             state.artworkJPEG = jpeg
-            state = self.shedArtworkIfNeeded(state, trackID: trackID)
+            state = self.fitToPayloadCap(state, trackID: trackID)
             guard state.artworkJPEG != nil else { return }
             self.appliedState = state
             self.enqueueUpdate(

@@ -29,6 +29,7 @@ private final class LikedSongsSources: ObservableObject {
 struct LikedSongsView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
     @StateObject private var sources = LikedSongsSources()
     /// Nil lists every platform. Shared with Cover Flow on iOS so switching platforms stays in sync.
     #if os(iOS)
@@ -61,7 +62,13 @@ struct LikedSongsView: View {
         let provider = selection.flatMap { selected in lists.contains { $0.provider == selected } ? selected : nil }
         let shown = lists.filter { provider == nil || $0.provider == provider }
             .map { Source(provider: $0.provider, summary: $0.summary, content: sources.content(for: $0.summary.id)) }
-        let tracks = Self.merge(shown.map(\.content.orderedTracks))
+        // 「Coda 本地喜欢」 joins only the all-platforms list, as one more
+        // latest-first source: merge interleaves it by rank and its copy
+        // wins de-duplication at equal rank. A single platform's list stays
+        // purely that platform's.
+        let tracks = provider == nil
+            ? Self.merge([localFavorites.tracks] + shown.map(\.content.orderedTracks))
+            : Self.merge(shown.map(\.content.orderedTracks))
         // Search narrows the rows; playback still queues the whole sorted list.
         let queue = sort.tracks(tracks, matching: "")
         let displayed = MusicLibrarySort.filter(queue, matching: filter)
@@ -101,15 +108,17 @@ struct LikedSongsView: View {
                 }
             }
         } content: {
-            if lists.isEmpty {
-                EmptyStateView(icon: "heart", title: "暂无喜欢的音乐", subtitle: "登录音乐平台后，可在这里查看各平台的红心歌曲")
+            if lists.isEmpty && tracks.isEmpty {
+                EmptyStateView(icon: "heart", title: "暂无喜欢的音乐",
+                               subtitle: "登录音乐平台后，可在这里查看各平台的红心歌曲；也可以先把歌曲收藏到「Coda 本地喜欢」")
                     .frame(minHeight: 300)
             } else if isLoading {
                 MusicLibraryLoadingView()
             } else if !error.isEmpty, tracks.isEmpty {
                 ErrorStateView(message: error) { Task { await load(shown) } }
             } else if tracks.isEmpty {
-                EmptyStateView(icon: "heart", title: "还没有喜欢的歌曲")
+                EmptyStateView(icon: "heart", title: "还没有喜欢的歌曲",
+                               subtitle: "平台红心和「Coda 本地喜欢」的歌曲都会显示在这里")
                     .frame(minHeight: 300)
             } else if displayed.isEmpty {
                 EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
@@ -125,7 +134,7 @@ struct LikedSongsView: View {
                     showsAlbumSubtitle: trackLayout.usesPanel && !trackLayout.phoneLayout.isEnabled,
                     showsMoreMenu: true,
                     onUnlike: { track in
-                        Task { await unlike(track, in: shown) }
+                        Task { await unlike(track, in: shown, includesLocal: provider == nil) }
                     },
                     onPlayTrack: single == nil ? {
                         RecentCollectionHistory.shared.recordLikedSongs(trackCount: queue.count)
@@ -173,8 +182,20 @@ struct LikedSongsView: View {
         }
     }
 
-    private func unlike(_ track: Track, in shown: [Source]) async {
+    private func unlike(_ track: Track, in shown: [Source], includesLocal: Bool) async {
         let trackProvider = account.provider(for: track)
+        // In the all-platforms list a song may be here only through
+        // 「Coda 本地喜欢」; removing it then means removing the local copy,
+        // whatever its origin platform supports.
+        let isLocal = includesLocal && localFavorites.contains(track.id)
+        let inPlatformList = shown.contains { source in
+            source.content.orderedTracks.contains { $0.id == track.id }
+        }
+        if isLocal && !inPlatformList {
+            localFavorites.remove(track)
+            ToastCenter.shared.show(String(localized: "已移除本地喜欢"))
+            return
+        }
         guard trackProvider.supportsFavoriteChanges else { return }
         if account.isLiked(track.id) {
             await account.toggleLike(trackID: track.id)
@@ -192,6 +213,10 @@ struct LikedSongsView: View {
         if let source = shown.first(where: { $0.provider == trackProvider }) {
             await source.content.remove(track)
         }
+        // Favorited both ways: this row's removal takes the local copy too,
+        // so the song actually leaves the list. Removing only the local
+        // copy stays available as its own menu item.
+        if isLocal { localFavorites.remove(track) }
         ToastCenter.shared.show(String(localized: "已移除\(trackProvider.name)喜欢"))
     }
 

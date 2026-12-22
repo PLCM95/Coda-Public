@@ -33,6 +33,7 @@ struct AddToPlaylistContent: View {
     /// Platforms whose search found no acceptable match.
     @State private var unmatched: Set<MusicProvider> = []
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
 
     private var foreground: Color { isPlayerPanel ? .white : .primary }
     private var secondaryForeground: Color { isPlayerPanel ? .white.opacity(0.6) : .secondary }
@@ -128,12 +129,18 @@ struct AddToPlaylistContent: View {
 
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 0) {
+                    // Local favorites need no platform account, so this row
+                    // always leads, signed in or not.
+                    if showsLocalRow {
+                        localRow
+                        Divider().overlay(separator)
+                    }
                     if let createPlatform {
                         creationEditor(on: createPlatform)
                         Divider().overlay(separator)
                     }
                     if platforms.isEmpty {
-                        Text("登录音乐平台后即可收藏歌曲")
+                        Text("登录音乐平台后还可收藏到平台歌单")
                             .foregroundStyle(secondaryForeground)
                             .frame(maxWidth: .infinity, minHeight: 100)
                     }
@@ -313,6 +320,36 @@ struct AddToPlaylistContent: View {
             .scaledToFit()
             .frame(width: size, height: size)
             .foregroundStyle(foreground)
+    }
+
+    private var showsLocalRow: Bool {
+        query.isEmpty || String(localized: "Coda 本地喜欢").localizedStandardContains(query)
+    }
+
+    /// Tapping toggles 「Coda 本地喜欢」; purely on-device, so it works with
+    /// no platform signed in and leaves platform hearts untouched.
+    private var localRow: some View {
+        let contains = localFavorites.contains(track.id)
+        return Button { toggleLocal() } label: {
+            row(name: String(localized: "Coda 本地喜欢"),
+                detail: "\(localFavorites.tracks.count) 首 · " + String(localized: "保存在本机"),
+                contains: contains) {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Theme.accent)
+            }
+        }
+        .accessibilityIdentifier("collectLocalFavorites")
+        .accessibilityValue(contains ? "已包含这首歌" : "未收藏")
+    }
+
+    private func toggleLocal() {
+        let name = String(localized: "Coda 本地喜欢")
+        let favorited = localFavorites.toggle(track)
+        ToastCenter.shared.show(favorited ? "已收藏到「\(name)」" : "已从「\(name)」中移除")
+        onClose()
     }
 
     /// Tapping toggles 「我喜欢」, the same as the old heart button did.

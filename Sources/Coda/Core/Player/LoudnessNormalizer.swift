@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 
 /// Per-track loudness normalization toward a single target, the way the
 /// official apps do it: quiet tracks are lifted, loud tracks pulled down,
@@ -38,6 +39,13 @@ final class LoudnessNormalizer {
     var onGainChanged: (() -> Void)?
 
     private var currentTrackID: Int?
+    /// Read on the audio thread by the wrapped sink before it hops to the
+    /// main actor: once the track is measured (or normalization is off),
+    /// buffers cost one lock read and no main-actor task at all.
+    private nonisolated let measurementGate = OSAllocatedUnfairLock(initialState: false)
+    /// Stamped into each wrapped sink; buffers queued before a track
+    /// change are dropped instead of polluting the next measurement.
+    private var measurementGeneration: UInt = 0
     private var meanSquareFrames: [Double] = []
     private var frameAccumulator = 0.0
     private var frameSampleCount = 0
@@ -57,10 +65,12 @@ final class LoudnessNormalizer {
     /// gain immediately; unknown tracks start at unity and are measured.
     func beginTrack(id: Int) {
         currentTrackID = id
+        measurementGeneration &+= 1
         meanSquareFrames = []
         frameAccumulator = 0
         frameSampleCount = 0
         measuredThisTrack = cache[String(id)] != nil
+        refreshMeasurementGate()
         updateGain()
     }
 
@@ -68,22 +78,41 @@ final class LoudnessNormalizer {
     /// analyzed for a transition needs no second measurement.
     func record(trackID: Int, integratedLUFS: Double, truePeakDecibels: Double? = nil) {
         store(trackID: trackID, lufs: integratedLUFS)
-        if trackID == currentTrackID { updateGain(peakDecibels: truePeakDecibels) }
-    }
-
-    func refreshEnabled() { updateGain() }
-
-    /// Wraps the spectrum sink so measurement shares its tap. The buffer
-    /// is pre-gain (deck input), so the measurement is of the source.
-    func wrapping(_ sink: @escaping (AVAudioPCMBuffer) -> Void) -> (AVAudioPCMBuffer) -> Void {
-        { [weak self] buffer in
-            sink(buffer)
-            Task { @MainActor in self?.consume(buffer) }
+        if trackID == currentTrackID {
+            // The analyzer's measurement stands; the tap need not re-measure.
+            measuredThisTrack = true
+            refreshMeasurementGate()
+            updateGain(peakDecibels: truePeakDecibels)
         }
     }
 
-    private func consume(_ buffer: AVAudioPCMBuffer) {
-        guard isEnabled, !measuredThisTrack, currentTrackID != nil,
+    func refreshEnabled() {
+        refreshMeasurementGate()
+        updateGain()
+    }
+
+    private func refreshMeasurementGate() {
+        let needed = isEnabled && !measuredThisTrack && currentTrackID != nil
+        measurementGate.withLock { $0 = needed }
+    }
+
+    /// Wraps the spectrum sink so measurement shares its tap. The buffer
+    /// is pre-gain (deck input), so the measurement is of the source.
+    /// Call after `beginTrack`: the sink is stamped with that track's
+    /// measurement generation.
+    func wrapping(_ sink: @escaping (AVAudioPCMBuffer) -> Void) -> (AVAudioPCMBuffer) -> Void {
+        let gate = measurementGate
+        let generation = measurementGeneration
+        return { [weak self] buffer in
+            sink(buffer)
+            guard gate.withLock({ $0 }) else { return }
+            Task { @MainActor in self?.consume(buffer, generation: generation) }
+        }
+    }
+
+    private func consume(_ buffer: AVAudioPCMBuffer, generation: UInt) {
+        guard generation == measurementGeneration,
+              isEnabled, !measuredThisTrack, currentTrackID != nil,
               let channels = buffer.floatChannelData else { return }
         let frames = Int(buffer.frameLength)
         let channelCount = Int(buffer.format.channelCount)
@@ -117,6 +146,7 @@ final class LoudnessNormalizer {
               let lufs = AutoMixTrackAnalysis.gatedLUFS(meanSquare: meanSquareFrames)
         else { return }
         measuredThisTrack = true
+        refreshMeasurementGate()
         store(trackID: trackID, lufs: lufs)
         updateGain()
     }

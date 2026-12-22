@@ -74,6 +74,7 @@ final class AutoMixDeckTransitionController {
 
     private var preparationGeneration = 0
     private var baseVolume: Float = 1
+    private var volumeRampTask: Task<Void, Never>?
     private var deckGains: [Float] = [1, 0]
     private var preparedTransition:
         PreparedTransition?
@@ -103,6 +104,7 @@ final class AutoMixDeckTransitionController {
 
     deinit {
         envelopeTask?.cancel()
+        volumeRampTask?.cancel()
     }
 
     func prepare(
@@ -188,11 +190,44 @@ final class AutoMixDeckTransitionController {
         applyOutputVolumes()
     }
 
-    func setVolume(_ volume: Double) {
-        baseVolume = Float(
-            min(max(volume, 0), 1)
-        )
-        applyOutputVolumes()
+    /// - Parameter rampDuration: glides `baseVolume` to the new level
+    ///   instead of stepping it. Loudness-normalization gain changes use
+    ///   this: they land on both decks at once (an AutoMix hand-over
+    ///   retargets the gain mid-crossfade), and a step is audible on the
+    ///   outgoing tail and the incoming track alike. The fade envelope
+    ///   keeps multiplying the ramped base, so its shape is unchanged.
+    ///   User volume changes pass 0, apply immediately, and cancel any
+    ///   glide in flight.
+    func setVolume(_ volume: Double, rampDuration: TimeInterval = 0) {
+        let target = Float(min(max(volume, 0), 1))
+        volumeRampTask?.cancel()
+        volumeRampTask = nil
+        guard rampDuration > 0, abs(target - baseVolume) > 0.001 else {
+            baseVolume = target
+            applyOutputVolumes()
+            return
+        }
+        let start = baseVolume
+        let steps = max(Int((rampDuration / 0.02).rounded()), 1)
+        volumeRampTask = Task { @MainActor [weak self] in
+            for step in 1...steps {
+                try? await Task.sleep(for: .milliseconds(20))
+                guard let self, !Task.isCancelled else { return }
+                let progress = Double(step) / Double(steps)
+                if progress >= 1 {
+                    self.baseVolume = target
+                } else if start > 0, target > 0 {
+                    // Geometric glide: even in decibels, so the level
+                    // moves at a constant perceived rate.
+                    self.baseVolume = start * Float(pow(Double(target / start), progress))
+                } else {
+                    // A glide to or from silence cannot be geometric.
+                    self.baseVolume = start + (target - start) * Float(progress)
+                }
+                self.applyOutputVolumes()
+            }
+            self?.volumeRampTask = nil
+        }
     }
 
     func pauseAll() {

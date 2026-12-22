@@ -79,18 +79,18 @@ struct LibraryView: View {
         let activeAvatar = entries.first?.avatarURL
         #endif
         return ProfileDetailPage(artworkBackdropURL: isPhone ? nil : activeAvatar,
-                                 usesArtworkBackdrop: !isPhone) {
-            // Its own stack, so the title can lift it on phone/compact; same spacing as the page's.
-            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
-                // The section spacing, then the account header's top padding.
-                AppTabRootTitleHeader(pageGapBelow: Theme.Spacing.section + Theme.Spacing.component)
-                accountHeader
-                    .padding(.horizontal, phoneLayout.contentInset)
-                    .padding(.top, Theme.Spacing.component)
-                if !aggregate.providers.isEmpty { AggregateLibrarySections() }
-                PlayerClearanceSpacer()
-            }
-            .appTabRootTitleLift()
+                                 usesArtworkBackdrop: !isPhone, liftsTitle: true) {
+            // Rows of the page's lazy stack directly, at its section
+            // spacing: an inner VStack here measured every library
+            // section up front. The title row may unload once scrolled
+            // far away; the bar keeps its last reported state then.
+            // The section spacing, then the account header's top padding.
+            AppTabRootTitleHeader(pageGapBelow: Theme.Spacing.section + Theme.Spacing.component)
+            accountHeader
+                .padding(.horizontal, phoneLayout.contentInset)
+                .padding(.top, Theme.Spacing.component)
+            if !aggregate.providers.isEmpty { AggregateLibrarySections() }
+            PlayerClearanceSpacer()
         }
     }
 

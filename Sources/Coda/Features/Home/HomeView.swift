@@ -558,28 +558,26 @@ struct HomeToplistsSection: View {
                                                pageSize: 3,
                                                horizontalInset: contentInset,
                                                spacing: 14) { visibleCount in
-                        LazyHStack(alignment: .top, spacing: 14) {
-                            ForEach(columns.prefix(visibleCount)) { column in
-                                VStack(alignment: .leading, spacing: 16) {
-                                    ForEach(column.charts) { chart in
-                                        SearchToplistCompactRow(
-                                            chart: chart,
-                                            provider: column.provider,
-                                            tracks: model.toplistTracks[chart.id],
-                                            failed: model.failedToplistIDs.contains(chart.id),
-                                            onRetry: { Task { await model.retryToplistTracks(id: chart.id) } },
-                                            onOpen: { openDestination(.playlist(chart.id)) },
-                                            onPlay: { track, tracks in
-                                                player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
-                                                            context: .playlist(id: chart.id, name: chart.name))
-                                            }
-                                        )
-                                        .equatable()
-                                        .task { await model.loadToplistTracks(id: chart.id) }
-                                    }
+                        ForEach(columns.prefix(visibleCount)) { column in
+                            VStack(alignment: .leading, spacing: 16) {
+                                ForEach(column.charts) { chart in
+                                    SearchToplistCompactRow(
+                                        chart: chart,
+                                        provider: column.provider,
+                                        tracks: model.toplistTracks[chart.id],
+                                        failed: model.failedToplistIDs.contains(chart.id),
+                                        onRetry: { Task { await model.retryToplistTracks(id: chart.id) } },
+                                        onOpen: { openDestination(.playlist(chart.id)) },
+                                        onPlay: { track, tracks in
+                                            player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
+                                                        context: .playlist(id: chart.id, name: chart.name))
+                                        }
+                                    )
+                                    .equatable()
+                                    .task { await model.loadToplistTracks(id: chart.id) }
                                 }
-                                .frame(width: width, alignment: .topLeading)
                             }
+                            .frame(width: width, alignment: .topLeading)
                         }
                     } placeholder: {
                         EmptyView()
@@ -596,27 +594,25 @@ struct HomeToplistsSection: View {
                                                resetKey: model.toplists.first?.id, pageSize: 3,
                                                horizontalInset: Theme.Layout.trackListInset,
                                                spacing: Theme.Spacing.group) { visibleCount in
-                        LazyHStack(alignment: .top, spacing: Theme.Spacing.group) {
-                            ForEach(model.toplists.prefix(visibleCount)) { chart in
-                                HomeToplistPreview(
-                                    chart: chart,
-                                    provider: model.toplistProviders[chart.id],
-                                    reservedHeight: toplistHeight,
-                                    tracks: model.toplistTracks[chart.id],
-                                    previousRanks: model.toplistPreviousRanks[chart.id] ?? [:],
-                                    growthRatios: model.toplistGrowthRatios[chart.id] ?? [:],
-                                    failed: model.failedToplistIDs.contains(chart.id),
-                                    onRetry: { Task { await model.retryToplistTracks(id: chart.id) } },
-                                    onOpen: { openDestination(.playlist(chart.id)) },
-                                    onPlay: { track, tracks in
-                                        player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
-                                                    context: .playlist(id: chart.id, name: chart.name))
-                                    }
-                                )
-                                .equatable()
-                                .frame(width: width)
-                                .task { await model.loadToplistTracks(id: chart.id) }
-                            }
+                        ForEach(model.toplists.prefix(visibleCount)) { chart in
+                            HomeToplistPreview(
+                                chart: chart,
+                                provider: model.toplistProviders[chart.id],
+                                reservedHeight: toplistHeight,
+                                tracks: model.toplistTracks[chart.id],
+                                previousRanks: model.toplistPreviousRanks[chart.id] ?? [:],
+                                growthRatios: model.toplistGrowthRatios[chart.id] ?? [:],
+                                failed: model.failedToplistIDs.contains(chart.id),
+                                onRetry: { Task { await model.retryToplistTracks(id: chart.id) } },
+                                onOpen: { openDestination(.playlist(chart.id)) },
+                                onPlay: { track, tracks in
+                                    player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
+                                                context: .playlist(id: chart.id, name: chart.name))
+                                }
+                            )
+                            .equatable()
+                            .frame(width: width)
+                            .task { await model.loadToplistTracks(id: chart.id) }
                         }
                     } placeholder: {
                         EmptyView()

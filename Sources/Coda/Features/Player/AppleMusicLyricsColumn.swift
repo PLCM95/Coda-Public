@@ -70,6 +70,9 @@ struct AppleMusicLyricsColumn: View {
     @State private var movement: LyricScrollMovement?
     #endif
     @State private var seekFeedback: LyricSeekFeedback?
+    /// Interlude whose dots are live. Armed by `runInterludeGate` only
+    /// inside the gap, so no timeline runs while a line is sung.
+    @State private var armedInterlude: LyricInterludeWindow?
 
     /// Current-row centre at 0.57 of the visible area above the playback
     /// controls (user-set position, retained across the upstream revert).
@@ -192,6 +195,16 @@ struct AppleMusicLyricsColumn: View {
     var body: some View {
         GeometryReader { viewport in
             let fontSize = primaryFontSize(width: viewport.size.width)
+            let interlude = LyricInterlude.window(
+                lines: lyrics.lines, activeIndex: cursor.activeIndex)
+            // Duet overlap: another active voice still singing into the
+            // gap suppresses the dots until it finishes.
+            let interludeSuppressedUntil = interlude.map { window in
+                cursor.activeIndices
+                    .filter { $0 != window.previousIndex && lyrics.lines.indices.contains($0) }
+                    .map { LyricInterlude.lineEnd(lyrics.lines[$0]) }
+                    .max() ?? 0
+            } ?? 0
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 25 * fontSize / 36) {
@@ -216,6 +229,22 @@ struct AppleMusicLyricsColumn: View {
                             // Rows only re-render when their own visual inputs
                             // change; a line change touches a handful of rows.
                             .equatable()
+                            // Interlude dots overlay the gap above the
+                            // upcoming row: no layout, so the 0.57 anchor,
+                            // measured frames and hidden follow are
+                            // untouched. Outside the row's own opacity/
+                            // blur, which live inside its button label.
+                            .overlay(alignment: line.isTrailingAligned ? .topTrailing : .topLeading) {
+                                if let interlude, armedInterlude == interlude,
+                                   interlude.upcomingIndex == index {
+                                    LyricInterludeDots(
+                                        window: interlude, fontSize: fontSize,
+                                        suppressedUntil: interludeSuppressedUntil
+                                    )
+                                    .offset(y: -(25 * fontSize / 36 / 2
+                                        + LyricInterludeDots.diameter(fontSize: fontSize) / 2))
+                                }
+                            }
                             #if os(macOS)
                             .modifier(DesktopLyricScrollPosition(phase: movement?.position(for: index) ?? .idle))
                             #else
@@ -284,6 +313,11 @@ struct AppleMusicLyricsColumn: View {
                     lyricsViewportMask(height: viewport.size.height)
                 }
                 .padding(.horizontal, flushPanelEdges ? -24 : 0)
+                .task(id: InterludeGateKey(
+                    window: interlude, seekRevision: cursor.seekRevision,
+                    isPresented: isPresented)) {
+                    await runInterludeGate(interlude)
+                }
                 .task(id: movement?.id) {
                     #if os(macOS)
                     await runDesktopMovement(proxy: proxy, height: viewport.size.height)
@@ -656,6 +690,43 @@ struct AppleMusicLyricsColumn: View {
         let gap = timeline[index].time - (timeline[previous].time + duration)
         return gap.isFinite ? gap : nil
     }
+
+    /// Arms the interlude dots only while playback is inside the gap.
+    /// Polls at most twice a second toward the next boundary instead of
+    /// running a timeline through the preceding line; the dots' own
+    /// timeline then exists solely for the wait. Pause freezes
+    /// `playbackTime`, so the dots freeze lit and never collapse early;
+    /// a seek restarts this task via the gate key and re-derives state
+    /// from the clock, so no stale armed window can survive it.
+    private func runInterludeGate(_ window: LyricInterludeWindow?) async {
+        guard let window, isPresented else {
+            if armedInterlude != nil { armedInterlude = nil }
+            return
+        }
+        while !Task.isCancelled {
+            let time = cursor.playbackTime
+            if time >= window.start, time < window.end {
+                if armedInterlude != window { armedInterlude = window }
+            } else if armedInterlude == window {
+                armedInterlude = nil
+            }
+            // Past the end the next line normally replaces this candidate
+            // and cancels the task; keep polling meanwhile so a jump back
+            // into the same window re-arms without a key change.
+            let boundary = time < window.start ? window.start : window.end
+            let remaining = time >= window.end
+                ? 0.5 : (cursor.timeUntilFocus(at: boundary) ?? 0.5)
+            do {
+                try await Task.sleep(for: .seconds(min(max(remaining, 0.05), 0.5)))
+            } catch { return }
+        }
+    }
+}
+
+private struct InterludeGateKey: Equatable {
+    let window: LyricInterludeWindow?
+    let seekRevision: UInt
+    let isPresented: Bool
 }
 
 private final class LyricScrollGeometry: ObservableObject {
@@ -1152,7 +1223,7 @@ private struct AppleMusicLyricRow: View, Equatable {
             // A transparent shadow still costs an offscreen pass per visible row.
             // Karaoke glyphs carry their own glow; blurring the whole row again
             // on every wipe frame drops frames.
-            .shadow(color: .white.opacity(glows ? 0.14 : 0), radius: glows ? 12 : 0)
+            .shadow(color: .white.opacity(glows ? 0.10 : 0), radius: glows ? 16 : 0)
             .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
                        value: opacity)
             .blur(radius: blur)
@@ -1164,6 +1235,65 @@ private struct AppleMusicLyricRow: View, Equatable {
         .accessibilityAddTraits(isActive ? [.isSelected] : [])
         .accessibilityHint("跳转到这句歌词")
         .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: isBrowsing)
+    }
+}
+
+/// Apple Music's three waiting dots for a prelude/interlude. Mounted
+/// only while armed (inside the gap); each frame reads the lyric clock
+/// directly, so pause and seek need no extra state. Dots light in
+/// sequence across the wait and fade out just before the next line.
+private struct LyricInterludeDots: View {
+    let window: LyricInterludeWindow
+    let fontSize: CGFloat
+    /// Another duet voice sings until here; dots stay hidden meanwhile.
+    let suppressedUntil: TimeInterval
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Only mounted during the gap, so observing the player here costs
+    /// nothing while lines are sung; it lets pause stop the timeline.
+    @ObservedObject private var player = PlayerService.shared
+
+    static func diameter(fontSize: CGFloat) -> CGFloat {
+        max(9, fontSize * 0.28)
+    }
+
+    var body: some View {
+        Group {
+            if reduceMotion {
+                if player.isPlaying {
+                    TimelineView(.periodic(from: .now, by: 0.25)) { _ in dots }
+                } else {
+                    dots
+                }
+            } else {
+                TimelineView(.animation(
+                    minimumInterval: 1.0 / 30.0, paused: !player.isPlaying)) { _ in dots }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var dots: some View {
+        let time = PlayerService.shared.lyricsCursor.playbackTime
+        let diameter = Self.diameter(fontSize: fontSize)
+        let fadeIn = min(max((time - window.start) / 0.3, 0), 1)
+        let fadeOut = min(max((window.end - 0.05 - time) / 0.35, 0), 1)
+        let visible = time >= suppressedUntil ? min(fadeIn, fadeOut) : 0
+        // All three lit by the time the fade-out begins.
+        let progress = min(max(
+            (time - window.start) / max(window.end - 0.4 - window.start, 0.1), 0), 1)
+        return HStack(spacing: fontSize * 0.22) {
+            ForEach(0..<3, id: \.self) { index in
+                let lit = min(max(progress * 3 - Double(index), 0), 1)
+                Circle()
+                    .fill(.white)
+                    .frame(width: diameter, height: diameter)
+                    .opacity(0.25 + 0.75 * lit)
+                    .scaleEffect(reduceMotion ? 1 : 0.82 + 0.18 * lit)
+                    .shadow(color: .white.opacity(0.35 * lit), radius: 5)
+            }
+        }
+        .opacity(visible)
     }
 }
 

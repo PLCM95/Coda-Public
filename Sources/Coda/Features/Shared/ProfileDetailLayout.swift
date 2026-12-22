@@ -15,24 +15,31 @@ struct ProfileDetailPage<Content: View>: View {
     var artworkBackdropURL: String?
     var usesArtworkBackdrop: Bool
     var ignoresTopSafeArea: Bool
+    /// The content's first row is `AppTabRootTitleHeader`: lift the stack
+    /// itself, as the stack that held the title used to lift itself.
+    var liftsTitle: Bool
     @ViewBuilder var content: () -> Content
     private var layout = ProfileDetailLayout()
     @Environment(\.colorScheme) private var colorScheme
 
     init(artworkBackdropURL: String? = nil, usesArtworkBackdrop: Bool = false,
-         ignoresTopSafeArea: Bool = false,
+         ignoresTopSafeArea: Bool = false, liftsTitle: Bool = false,
          @ViewBuilder content: @escaping () -> Content) {
         self.artworkBackdropURL = artworkBackdropURL
         self.usesArtworkBackdrop = usesArtworkBackdrop
         self.ignoresTopSafeArea = ignoresTopSafeArea
+        self.liftsTitle = liftsTitle
         self.content = content
     }
 
     var body: some View {
         ScenePreservingScrollView() {
-            VStack(alignment: .leading, spacing: layout.sectionSpacing) {
-                content()
-            }
+            // The page's one stack, as the scroll view's direct content:
+            // wrapping it in a plain VStack measured every section up
+            // front and defeated the lazy stack inside the library
+            // sections. Content rows are this stack's rows, at the same
+            // section spacing the VStack used.
+            pageStack
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, ignoresTopSafeArea)
@@ -40,6 +47,18 @@ struct ProfileDetailPage<Content: View>: View {
         #endif
         .modifier(DetailArtworkBackground(artworkURL: artworkBackdropURL,
                                          enabled: usesArtworkBackdrop))
+    }
+
+    @ViewBuilder
+    private var pageStack: some View {
+        let stack = PageSectionStack(spacing: layout.sectionSpacing) {
+            content()
+        }
+        if liftsTitle {
+            stack.appTabRootTitleLift()
+        } else {
+            stack
+        }
     }
 }
 
@@ -50,6 +69,13 @@ struct ProfileDetailCoverShelf<Content: View>: View {
     var artistCards = false
     @ViewBuilder var content: (Int) -> Content
     private var layout = ProfileDetailLayout()
+    /// The artist card's name line (footnote) at the default text size;
+    /// the marquee row never goes below 16pt.
+    #if os(iOS)
+    @ScaledMetric(relativeTo: .footnote) private var artistNameLineHeight: CGFloat = 18
+    #else
+    @ScaledMetric(relativeTo: .footnote) private var artistNameLineHeight: CGFloat = 16
+    #endif
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var shelfWidth: CGFloat = 0
@@ -79,19 +105,27 @@ struct ProfileDetailCoverShelf<Content: View>: View {
         #else
         let compactWidth: CGFloat? = nil
         #endif
-        // An eager HStack so the shelf is as tall as its tallest card: a LazyHStack
-        // only measures the first cards, and later two-line titles overflowed onto
-        // the next section header. Local windowing keeps long lists cheap.
+        // Cover cards stay an eager HStack so the shelf is as tall as its
+        // tallest card: a LazyHStack only measures the first cards, and
+        // later two-line titles overflowed onto the next section header.
+        // Local windowing keeps long lists cheap. Artist cards are all
+        // one fixed composition (portrait, gap, one marquee name line),
+        // so their shelf can be lazy at that exact height instead; the
+        // marquee itself is untouched, off-screen cards simply unload.
         HorizontalPagingScrollView(itemCount: itemCount, resetKey: resetKey,
-                                   loading: loading) { visibleCount in
-            HStack(alignment: .top, spacing: Theme.Spacing.component) {
-                content(visibleCount)
-            }
-            .environment(\.shelfCardWidth, compactWidth)
+                                   loading: loading,
+                                   paginatesLocally: !artistCards,
+                                   isLazy: artistCards,
+                                   contentHeight: artistCards
+                                       ? (layout.isCompact ? 80 : 100) + Theme.Spacing.small
+                                           + max(16, artistNameLineHeight)
+                                       : nil) { visibleCount in
+            content(visibleCount)
         } placeholder: {
             HorizontalCardLoadingColumn(width: artistCards ? (layout.isCompact ? 80 : 100) : (compactWidth ?? Theme.Layout.cardSize),
                                         cornerRadius: artistCards ? Theme.Radius.artist : (compactWidth != nil ? Theme.Radius.shelfCover : Theme.Radius.cover))
         }
+        .environment(\.shelfCardWidth, compactWidth)
         #if os(iOS)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
         #endif

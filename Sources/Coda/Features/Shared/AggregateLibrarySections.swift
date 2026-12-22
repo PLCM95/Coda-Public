@@ -785,14 +785,70 @@ struct AggregateLibrarySections: View {
         #endif
     }
 
+    /// The library's sections as one flat lazy stack, like the home
+    /// page's: one row per section (recents, then one shelf per
+    /// platform), so off-screen shelves are not built or kept alive.
+    /// This stack sits as one row of the page's own lazy stack (title and
+    /// account header are rows above it in `LibraryView`); no plain VStack
+    /// wraps either stack, which is what keeps both of them lazy. Row
+    /// spacing is the section spacing the enclosing
+    /// page already put between these sections, so nothing moves.
+    /// The rename/remove/create presentations hang off the stack itself,
+    /// never a row that laziness may unload while they are up.
     var body: some View {
-        if !recentCollections.items.isEmpty {
-            recentCollectionsSection
-                .task(id: recentCollections.items.map(\.id)) {
-                    recentCollections.refreshCoversIfNeeded()
+        let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder), to: defaultEntries)
+        PageSectionStack(spacing: Theme.Spacing.section) {
+            if !recentCollections.items.isEmpty {
+                recentCollectionsSection
+                    .pageSection(kind: "library-recent", estimatedHeight: 250)
+                    .task(id: recentCollections.items.map(\.id)) {
+                        recentCollections.refreshCoversIfNeeded()
+                    }
+            }
+            playlistRows(entries)
+        }
+        .alert("重命名歌单", isPresented: Binding(get: { renaming != nil },
+                                             set: { if !$0 { renaming = nil } })) {
+            TextField("歌单名称", text: $renameText)
+            Button("保存") { if let entry = renaming { rename(entry) } }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(removing.map { removalTitle($0) } ?? "",
+                            isPresented: Binding(get: { removing != nil },
+                                                 set: { if !$0 { removing = nil } }),
+                            titleVisibility: .visible,
+                            presenting: removing) { entry in
+            Button(isOwn(entry) ? "删除歌单" : "取消收藏", role: .destructive) { remove(entry) }
+            Button("取消", role: .cancel) {}
+        } message: { entry in
+            Text(isOwn(entry) ? "「\(entry.playlist.name)」将从\(entry.provider.name)账号中删除。"
+                              : "「\(entry.playlist.name)」将从\(entry.provider.name)的收藏中移除。")
+        }
+        #if os(iOS)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
+        #endif
+        #if os(macOS)
+        // A sibling host, so these never compete with the rename alert
+        // and removal dialog above for one view.
+        .background {
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .alert("新建歌单", isPresented: Binding(get: { creatingFor != nil },
+                                                     set: { if !$0 { creatingFor = nil } })) {
+                    TextField("歌单名称", text: $newPlaylistName)
+                    Button("创建") { if let provider = creatingFor { createPlaylist(on: provider) } }
+                    Button("取消", role: .cancel) { newPlaylistName = "" }
+                } message: {
+                    Text(creatingFor?.name ?? "")
+                }
+                .sheet(isPresented: $isReordering) {
+                    LibraryPlaylistOrderSheet(entries: entries, showsPlatform: showsPlatformBadges) { ordered in
+                        storedOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
+                    }
                 }
         }
-        playlistSection
+        #endif
     }
 
     private var recentCollectionsSection: some View {
@@ -863,25 +919,55 @@ struct AggregateLibrarySections: View {
             }
             #endif
         }
-        #if os(iOS)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
-        #endif
     }
 
     // MARK: - Playlists
 
-    private var playlistSection: some View {
-        let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder), to: defaultEntries)
-        return VStack(alignment: .leading, spacing: sectionSpacing) {
-            Group {
-                #if os(iOS)
-                platformShelves(entries)
-                #else
+    /// The playlist rows of the lazy stack. iOS and the by-platform Mac
+    /// layout give every platform its own row; the merged Mac grid is
+    /// already a lazy grid, so it stays one row with its controls and
+    /// failure notes at the spacing they had inside the old section.
+    @ViewBuilder
+    private func playlistRows(_ entries: [LibraryPlaylistEntry]) -> some View {
+        #if os(iOS)
+        if orderedProviders.isEmpty {
+            // Keeps the section spacing the empty playlist section used
+            // to contribute between its neighbours.
+            Color.clear.frame(height: 0)
+        }
+        ForEach(orderedProviders) { provider in
+            platformShelf(provider, entries: entries.filter { $0.provider == provider })
+                .pageSection(kind: "library-platform-\(provider.rawValue)", estimatedHeight: 250)
+        }
+        #else
+        if layout == .byPlatform {
+            if orderedProviders.isEmpty {
                 controls(count: entries.count)
                     .padding(.horizontal, inset)
-                if layout == .byPlatform {
-                    platformShelves(entries)
-                } else if entries.isEmpty {
+                    .pageSection(kind: "library-controls", estimatedHeight: 48)
+            }
+            ForEach(orderedProviders) { provider in
+                // The controls ride on the first shelf's row, keeping
+                // their old gap above it instead of the stack's spacing.
+                Group {
+                    if provider == orderedProviders.first {
+                        VStack(alignment: .leading, spacing: sectionSpacing) {
+                            controls(count: entries.count)
+                                .padding(.horizontal, inset)
+                            platformShelf(provider, entries: entries.filter { $0.provider == provider })
+                        }
+                    } else {
+                        platformShelf(provider, entries: entries.filter { $0.provider == provider })
+                    }
+                }
+                .pageSection(kind: "library-platform-\(provider.rawValue)",
+                             estimatedHeight: provider == orderedProviders.first ? 300 : 250)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: sectionSpacing) {
+                controls(count: entries.count)
+                    .padding(.horizontal, inset)
+                if entries.isEmpty {
                     emptyState
                 } else {
                     CardGrid {
@@ -897,44 +983,12 @@ struct AggregateLibrarySections: View {
                     }
                     .padding(.horizontal, inset)
                 }
-                #endif
+                // Each platform's shelf says its own failure; the merged
+                // grid says them all underneath.
+                failures
             }
-            .alert("重命名歌单", isPresented: Binding(get: { renaming != nil },
-                                                 set: { if !$0 { renaming = nil } })) {
-                TextField("歌单名称", text: $renameText)
-                Button("保存") { if let entry = renaming { rename(entry) } }
-                Button("取消", role: .cancel) {}
-            }
-            .confirmationDialog(removing.map { removalTitle($0) } ?? "",
-                                isPresented: Binding(get: { removing != nil },
-                                                     set: { if !$0 { removing = nil } }),
-                                titleVisibility: .visible,
-                                presenting: removing) { entry in
-                Button(isOwn(entry) ? "删除歌单" : "取消收藏", role: .destructive) { remove(entry) }
-                Button("取消", role: .cancel) {}
-            } message: { entry in
-                Text(isOwn(entry) ? "「\(entry.playlist.name)」将从\(entry.provider.name)账号中删除。"
-                                  : "「\(entry.playlist.name)」将从\(entry.provider.name)的收藏中移除。")
-            }
-            #if os(macOS)
-            // Each platform's shelf says its own failure.
-            if layout == .merged { failures }
-            #endif
-        }
-        .accessibilityElement(children: .contain)
-        #if os(macOS)
-        .alert("新建歌单", isPresented: Binding(get: { creatingFor != nil },
-                                             set: { if !$0 { creatingFor = nil } })) {
-            TextField("歌单名称", text: $newPlaylistName)
-            Button("创建") { if let provider = creatingFor { createPlaylist(on: provider) } }
-            Button("取消", role: .cancel) { newPlaylistName = "" }
-        } message: {
-            Text(creatingFor?.name ?? "")
-        }
-        .sheet(isPresented: $isReordering) {
-            LibraryPlaylistOrderSheet(entries: entries, showsPlatform: showsPlatformBadges) { ordered in
-                storedOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
-            }
+            .accessibilityElement(children: .contain)
+            .pageSection(kind: "library-playlists", estimatedHeight: 600)
         }
         #endif
     }
@@ -949,18 +1003,6 @@ struct AggregateLibrarySections: View {
         return [active] + mode.providers.filter { $0 != active }
         #else
         return mode.providers
-        #endif
-    }
-
-    /// One shelf per signed-in platform, keeping the user's order within each.
-    private func platformShelves(_ entries: [LibraryPlaylistEntry]) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
-            ForEach(orderedProviders) { provider in
-                platformShelf(provider, entries: entries.filter { $0.provider == provider })
-            }
-        }
-        #if os(iOS)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sectionWidth = $0 }
         #endif
     }
 
