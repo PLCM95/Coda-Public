@@ -584,8 +584,12 @@ struct NowPlayingView: View {
                             iPadLyricsAnnotationButtons
                                 .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight)
                                 .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
-                                .opacity(portraitControlsCollapsed ? 0 : 1)
-                                .allowsHitTesting(!portraitControlsCollapsed)
+                                // Fade out on the panel's fast clock when
+                                // switching to artwork, so the buttons do
+                                // not ride the panel down over the controls.
+                                .opacity(portraitControlsCollapsed || showsArtwork ? 0 : 1)
+                                .animation(.easeOut(duration: 0.07), value: showsArtwork)
+                                .allowsHitTesting(!portraitControlsCollapsed && !showsArtwork)
                                 .accessibilityHidden(portraitControlsCollapsed)
                                 .animation(portraitInterfaceAnimation(duration: 0.24,
                                     delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
@@ -2191,6 +2195,7 @@ struct NowPlayingScrubber: View {
     var onQualityPopoverChanged: ((Bool) -> Void)? = nil
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var clock = PlayerService.shared.clock
+    @ObservedObject private var cacheProgress = PlayerService.shared.cacheProgress
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
     @ObservedObject private var blurGate = LyricBlurGate.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -2260,7 +2265,7 @@ struct NowPlayingScrubber: View {
 
     private var streamingCacheProgress: Double? {
         guard player.localAudioPlaybackKind == nil,
-              let progress = player.currentTrackCacheProgress,
+              let progress = cacheProgress.progress,
               progress > 0, progress < 1 else {
             return nil
         }

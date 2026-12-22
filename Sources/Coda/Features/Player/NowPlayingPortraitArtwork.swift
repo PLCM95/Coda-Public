@@ -84,6 +84,14 @@ private struct PortraitArtworkLayerView: UIViewRepresentable {
 
     final class ArtworkUIView: UIView {
         private let imageView = UIImageView()
+        // Last applied values: whole-page re-renders call apply() with
+        // unchanged parameters, and re-assigning image/shadowPath and
+        // re-adding the shadow animation each time is main-thread waste.
+        private var appliedImage: PlatformImage?
+        private var appliedCornerRadius: CGFloat?
+        private var appliedShadowOpacity: Float?
+        private var appliedShadowRadius: CGFloat?
+        private var appliedShadowOffsetY: CGFloat?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -98,18 +106,37 @@ private struct PortraitArtworkLayerView: UIViewRepresentable {
 
         required init?(coder: NSCoder) { nil }
 
+        private var shadowPathBounds: CGRect?
+        private var shadowPathCornerRadius: CGFloat?
+
         override func layoutSubviews() {
             super.layoutSubviews()
             imageView.frame = bounds
-            layer.shadowPath = UIBezierPath(roundedRect: bounds,
-                                            cornerRadius: layer.cornerRadius).cgPath
+            if shadowPathBounds != bounds || shadowPathCornerRadius != layer.cornerRadius {
+                shadowPathBounds = bounds
+                shadowPathCornerRadius = layer.cornerRadius
+                layer.shadowPath = UIBezierPath(roundedRect: bounds,
+                                                cornerRadius: layer.cornerRadius).cgPath
+            }
         }
 
         func apply(image: PlatformImage?, cornerRadius: CGFloat,
                    shadowOpacity: Float, shadowRadius: CGFloat,
                    shadowOffsetY: CGFloat, shadowDelay: TimeInterval,
                    animated: Bool) {
-            imageView.image = image
+            if appliedImage === image,
+               appliedCornerRadius == cornerRadius,
+               appliedShadowOpacity == shadowOpacity,
+               appliedShadowRadius == shadowRadius,
+               appliedShadowOffsetY == shadowOffsetY {
+                return
+            }
+            appliedImage = image
+            appliedCornerRadius = cornerRadius
+            appliedShadowOpacity = shadowOpacity
+            appliedShadowRadius = shadowRadius
+            appliedShadowOffsetY = shadowOffsetY
+            if imageView.image !== image { imageView.image = image }
             CATransaction.begin()
             if animated {
                 CATransaction.setAnimationDuration(0.37)

@@ -113,6 +113,13 @@ final class AutoMixTransitionStatus: ObservableObject {
     }
 }
 
+/// Live streaming cache progress, isolated like `PlaybackClock` so its
+/// updates only re-render the scrubber, not every view holding the player.
+@MainActor
+final class TrackCacheProgress: ObservableObject {
+    @Published fileprivate(set) var progress: Double?
+}
+
 @MainActor
 final class PlayerService: ObservableObject {
     static let shared = PlayerService()
@@ -193,8 +200,10 @@ final class PlayerService: ObservableObject {
     @Published private(set) var servedQishuiQualityOption: AudioQualityOption?
     /// Non-nil when the active track is playing from a local download or audio cache file.
     @Published private(set) var localAudioPlaybackKind: LocalAudioPlaybackKind?
-    /// Live streaming cache progress (0...1) for the current track while downloading to cache.
-    @Published private(set) var currentTrackCacheProgress: Double?
+    /// Live streaming cache progress (0...1) for the current track while
+    /// downloading to cache; published on `cacheProgress`, read here.
+    let cacheProgress = TrackCacheProgress()
+    var currentTrackCacheProgress: Double? { cacheProgress.progress }
     @Published private(set) var servedQuality: String? {
         didSet {
             // A third-party stream keeps its "external source" badge; the
@@ -1430,7 +1439,7 @@ final class PlayerService: ObservableObject {
 
     private func clearEngine() {
         cancelAutoMix()
-        currentTrackCacheProgress = nil
+        cacheProgress.progress = nil
         localAudioPlaybackKind = nil
         engineInstallationID = UUID()
         engine.onStateChanged = nil
@@ -2361,11 +2370,11 @@ final class PlayerService: ObservableObject {
                 origin: streamOrigin,
                 onProgress: { [weak self] progress in
                     guard let self, self.currentTrack?.id == track.id else { return }
-                    self.currentTrackCacheProgress = progress
+                    self.cacheProgress.progress = progress
                 },
                 onCompleted: { [weak self] in
                     guard let self, self.currentTrack?.id == track.id else { return }
-                    self.currentTrackCacheProgress = nil
+                    self.cacheProgress.progress = nil
                     self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
                         self.localAudioPlaybackKind = .cached
@@ -2952,11 +2961,11 @@ final class PlayerService: ObservableObject {
                 origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current),
                 onProgress: { [weak self] progress in
                     guard let self, self.currentTrack?.id == track.id else { return }
-                    self.currentTrackCacheProgress = progress
+                    self.cacheProgress.progress = progress
                 },
                 onCompleted: { [weak self] in
                     guard let self, self.currentTrack?.id == track.id else { return }
-                    self.currentTrackCacheProgress = nil
+                    self.cacheProgress.progress = nil
                     self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
                         self.localAudioPlaybackKind = .cached
@@ -3021,7 +3030,7 @@ final class PlayerService: ObservableObject {
         } else {
             localAudioPlaybackKind = nil
         }
-        currentTrackCacheProgress = nil
+        cacheProgress.progress = nil
         if let spectrumChannel = incoming.spectrumChannel {
             AudioSpectrum.shared.activate(spectrumChannel)
         }
@@ -3114,7 +3123,7 @@ final class PlayerService: ObservableObject {
             $fmUpcoming.map { _ in }.eraseToAnyPublisher(), $isFMMode.map { _ in }.eraseToAnyPublisher(),
             $repeatMode.map { _ in }.eraseToAnyPublisher(), $isPlaying.map { _ in }.eraseToAnyPublisher(),
             $isBuffering.map { _ in }.eraseToAnyPublisher(),
-            $currentTrackCacheProgress.map { _ in }.eraseToAnyPublisher(),
+            cacheProgress.$progress.map { _ in }.eraseToAnyPublisher(),
             $localAudioPlaybackKind.map { _ in }.eraseToAnyPublisher(),
             $duration.map { _ in }.eraseToAnyPublisher(),
         ]
