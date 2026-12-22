@@ -254,7 +254,11 @@ struct AppleMusicLyricsColumn: View {
                     .background {
                         // A background receives only unclaimed taps, which
                         // toggle the controls. Lyric buttons only seek.
+                        // The column extends behind the controls; keep
+                        // the tap area out of that band so control taps
+                        // never toggle fullscreen.
                         Color.clear
+                            .padding(.bottom, lyricsInterface?.bottomOverlayHeight ?? 0)
                             .contentShape(Rectangle())
                             .onTapGesture { lyricsInterface?.onInteraction() }
                             .accessibilityHidden(true)
@@ -869,6 +873,15 @@ private struct LyricsInterfaceScrollObserver: UIViewRepresentable {
         @objc private func didPan(_ gesture: UIPanGestureRecognizer) {
             if gesture.state == .began, let scrollView {
                 lastOffset = normalizedOffset(scrollView)
+                // Touches starting in the controls band (e.g. tapping a
+                // utility button with a slight slide) must not drive
+                // the hide-controls tracking; only lyric-area drags do.
+                let overlay = interface?.bottomOverlayHeight ?? 0
+                if overlay > 0,
+                   gesture.location(in: scrollView).y > scrollView.bounds.height - overlay {
+                    tracker.end()
+                    return
+                }
                 tracker.begin(isInterfaceVisible: interface?.isVisible ?? true)
             } else if gesture.state == .cancelled || gesture.state == .failed {
                 tracker.end()

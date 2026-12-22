@@ -297,7 +297,7 @@ struct NowPlayingView: View {
     }
 
     private var currentArtworkURL: URL? {
-        player.currentTrack?.album.picUrl?.resizedImageURL(1536)
+        player.currentTrack?.album.picUrl?.resizedImageURL(1200)
     }
 
     private func loadArtwork() async {
@@ -597,9 +597,6 @@ struct NowPlayingView: View {
                     // exit pushes down fast, entry is a delayed fade in
                     // place (offset snaps back while invisible).
                     .offset(y: portraitPanelOffsetY)
-                    // Clip the pushed-down panel to its layout frame so
-                    // lyric rows never spill over the controls.
-                    .clipped()
                     .opacity(portraitPanelOpacity)
             }
             .frame(width: contentWidth)
@@ -769,7 +766,7 @@ struct NowPlayingView: View {
             portraitPanelOpacity = visible ? 1 : 0
             return
         }
-        withAnimation(visible ? .easeOut(duration: 0.23).delay(0.15) : .easeOut(duration: 0.13)) {
+        withAnimation(visible ? .easeOut(duration: 0.23).delay(0.15) : .easeOut(duration: 0.07)) {
             portraitPanelOpacity = visible ? 1 : 0
         }
     }

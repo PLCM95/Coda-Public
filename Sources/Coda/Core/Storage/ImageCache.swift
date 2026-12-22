@@ -53,7 +53,7 @@ actor ImageCache {
         memory.totalCostLimit = 192 * 1024 * 1024
         #else
         memory.countLimit = 600
-        memory.totalCostLimit = 96 * 1024 * 1024
+        memory.totalCostLimit = 48 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         #if canImport(UIKit)
