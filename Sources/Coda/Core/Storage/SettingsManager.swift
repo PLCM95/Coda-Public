@@ -241,6 +241,7 @@ final class SettingsManager: ObservableObject {
         static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
         static let automix = "settings.automixEnabled"
+        static let loudnessNormalization = "settings.loudnessNormalization"
         /// Removed with the old macOS AutoMix stack, deleted at launch.
         static let legacyAutoMixKeys = [
             "settings.automixTransitions", "settings.automixOrder",
@@ -481,6 +482,11 @@ final class SettingsManager: ObservableObject {
     /// The AutoMix master switch (MeloX AutoMix, both platforms). Opt-in:
     /// AutoMix analyzes the upcoming track's audio, which costs CPU and,
     /// for streamed tracks, an extra download.
+    /// Per-track loudness normalization toward one target level.
+    @Published var loudnessNormalization: Bool {
+        didSet { RunLog.setting("响度标准化", oldValue, loudnessNormalization); UserDefaults.standard.set(loudnessNormalization, forKey: Keys.loudnessNormalization) }
+    }
+
     @Published var automixEnabled: Bool {
         didSet { RunLog.setting("AutoMix", oldValue, automixEnabled); UserDefaults.standard.set(automixEnabled, forKey: Keys.automix) }
     }
@@ -605,6 +611,7 @@ final class SettingsManager: ObservableObject {
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         automixEnabled = defaults.object(forKey: Keys.automix) as? Bool ?? false
+        loudnessNormalization = defaults.object(forKey: Keys.loudnessNormalization) as? Bool ?? true
         Keys.legacyAutoMixKeys.forEach(defaults.removeObject(forKey:))
         #if os(iOS)
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)

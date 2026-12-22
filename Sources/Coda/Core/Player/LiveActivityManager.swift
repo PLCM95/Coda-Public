@@ -444,6 +444,28 @@ private final class PlaybackActivityController {
     private var artworkCache: [Int: Data] = [:]
     private var artworkTask: Task<Void, Never>?
     private var artworkTrackID: Int?
+    /// Failed artwork downloads per track, so a transient failure can
+    /// retry on a later refresh without turning every refresh (seek
+    /// revisions fire in bursts) into a download storm.
+    private var artworkFailureCount: [Int: Int] = [:]
+    private var artworkLastFailure: [Int: Date] = [:]
+    /// Tracks whose artwork can never ride in the payload (JPEG cannot
+    /// compress small enough, or even a downgraded JPEG busts the
+    /// encoded cap beside a long title): never refetch or re-encode.
+    private var artworkUnavailable: Set<Int> = []
+    /// Coalescing channel for activity updates and ends: only the
+    /// latest not-yet-sent update is kept, so ordering is preserved
+    /// without spending extra Live Activity update budget on
+    /// intermediate states. Ends share the channel (sequence-ordered)
+    /// so a queued update can never land after its end.
+    private var channelTask: Task<Void, Never>?
+    private var channelSequence = 0
+    private var pendingUpdate: (sequence: Int,
+                                activity: Activity<PlaybackActivityAttributes>,
+                                content: ActivityContent<PlaybackActivityAttributes.ContentState>)?
+    private var pendingEnd: (sequence: Int,
+                             targets: [Activity<PlaybackActivityAttributes>],
+                             completion: (@MainActor () -> Void)?)?
     /// Activities we asked the system to end whose removal has not
     /// completed yet. A pause followed by a quick resume must not
     /// re-adopt one of these — the pending end would kill the ticket
@@ -468,6 +490,9 @@ private final class PlaybackActivityController {
                 if state == .ended || state == .dismissed {
                     await MainActor.run {
                         guard self.activity?.id == activity.id else { return }
+                        if self.pendingUpdate?.activity.id == activity.id {
+                            self.pendingUpdate = nil
+                        }
                         self.activity = nil
                         self.appliedState = nil
                         self.appliedStaleDate = nil
@@ -521,10 +546,7 @@ private final class PlaybackActivityController {
         // previous track — measure the real encoded size and shed the
         // artwork before sending.
         var state = state
-        if state.artworkJPEG != nil,
-           let encoded = try? JSONEncoder().encode(state), encoded.count > 3_900 {
-            state.artworkJPEG = nil
-        }
+        state = shedArtworkIfNeeded(state, trackID: trackID)
         if activity != nil, appliedTrackID == trackID, let appliedState,
            Self.isEquivalent(appliedState, state),
            let appliedStaleDate, staleDate.timeIntervalSince(appliedStaleDate) <= 1 {
@@ -537,7 +559,7 @@ private final class PlaybackActivityController {
         // activities compete for the slot.
         let content = ActivityContent(state: state, staleDate: staleDate, relevanceScore: 100)
         if let activity {
-            Task { await activity.update(content) }
+            enqueueUpdate(activity: activity, content: content)
         } else if UIApplication.shared.applicationState != .active {
             // A new activity can only be requested from the foreground
             // (e.g. resumed from lock-screen controls after a pause
@@ -594,17 +616,111 @@ private final class PlaybackActivityController {
             targets.append(other)
         }
         self.activity = nil
-        guard !targets.isEmpty else { completion?(); return }
-        for target in targets { endingActivityIDs.insert(target.id) }
-        Task { [weak self] in
-            for target in targets {
-                await target.end(nil, dismissalPolicy: .immediate)
-            }
-            await MainActor.run {
-                for target in targets { self?.endingActivityIDs.remove(target.id) }
+        // A not-yet-sent update for a target being ended is moot.
+        if let pendingUpdate,
+           targets.contains(where: { $0.id == pendingUpdate.activity.id }) {
+            self.pendingUpdate = nil
+        }
+        guard !targets.isEmpty else {
+            // An end is already queued: run this completion after it
+            // rather than releasing the caller's assertion early.
+            if let queued = pendingEnd, let completion {
+                let prior = queued.completion
+                pendingEnd = (sequence: queued.sequence, targets: queued.targets,
+                              completion: { prior?(); completion() })
+            } else {
                 completion?()
             }
+            return
         }
+        for target in targets { endingActivityIDs.insert(target.id) }
+        if let queued = pendingEnd {
+            // Merge into the queued end instead of replacing it, so
+            // no target or completion is lost.
+            var merged = queued.targets
+            for target in targets where !merged.contains(where: { $0.id == target.id }) {
+                merged.append(target)
+            }
+            let prior = queued.completion
+            pendingEnd = (sequence: queued.sequence, targets: merged,
+                          completion: { prior?(); completion?() })
+        } else {
+            channelSequence += 1
+            pendingEnd = (sequence: channelSequence, targets: targets, completion: completion)
+        }
+        drainChannelIfNeeded()
+    }
+
+    private func enqueueUpdate(activity: Activity<PlaybackActivityAttributes>,
+                               content: ActivityContent<PlaybackActivityAttributes.ContentState>) {
+        channelSequence += 1
+        pendingUpdate = (sequence: channelSequence, activity: activity, content: content)
+        drainChannelIfNeeded()
+    }
+
+    private func drainChannelIfNeeded() {
+        guard channelTask == nil else { return }
+        channelTask = Task { [weak self] in
+            while let self {
+                // Oldest queued operation first; a pending update that
+                // predates a pending end is superseded by the end.
+                if let end = self.pendingEnd,
+                   self.pendingUpdate == nil || end.sequence < self.pendingUpdate!.sequence {
+                    self.pendingEnd = nil
+                    if let update = self.pendingUpdate,
+                       end.targets.contains(where: { $0.id == update.activity.id }) {
+                        self.pendingUpdate = nil
+                    }
+                    for target in end.targets {
+                        await target.end(nil, dismissalPolicy: .immediate)
+                    }
+                    for target in end.targets { self.endingActivityIDs.remove(target.id) }
+                    end.completion?()
+                } else if let update = self.pendingUpdate {
+                    self.pendingUpdate = nil
+                    await update.activity.update(update.content)
+                } else {
+                    break
+                }
+            }
+            self?.channelTask = nil
+        }
+    }
+
+    /// Keeps the encoded state under the 4 KB payload cap. Instead of
+    /// dropping the artwork outright, re-encode it a step smaller and
+    /// write the downgraded JPEG back to the cache, so a track pays
+    /// the encode once and later refreshes start from the small copy.
+    /// Only when even a tiny JPEG cannot fit (very long title/artist)
+    /// is the artwork dropped — and marked unavailable so refreshes
+    /// do not re-encode and re-shed forever.
+    private func shedArtworkIfNeeded(_ state: PlaybackActivityAttributes.ContentState,
+                                     trackID: Int) -> PlaybackActivityAttributes.ContentState {
+        var state = state
+        for _ in 0..<3 {
+            guard let artwork = state.artworkJPEG,
+                  let encoded = try? JSONEncoder().encode(state),
+                  encoded.count > 3_900 else { return state }
+            // Data rides base64 (+1/3), so shedding `excess` encoded
+            // bytes needs roughly 3/4 of that off the JPEG itself.
+            let excess = encoded.count - 3_900
+            let targetBytes = artwork.count - excess * 3 / 4 - 64
+            guard targetBytes >= 300,
+                  let smaller = Self.smallerJPEG(from: artwork, maxBytes: targetBytes) else {
+                state.artworkJPEG = nil
+                artworkCache[trackID] = nil
+                artworkUnavailable.insert(trackID)
+                return state
+            }
+            state.artworkJPEG = smaller
+            artworkCache[trackID] = smaller
+        }
+        if let encoded = try? JSONEncoder().encode(state), encoded.count > 3_900 {
+            state.artworkJPEG = nil
+            artworkCache[trackID] = nil
+            artworkUnavailable.insert(trackID)
+        }
+        return state
     }
 
     /// States count as the same when only the progress window drifted by
@@ -629,20 +745,52 @@ private final class PlaybackActivityController {
     }
 
     private func fetchArtworkIfNeeded(trackID: Int, url: URL?) {
-        guard artworkCache[trackID] == nil, artworkTrackID != trackID, let url else { return }
+        guard artworkCache[trackID] == nil, artworkTrackID != trackID,
+              !artworkUnavailable.contains(trackID), let url else { return }
+        // Retry budget: at most three failures per track, at least
+        // 10 s apart. A dead URL or offline stretch must not turn
+        // every refresh into a fresh download.
+        let failures = artworkFailureCount[trackID] ?? 0
+        guard failures < 3 else { return }
+        if failures > 0, let last = artworkLastFailure[trackID],
+           Date().timeIntervalSince(last) < 10 { return }
         artworkTask?.cancel()
         artworkTrackID = trackID
         artworkTask = Task { [weak self] in
             let image = await ImageCache.shared.image(for: url)
-            guard let self, !Task.isCancelled, self.artworkTrackID == trackID,
-                  let image, let jpeg = Self.jpegData(from: image) else { return }
+            guard let self, !Task.isCancelled, self.artworkTrackID == trackID else { return }
+            guard let image else {
+                // Transient download failure: clear the marker (only
+                // ours — the equality guard above) so a later refresh
+                // retries within the budget.
+                self.artworkTrackID = nil
+                self.artworkFailureCount[trackID] = failures + 1
+                self.artworkLastFailure[trackID] = Date()
+                return
+            }
+            guard let jpeg = Self.jpegData(from: image) else {
+                // Compression failure is deterministic for this image;
+                // retrying would just re-render on the main thread.
+                self.artworkTrackID = nil
+                self.artworkUnavailable.insert(trackID)
+                return
+            }
+            self.artworkFailureCount[trackID] = nil
+            self.artworkLastFailure[trackID] = nil
             self.artworkCache[trackID] = jpeg
-            // Fill the artwork in without disturbing the rest of the state.
+            // Fill the artwork in without disturbing the rest of the
+            // state, through the same size check and coalescing
+            // channel as every other update.
             guard self.appliedTrackID == trackID, var state = self.appliedState,
                   state.artworkJPEG == nil, let activity = self.activity else { return }
             state.artworkJPEG = jpeg
+            state = self.shedArtworkIfNeeded(state, trackID: trackID)
+            guard state.artworkJPEG != nil else { return }
             self.appliedState = state
-            await activity.update(ActivityContent(state: state, staleDate: self.appliedStaleDate, relevanceScore: 100))
+            self.enqueueUpdate(
+                activity: activity,
+                content: ActivityContent(state: state, staleDate: self.appliedStaleDate,
+                                         relevanceScore: 100))
         }
     }
 
@@ -651,6 +799,27 @@ private final class PlaybackActivityController {
     /// at 4 KB and Data rides base64-encoded (+1/3), so the artwork
     /// budget is 1.7 KB; step down until it fits, and give up on
     /// artwork rather than fail the activity.
+    /// Re-encodes an already-small artwork JPEG one or more steps
+    /// smaller to fit a tighter payload budget; nil when it cannot
+    /// shrink below the original within `maxBytes`.
+    private static func smallerJPEG(from data: Data, maxBytes: Int) -> Data? {
+        guard let image = PlatformImage(data: data) else { return nil }
+        func render(pixels: CGFloat, quality: CGFloat) -> Data? {
+            let size = CGSize(width: pixels, height: pixels)
+            return UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: quality) { _ in
+                image.draw(in: CGRect(origin: .zero, size: size))
+            }
+        }
+        for (pixels, quality) in [(60, 0.42), (50, 0.38), (42, 0.35),
+                                  (36, 0.32), (32, 0.30)] as [(CGFloat, CGFloat)] {
+            if let smaller = render(pixels: pixels, quality: quality),
+               smaller.count <= maxBytes, smaller.count < data.count {
+                return smaller
+            }
+        }
+        return nil
+    }
+
     private static func jpegData(from image: PlatformImage) -> Data? {
         func render(pixels: CGFloat, quality: CGFloat) -> Data? {
             let size = CGSize(width: pixels, height: pixels)

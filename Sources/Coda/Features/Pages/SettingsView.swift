@@ -301,6 +301,10 @@ private struct AudioAndCacheSettingsPage: View {
                     Label("优先全景声", systemImage: "headphones")
                 }
                 .accessibilityIdentifier("preferSpatialAudio")
+                Toggle(isOn: $settings.loudnessNormalization) {
+                    Label("响度标准化", systemImage: "speaker.wave.2")
+                }
+                .accessibilityIdentifier("loudnessNormalization")
             } header: {
                 Text("播放音质")
             } footer: {

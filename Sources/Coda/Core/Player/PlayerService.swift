@@ -113,13 +113,6 @@ final class AutoMixTransitionStatus: ObservableObject {
     }
 }
 
-/// Live streaming cache progress, isolated like `PlaybackClock` so its
-/// updates only re-render the scrubber, not every view holding the player.
-@MainActor
-final class TrackCacheProgress: ObservableObject {
-    @Published fileprivate(set) var progress: Double?
-}
-
 @MainActor
 final class PlayerService: ObservableObject {
     static let shared = PlayerService()
@@ -200,10 +193,8 @@ final class PlayerService: ObservableObject {
     @Published private(set) var servedQishuiQualityOption: AudioQualityOption?
     /// Non-nil when the active track is playing from a local download or audio cache file.
     @Published private(set) var localAudioPlaybackKind: LocalAudioPlaybackKind?
-    /// Live streaming cache progress (0...1) for the current track while
-    /// downloading to cache; published on `cacheProgress`, read here.
-    let cacheProgress = TrackCacheProgress()
-    var currentTrackCacheProgress: Double? { cacheProgress.progress }
+    /// Live streaming cache progress (0...1) for the current track while downloading to cache.
+    @Published private(set) var currentTrackCacheProgress: Double?
     @Published private(set) var servedQuality: String? {
         didSet {
             // A third-party stream keeps its "external source" badge; the
@@ -256,9 +247,15 @@ final class PlayerService: ObservableObject {
     }
     @Published var volume: Float = 1 {
         didSet {
-            engine.volume = volume
+            applyEffectiveVolume()
             UserDefaults.standard.set(volume, forKey: "player.volume")
         }
+    }
+
+    /// User volume times the loudness-normalization gain, capped by the
+    /// engine ceiling of 1.
+    private func applyEffectiveVolume() {
+        engine.volume = min(volume * LoudnessNormalizer.shared.currentGain, 1)
     }
 
     @Published private(set) var isFMMode = false
@@ -463,7 +460,8 @@ final class PlayerService: ObservableObject {
         #else
         volume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
         #endif
-        engine.volume = volume
+        applyEffectiveVolume()
+        LoudnessNormalizer.shared.onGainChanged = { [weak self] in self?.applyEffectiveVolume() }
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
 
@@ -478,6 +476,11 @@ final class PlayerService: ObservableObject {
         mixSettingObservation = SettingsManager.shared.$mixWithOtherApps
             .removeDuplicates().dropFirst().sink { [weak self] _ in
                 Task { @MainActor in self?.applyMixSetting() }
+            }
+
+        loudnessSettingObservation = SettingsManager.shared.$loudnessNormalization
+            .removeDuplicates().dropFirst().sink { _ in
+                Task { @MainActor in LoudnessNormalizer.shared.refreshEnabled() }
             }
 
         // Resume after interruptions (phone calls, WeChat voice messages, …).
@@ -583,6 +586,7 @@ final class PlayerService: ObservableObject {
     private var wasPlayingBeforeInterruption = false
     private var sessionMixesWithOthers = SettingsManager.shared.mixWithOtherApps
     private var mixSettingObservation: AnyCancellable?
+    private var loudnessSettingObservation: AnyCancellable?
 
     /// The long-form policy and `mixWithOthers` cannot be combined.
     private func setSessionCategory(mixing: Bool) throws {
@@ -1439,7 +1443,7 @@ final class PlayerService: ObservableObject {
 
     private func clearEngine() {
         cancelAutoMix()
-        cacheProgress.progress = nil
+        currentTrackCacheProgress = nil
         localAudioPlaybackKind = nil
         engineInstallationID = UUID()
         engine.onStateChanged = nil
@@ -2370,11 +2374,11 @@ final class PlayerService: ObservableObject {
                 origin: streamOrigin,
                 onProgress: { [weak self] progress in
                     guard let self, self.currentTrack?.id == track.id else { return }
-                    self.cacheProgress.progress = progress
+                    self.currentTrackCacheProgress = progress
                 },
                 onCompleted: { [weak self] in
                     guard let self, self.currentTrack?.id == track.id else { return }
-                    self.cacheProgress.progress = nil
+                    self.currentTrackCacheProgress = nil
                     self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
                         self.localAudioPlaybackKind = .cached
@@ -2392,7 +2396,8 @@ final class PlayerService: ObservableObject {
         } else {
             engine.cachedChunkReader = nil
         }
-        engine.sampleSink = AudioSpectrum.shared.makeStreamingSink()
+        LoudnessNormalizer.shared.beginTrack(id: track.id)
+        engine.sampleSink = LoudnessNormalizer.shared.wrapping(AudioSpectrum.shared.makeStreamingSink())
         bindEngineCallbacks(track: track, generation: generation, installationID: installationID,
                             sourceID: sourceID, remoteURL: remoteURL, durationMS: durationMS)
         if let durationMS, durationMS > 0 {
@@ -2961,11 +2966,11 @@ final class PlayerService: ObservableObject {
                 origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current),
                 onProgress: { [weak self] progress in
                     guard let self, self.currentTrack?.id == track.id else { return }
-                    self.cacheProgress.progress = progress
+                    self.currentTrackCacheProgress = progress
                 },
                 onCompleted: { [weak self] in
                     guard let self, self.currentTrack?.id == track.id else { return }
-                    self.cacheProgress.progress = nil
+                    self.currentTrackCacheProgress = nil
                     self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
                         self.localAudioPlaybackKind = .cached
@@ -3017,6 +3022,7 @@ final class PlayerService: ObservableObject {
         PlaybackDiagnostics.note("automix handoff \(context.outgoingTrackID)->\(track.id) "
             + "source=\(incoming.externalSourceID?.rawValue ?? "official") local=\(incoming.isLocal)")
         scrobbleIfNeeded(completed: true)
+        LoudnessNormalizer.shared.beginTrack(id: track.id)
 
         releaseOutgoingResources()
         outgoingResources = (audioCacheLease, offlinePlaybackLease, streamCache)
@@ -3030,7 +3036,7 @@ final class PlayerService: ObservableObject {
         } else {
             localAudioPlaybackKind = nil
         }
-        cacheProgress.progress = nil
+        currentTrackCacheProgress = nil
         if let spectrumChannel = incoming.spectrumChannel {
             AudioSpectrum.shared.activate(spectrumChannel)
         }
@@ -3123,7 +3129,7 @@ final class PlayerService: ObservableObject {
             $fmUpcoming.map { _ in }.eraseToAnyPublisher(), $isFMMode.map { _ in }.eraseToAnyPublisher(),
             $repeatMode.map { _ in }.eraseToAnyPublisher(), $isPlaying.map { _ in }.eraseToAnyPublisher(),
             $isBuffering.map { _ in }.eraseToAnyPublisher(),
-            cacheProgress.$progress.map { _ in }.eraseToAnyPublisher(),
+            $currentTrackCacheProgress.map { _ in }.eraseToAnyPublisher(),
             $localAudioPlaybackKind.map { _ in }.eraseToAnyPublisher(),
             $duration.map { _ in }.eraseToAnyPublisher(),
         ]
