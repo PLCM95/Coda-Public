@@ -129,6 +129,11 @@ struct NowPlayingView: View {
     @State private var portraitUpperControlsOffsetY: CGFloat = 0
     @State private var portraitUpperControlsInteractive = true
     @State private var portraitControlsPresentationGeneration = 0
+    /// The last presentation target driven or synced. `onAppear` only
+    /// syncs when this differs from the current target: re-appearing
+    /// mid-transition (rotation, cover re-presentation) must not snap
+    /// the upper layers to full opacity over the outgoing panel.
+    @State private var portraitControlsPresentationTarget: Bool?
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     #endif
     @State private var showLyricsOnMobile = false
@@ -669,7 +674,7 @@ struct NowPlayingView: View {
             // Annotation buttons live outside the moving panel: riding
             // its 300pt exit push carried them down into the control
             // bar while still visible. Anchored here they only fade,
-            // on the panel's own opacity clock (0.07s out, delayed in).
+            // on the panel's own opacity clock (0.045s out, delayed in).
             // Keyed to the displayed page for the same reason: mounting
             // on the instantaneous selection popped the buttons in at
             // full opacity over the outgoing comments/queue list.
@@ -754,10 +759,21 @@ struct NowPlayingView: View {
             portraitPreparedLyricsTrackID = nil
         }
         .onAppear {
-            portraitArtworkWasShown = showsArtwork
-            if !showsArtwork { portraitPageBehindArtwork = contentPage }
-            syncPortraitPageMotion(showsArtwork: showsArtwork, lyricsVisible: lyricsVisible)
-            syncPortraitControlsPresentation(showsFullControls: showsFullControls)
+            // Read the live computed values, never this render's local
+            // lets: appearing after a switch has already been driven
+            // would otherwise sync the stale page's presentation and
+            // snap the controls in over the outgoing panel.
+            let liveShowsArtwork = portraitShowsArtwork
+            let liveShowsFullControls = iPadPanel == .lyrics && playlistTrack == nil
+            portraitArtworkWasShown = liveShowsArtwork
+            if !liveShowsArtwork { portraitPageBehindArtwork = currentContentPage }
+            if portraitControlsPresentationTarget != liveShowsFullControls {
+                syncPortraitPageMotion(
+                    showsArtwork: liveShowsArtwork,
+                    lyricsVisible: !liveShowsArtwork
+                        && (!liveShowsFullControls || portraitLyricsEntrancePresented))
+                syncPortraitControlsPresentation(showsFullControls: liveShowsFullControls)
+            }
         }
         .onChange(of: showsFullControls) { showsFull in
             drivePortraitControlsPresentation(showsFullControls: showsFull)
@@ -814,7 +830,7 @@ struct NowPlayingView: View {
                 portraitHeaderOffsetY = 128
                 portraitHeaderOpacity = 0
             }
-            withAnimation(.easeOut(duration: 0.13)) {
+            withAnimation(.easeOut(duration: 0.10)) {
                 portraitPanelOffsetY = 300
             }
         } else {
@@ -836,7 +852,7 @@ struct NowPlayingView: View {
             portraitPanelOpacity = visible ? 1 : 0
             return
         }
-        withAnimation(visible ? .easeOut(duration: 0.20).delay(0.14) : .easeOut(duration: 0.07)) {
+        withAnimation(visible ? .easeOut(duration: 0.20).delay(0.14) : .easeOut(duration: 0.045)) {
             portraitPanelOpacity = visible ? 1 : 0
         }
     }
@@ -845,8 +861,8 @@ struct NowPlayingView: View {
     /// one clock for every route, decided by whether the full controls
     /// belong on screen. Lyrics <-> artwork never flips this, so the
     /// Apple-timed cover switch is untouched. Entering, the upper
-    /// layers wait out the panel's 0.07s exit fade, then fade/rise in
-    /// over 0.16s and land before the cover (0.32s), becoming
+    /// layers wait out the panel's 0.045s exit fade, then fade/rise in
+    /// over 0.14s and land before the cover (0.32s), becoming
     /// interactive only once mostly visible; leaving, they
     /// fade out in 0.10s with the artwork metadata while the incoming
     /// panel fades in after its 0.14s delay — a crossfade around the
@@ -855,6 +871,7 @@ struct NowPlayingView: View {
     private func drivePortraitControlsPresentation(showsFullControls: Bool) {
         portraitControlsPresentationGeneration += 1
         let generation = portraitControlsPresentationGeneration
+        portraitControlsPresentationTarget = showsFullControls
         if reducePlayerMotion {
             syncPortraitControlsPresentation(showsFullControls: showsFullControls)
             return
@@ -862,12 +879,27 @@ struct NowPlayingView: View {
         if showsFullControls {
             portraitUpperControlsMounted = true
             portraitUpperControlsInteractive = false
-            withAnimation(.easeOut(duration: 0.16).delay(0.10)) {
+            // A stale full opacity (interrupted exit, cancelled
+            // unmount, an onAppear sync) would make the delayed fade
+            // a no-op and stack the controls at full brightness over
+            // the outgoing panel — the pre-unified-transition look.
+            // Snap back to the entry state first; a genuine mid-exit
+            // reversal (partial opacity) keeps animating from where
+            // it is, so rapid switches do not flicker.
+            if portraitUpperControlsOpacity > 0.85 {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    portraitUpperControlsOpacity = 0
+                    portraitUpperControlsOffsetY = 16
+                }
+            }
+            withAnimation(.easeOut(duration: 0.14).delay(0.06)) {
                 portraitUpperControlsOpacity = 1
                 portraitUpperControlsOffsetY = 0
             }
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(220))
+                try? await Task.sleep(for: .milliseconds(180))
                 guard generation == portraitControlsPresentationGeneration,
                       iPadPanel == .lyrics, playlistTrack == nil else { return }
                 portraitUpperControlsInteractive = true
@@ -879,7 +911,7 @@ struct NowPlayingView: View {
                 portraitUpperControlsOffsetY = 16
             }
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(140))
+                try? await Task.sleep(for: .milliseconds(110))
                 guard generation == portraitControlsPresentationGeneration,
                       !(iPadPanel == .lyrics && playlistTrack == nil) else { return }
                 portraitUpperControlsMounted = false
@@ -889,6 +921,7 @@ struct NowPlayingView: View {
 
     private func syncPortraitControlsPresentation(showsFullControls: Bool) {
         portraitControlsPresentationGeneration += 1
+        portraitControlsPresentationTarget = showsFullControls
         portraitUpperControlsMounted = showsFullControls
         portraitUpperControlsOpacity = showsFullControls ? 1 : 0
         portraitUpperControlsOffsetY = showsFullControls ? 0 : 16
@@ -1172,13 +1205,13 @@ struct NowPlayingView: View {
     /// in a switch; nothing else is mounted underneath.
     /// One fade clock for every portrait page switch, shared with the
     /// container drive (drivePortraitPanelOpacity): the outgoing page
-    /// leaves in 0.07s, the incoming one fades in after a 0.14s delay
+    /// leaves in 0.045s, the incoming one fades in after a 0.14s delay
     /// over 0.20s. Artwork switches pass animated=false and ride the
     /// container clock alone, so no path ever runs two clocks at once.
     private var unifiedPageTransition: AnyTransition {
         .asymmetric(
             insertion: .opacity.animation(.easeOut(duration: 0.20).delay(0.14)),
-            removal: .opacity.animation(.easeOut(duration: 0.07))
+            removal: .opacity.animation(.easeOut(duration: 0.045))
         )
     }
 
@@ -1370,7 +1403,12 @@ struct NowPlayingView: View {
             portraitPlaybackControls(width: controlsWidth, allowsArtwork: false, metrics: metrics,
                                      showsFullControls: showsFullControls)
         }
-        .onAppear { syncPortraitControlsPresentation(showsFullControls: showsFullControls) }
+        .onAppear {
+            let liveShowsFullControls = iPadPanel == .lyrics && playlistTrack == nil
+            if portraitControlsPresentationTarget != liveShowsFullControls {
+                syncPortraitControlsPresentation(showsFullControls: liveShowsFullControls)
+            }
+        }
         .onChange(of: showsFullControls) { showsFull in
             drivePortraitControlsPresentation(showsFullControls: showsFull)
         }

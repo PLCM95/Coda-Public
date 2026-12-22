@@ -30,6 +30,18 @@ final class NowPlayingManager {
 
     private init() {}
 
+    /// Every info assignment goes through here. Assigning `nowPlayingInfo`
+    /// alone can leave the centre's playback state at `.unknown` (the
+    /// artwork/animated-artwork/lyric writes land long after the pause
+    /// that set `.paused`), and rate 0 + unknown is treated as stopped:
+    /// Bluetooth/AVRCP then reports no song at all while the app sits
+    /// paused in the background. Re-asserting the state from `lastRate`
+    /// after each write keeps the paused item queryable.
+    private func publishInfo() {
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = lastRate > 0 ? .playing : .paused
+    }
+
     func attach(to player: PlayerService) {
         self.player = player
         playbackStateCancellables.removeAll()
@@ -182,10 +194,9 @@ final class NowPlayingManager {
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = .playing
-        elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
         lastRate = 1.0
+        publishInfo()
+        elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
         refreshLikeState()
         #if os(iOS)
         // The info dict was just rebuilt, so the next refresh must write
@@ -215,7 +226,7 @@ final class NowPlayingManager {
                 guard let self, !Task.isCancelled else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+                self.publishInfo()
             }
             if let image = await ImageCache.shared.image(for: url, onCachedImage: apply) {
                 apply(image)
@@ -226,17 +237,20 @@ final class NowPlayingManager {
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
         lastRate = rate
         let now = ProcessInfo.processInfo.systemUptime
-        if let anchor = elapsedAnchor, anchor.rate == rate {
+        if let anchor = elapsedAnchor, anchor.rate == rate, rate > 0 {
             let projected = anchor.elapsed + max(0, now - anchor.uptime) * anchor.rate
-            if abs(projected - elapsed) < 0.85 {
+            // A paused write never early-returns, and neither does one
+            // whose centre state no longer matches: both are the writes
+            // Bluetooth metadata queries depend on.
+            let centreState = MPNowPlayingInfoCenter.default().playbackState
+            if abs(projected - elapsed) < 0.85, centreState == .playing {
                 return
             }
         }
         elapsedAnchor = (elapsed, rate, now)
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
+        publishInfo()
     }
 
     #if os(iOS)
@@ -268,7 +282,7 @@ final class NowPlayingManager {
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = lastRate
         elapsedAnchor = (elapsed, lastRate, ProcessInfo.processInfo.systemUptime)
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        publishInfo()
     }
 
     /// The lyric line under the playhead for one-line surfaces, from
@@ -370,7 +384,7 @@ final class NowPlayingManager {
 
             guard let self, !Task.isCancelled else { return }
             self.info[key] = animatedArtwork
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+            self.publishInfo()
         }
     }
     #endif

@@ -189,13 +189,15 @@ struct LocateCurrentTrackButton: View {
                                 .controlSize(.small)
                         } else {
                             Image(systemName: "scope")
-                                .font(.system(size: 20, weight: .semibold))
+                                .font(.system(size: 22, weight: .semibold))
                                 .foregroundStyle(Theme.accent)
                         }
                     }
-                    // Icon only, a touch larger than the old 40pt capsule's
-                    // height so the whole circle is an easy tap target.
-                    .frame(width: 48, height: 48)
+                    // Same diameter as the native tab bar's library
+                    // circle below it, so the two stack as one column;
+                    // call sites pad the trailing edge to that circle's
+                    // centre line.
+                    .frame(width: 56, height: 56)
                     .compatGlass(interactive: true, in: Circle())
                     .contentShape(Circle())
                 }
@@ -203,6 +205,10 @@ struct LocateCurrentTrackButton: View {
                 .accessibilityLabel(isPending ? "正在等待当前歌曲载入，点按取消定位" : "定位到当前播放歌曲")
                 .accessibilityIdentifier("locateCurrentTrack")
                 .padding(.bottom, chromeClearance)
+                // Call sites pad to the page edge (24pt); the extra 2pt
+                // puts this circle's centre on the native tab library
+                // circle's centre line below it.
+                .padding(.trailing, 2)
                 .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
             }
         }
