@@ -206,7 +206,7 @@ struct MusicTrackPanel: View {
         }
     }
 
-    private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil) -> some View {
+    private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil) -> TrackListView {
         TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: style,
                       showsLikeButton: showsLikeButton, showsAlbumSubtitle: showsAlbumSubtitle,
                       showsMoreMenu: showsMoreMenu, omittedArtistName: omittedArtistName,
