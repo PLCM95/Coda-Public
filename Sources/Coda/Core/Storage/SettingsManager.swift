@@ -107,6 +107,25 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     }
 }
 
+/// How strong tactile feedback feels. `.standard` is the feel the app
+/// shipped with before this setting existed; weak and strong move every
+/// impact one style notch (see `Haptics`). Three steps, not a slider:
+/// impact styles are discrete, so a continuous control would promise a
+/// precision the Taptic Engine cannot deliver.
+enum HapticIntensity: String, CaseIterable, Identifiable {
+    case weak, standard, strong
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .weak: return String(localized: "弱")
+        case .standard: return String(localized: "标准")
+        case .strong: return String(localized: "强")
+        }
+    }
+}
+
 /// What to show above Japanese lyrics.
 enum LyricsAnnotation: String, CaseIterable, Identifiable {
     case off
@@ -256,6 +275,7 @@ final class SettingsManager: ObservableObject {
         static let liveActivityLyrics = "settings.liveActivityLyrics"
         static let lyricsAutoFullscreen = "settings.lyricsAutoFullscreen"
         static let hapticFeedback = "settings.hapticFeedback"
+        static let hapticIntensity = "settings.hapticIntensity"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let wideCoverFlowEnabled = "settings.wideCoverFlowEnabled"
@@ -540,6 +560,12 @@ final class SettingsManager: ObservableObject {
     @Published var hapticFeedbackEnabled: Bool {
         didSet { RunLog.setting("振动反馈", oldValue, hapticFeedbackEnabled); UserDefaults.standard.set(hapticFeedbackEnabled, forKey: Keys.hapticFeedback) }
     }
+
+    /// Strength of that feedback; `.standard` unless changed, so an
+    /// untouched install feels exactly as it did before the setting.
+    @Published var hapticIntensity: HapticIntensity {
+        didSet { RunLog.setting("振动强度", oldValue, hapticIntensity); UserDefaults.standard.set(hapticIntensity.rawValue, forKey: Keys.hapticIntensity) }
+    }
     #endif
 
     /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
@@ -630,6 +656,7 @@ final class SettingsManager: ObservableObject {
         liveActivityLyrics = defaults.object(forKey: Keys.liveActivityLyrics) as? Bool ?? true
         lyricsAutoFullscreen = defaults.bool(forKey: Keys.lyricsAutoFullscreen)
         hapticFeedbackEnabled = defaults.object(forKey: Keys.hapticFeedback) as? Bool ?? true
+        hapticIntensity = defaults.string(forKey: Keys.hapticIntensity).flatMap(HapticIntensity.init) ?? .standard
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true

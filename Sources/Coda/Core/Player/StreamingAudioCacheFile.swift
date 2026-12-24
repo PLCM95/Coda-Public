@@ -25,12 +25,22 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         let contentType: String?
     }
 
+    struct MissingRangesSnapshot: Sendable {
+        let ranges: [Range<Int64>]
+        let totalLength: Int64
+        let contentType: String?
+        let validator: String?
+    }
+
     private let queue = DispatchQueue(label: "coda.streaming-cache.write", qos: .userInitiated)
     private var handle: FileHandle?
     private var currentWriteOffset: Int64 = -1
     private var committedReadHandle: FileHandle?
     private var committedTotalLength: Int64?
     private let maximumBytes: Int64
+    private let inactivityTimeout: TimeInterval
+    private let onStalled: (@Sendable () -> Void)?
+    private var stallTimer: DispatchSourceTimer?
     private let onProgress: (@Sendable (Double) -> Void)?
     private let completion: @Sendable (Result<Completed, Error>) -> Void
     private var ranges = ByteRangePlanner()
@@ -43,11 +53,19 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
 
     init(fileURL: URL, maximumBytes: Int64,
          onProgress: (@Sendable (Double) -> Void)? = nil,
+         inactivityTimeout: TimeInterval = 0,
+         onStalled: (@Sendable () -> Void)? = nil,
          completion: @escaping @Sendable (Result<Completed, Error>) -> Void) throws {
         handle = try FileHandle(forUpdating: fileURL)
         self.maximumBytes = maximumBytes
+        self.inactivityTimeout = inactivityTimeout
+        self.onStalled = onStalled
         self.onProgress = onProgress
         self.completion = completion
+    }
+
+    deinit {
+        stallTimer?.cancel()
     }
 
     func receive(_ chunk: HTTPAudioDataChunk) {
@@ -86,6 +104,20 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
                 currentWriteOffset = -1
                 return nil
             }
+        }
+    }
+
+    func missingRangesSnapshot() -> MissingRangesSnapshot? {
+        queue.sync {
+            guard !closed, !finished, let totalLength, totalLength > 0 else { return nil }
+            let missing = ranges.missingRanges(in: 0..<totalLength)
+            guard !missing.isEmpty else { return nil }
+            return MissingRangesSnapshot(
+                ranges: missing,
+                totalLength: totalLength,
+                contentType: contentType,
+                validator: validator
+            )
         }
     }
 
@@ -150,15 +182,48 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
             if ranges.isComplete(contentLength: chunk.totalLength) {
                 try handle.synchronize()
                 finish(.success(Completed(byteCount: chunk.totalLength, contentType: contentType)))
+            } else {
+                armStallTimerIfNeeded()
             }
         } catch {
             finish(.failure(error))
         }
     }
 
+    private func armStallTimerIfNeeded() {
+        guard inactivityTimeout > 0, onStalled != nil, !finished, !closed else { return }
+        let timer: DispatchSourceTimer
+        if let existing = stallTimer {
+            timer = existing
+        } else {
+            timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.setEventHandler { [weak self] in
+                self?.handleStallTimerFired()
+            }
+            stallTimer = timer
+            timer.resume()
+        }
+        timer.schedule(deadline: .now() + inactivityTimeout, repeating: .never, leeway: .milliseconds(500))
+    }
+
+    private func handleStallTimerFired() {
+        guard !closed, !finished, let totalLength, totalLength > 0,
+              !ranges.isComplete(contentLength: totalLength) else {
+            cancelStallTimer()
+            return
+        }
+        onStalled?()
+    }
+
+    private func cancelStallTimer() {
+        stallTimer?.cancel()
+        stallTimer = nil
+    }
+
     private func finish(_ result: Result<Completed, Error>) {
         guard !finished else { return }
         finished = true
+        cancelStallTimer()
         try? handle?.close()
         handle = nil
         completion(result)

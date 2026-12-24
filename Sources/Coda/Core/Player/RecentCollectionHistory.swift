@@ -31,7 +31,7 @@ struct RecentCollectionItem: Identifiable, Codable, Hashable {
         switch kind {
         case .playlist: return String(localized: "歌单")
         case .album: return String(localized: "专辑")
-        case .likedSongs: return String(localized: "全部平台")
+        case .likedSongs: return String(localized: "本地喜欢")
         }
     }
 }
@@ -95,7 +95,7 @@ final class RecentCollectionHistory: ObservableObject {
         }
     }
 
-    /// Records playback from the aggregated 「我喜欢的音乐」 page.
+    /// Records playback from the local-only 「我喜欢的音乐」 page.
     func recordLikedSongs(trackCount: Int) {
         let item = RecentCollectionItem(
             kind: .likedSongs,
@@ -110,10 +110,10 @@ final class RecentCollectionHistory: ObservableObject {
         save()
     }
 
-    /// Keeps the aggregated liked songs track count fresh when the page finishes loading.
+    /// Keeps the local liked songs track count fresh, including falling to
+    /// zero when the last local favorite is removed.
     func updateLikedSongsCount(_ count: Int) {
-        guard count > 0,
-              let idx = items.firstIndex(where: { $0.kind == .likedSongs }),
+        guard let idx = items.firstIndex(where: { $0.kind == .likedSongs }),
               items[idx].trackCount != count else { return }
         items[idx].trackCount = count
         save()

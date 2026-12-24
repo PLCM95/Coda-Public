@@ -17,6 +17,9 @@ final class LocalFavoritesStore: ObservableObject {
     static let shared = LocalFavoritesStore()
 
     @Published private(set) var tracks: [Track] = []
+    /// Bumped on every tracks mutation, so views can memoize derived
+    /// arrays against an exact key instead of guessing from count/first/last.
+    private(set) var tracksVersion = 0
     /// The last save failure, for any surface that wants to show it inline;
     /// failures are also toasted as they happen. Nil after a clean save.
     @Published private(set) var persistenceError: String?
@@ -66,6 +69,7 @@ final class LocalFavoritesStore: ObservableObject {
             return false
         }
         tracks.insert(track, at: 0)
+        tracksVersion += 1
         persist()
         return true
     }
@@ -78,6 +82,7 @@ final class LocalFavoritesStore: ObservableObject {
         let updated = tracks.filter { $0.id != id }
         guard updated.count != tracks.count else { return }
         tracks = updated
+        tracksVersion += 1
         persist()
     }
 

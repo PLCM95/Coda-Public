@@ -73,9 +73,9 @@ struct LibraryAccountHeader: View {
     var activeProvider: MusicProvider? = nil
     /// Switches the global primary platform when the user picks an avatar.
     var onSelectProvider: ((MusicProvider) -> Void)? = nil
-    /// Opens the aggregated 「我喜欢的音乐」 page.
+    /// Opens the local-only 「我喜欢的音乐」 page; never disabled, as
+    /// local favorites need no account.
     var onLiked: (() -> Void)? = nil
-    var hasLiked: Bool = true
     /// Shortcuts that always stay inside the trailing `...` menu on iPad wide (e.g. 排行).
     var menuExtras: [LibraryShortcut] = []
     #endif
@@ -134,7 +134,7 @@ struct LibraryAccountHeader: View {
     private var iosSixShortcuts: [LibraryShortcut] {
         var items: [LibraryShortcut] = []
         if let onLiked {
-            items.append(LibraryShortcut(title: String(localized: "喜欢"), icon: "heart", isDisabled: !hasLiked, action: onLiked))
+            items.append(LibraryShortcut(title: String(localized: "喜欢"), icon: "heart", action: onLiked))
         }
         items.append(LibraryShortcut(title: String(localized: "历史"), icon: "clock", action: onRecents))
         items.append(LibraryShortcut(title: String(localized: "下载"), icon: "arrow.down", action: onDownloads))

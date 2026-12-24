@@ -692,13 +692,18 @@ final class PlayerService: ObservableObject {
     /// - Parameter context: the place these tracks came from. Supplying it
     ///   lists that place in the Dock menu's recently played section; callers
     ///   playing an ad-hoc selection (search results, a single track) omit it.
+    /// - Parameter announceStart: false only when the tap that asked for
+    ///   this start was already reported where it happened, because the
+    ///   tracks arrived later (a listening-mode scene finishing loading);
+    ///   reporting again here would buzz a second time, detached from
+    ///   any touch.
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
-              context: PlayContext? = nil) {
+              context: PlayContext? = nil, announceStart: Bool = true) {
         guard !tracks.isEmpty else { return }
         // Every manual start funnels through here: tapping a song in any
         // list, play-all and shuffle-play (via playShuffled). Automatic
         // advances never call this, so they stay silent.
-        Haptics.fire(.startPlayback)
+        if announceStart { Haptics.fire(.startPlayback) }
         RunLog.info(.playback, "播放列表 \(tracks.count) 首，从 \(PlaybackDiagnostics.name(track ?? tracks[0])) 开始")
         tracks.forEach { PlatformCatalogStore.shared.restore($0) }
         if let context { recordRecent(context) }
@@ -729,7 +734,12 @@ final class PlayerService: ObservableObject {
     }
 
     func playQishuiScene(_ scene: QishuiListeningScene) {
+        // Re-tapping the scene already loading does nothing, silently.
         guard pendingQishuiScene != scene else { return }
+        // The card tap is the manual start, so it is reported here, under
+        // the finger. The scene's tracks only arrive with the load, and
+        // that later `play` is told not to report again.
+        Haptics.fire(.startPlayback)
         pause()
         let outgoing = currentTrack
         let played = QishuiPlayedMedia(track: outgoing, position: progress)
@@ -797,7 +807,7 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show(String(localized: "此场景暂无推荐歌曲"))
                 return
             }
-            play(tracks: tracks, source: .qishuiFeed(state, playlistID: nil))
+            play(tracks: tracks, source: .qishuiFeed(state, playlistID: nil), announceStart: false)
         }
         qishuiLoader.onSceneFailure = { message in
             ToastCenter.shared.show(message)

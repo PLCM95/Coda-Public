@@ -77,37 +77,15 @@ final class CoverFlowPlayback: ObservableObject {
     }
 
     private func playLikedSongs() async throws {
-        // The liked page publishes whatever its platform filter shows: a
-        // single platform arrives with that playlist as its source, while
-        // every platform together has none. Only the latter is this card's
-        // queue; a filtered cache would play just that platform.
-        if let cached = PhoneFlowCenter.shared.songs[.likedSongs], cached.source == .none,
-           !cached.tracks.isEmpty {
-            PlayerService.shared.play(tracks: cached.tracks, source: .none)
-            RecentCollectionHistory.shared.recordLikedSongs(trackCount: cached.tracks.count)
+        // The liked page is 「Coda 本地喜欢」 only, so its card plays the
+        // local list directly; no platform account is fetched.
+        let tracks = LocalFavoritesStore.shared.tracks
+        guard !tracks.isEmpty else {
+            ToastCenter.shared.show(String(localized: "还没有本地喜欢"))
             return
         }
-        let mode = AggregateMode.shared
-        let ids = mode.providers.compactMap { mode.likedPlaylist(of: $0)?.id }
-        guard !ids.isEmpty else {
-            ToastCenter.shared.show(String(localized: "还没有喜欢的歌曲"))
-            return
-        }
-        var lists: [[Track]] = []
-        for id in ids {
-            try Task.checkCancellation()
-            let content = PlaylistContent(playlistID: id)
-            await content.load()
-            if !content.orderedTracks.isEmpty { lists.append(content.orderedTracks) }
-        }
-        try Task.checkCancellation()
-        let merged = LikedSongsView.merge(lists)
-        guard !merged.isEmpty else {
-            ToastCenter.shared.show(String(localized: "还没有喜欢的歌曲"))
-            return
-        }
-        PlayerService.shared.play(tracks: merged, source: .none)
-        RecentCollectionHistory.shared.recordLikedSongs(trackCount: merged.count)
+        PlayerService.shared.play(tracks: tracks, source: .none)
+        RecentCollectionHistory.shared.recordLikedSongs(trackCount: tracks.count)
     }
 }
 

@@ -101,10 +101,6 @@ struct PhoneFlowSongs: Equatable {
 final class PhoneFlowCenter: ObservableObject {
     static let shared = PhoneFlowCenter()
     @Published private(set) var songs: [Destination: PhoneFlowSongs] = [:]
-    #if os(iOS)
-    /// Platform filter shared between `LikedSongsView` and its Cover Flow overlay (`nil` = all platforms).
-    @Published var likedSongsProvider: MusicProvider?
-    #endif
     /// Where each row stopped.
     var focus: [CoverFlowOverlay.Page: String] = [:]
     private var order: [Destination] = []
@@ -374,8 +370,6 @@ struct CoverFlowOverlay: View {
             #if os(iOS)
             if displayed == .playlists && (mode.providers.count > 1 || !recentCollections.items.isEmpty || playlists.count > 1) {
                 playlistTopTrailingControl
-            } else if isLikedSongsPage && likedProviders.count > 1 {
-                likedSongsTopTrailingControl
             }
             #endif
         }
@@ -434,11 +428,6 @@ struct CoverFlowOverlay: View {
             #endif
         case .albums: return String(localized: "我的收藏")
         case .songs:
-            #if os(iOS)
-            if isLikedSongsPage(page), let provider = activeLikedProvider {
-                return String(localized: "我喜欢的音乐 · \(provider.name)")
-            }
-            #endif
             return songs(of: page)?.title ?? ""
         }
     }
@@ -447,70 +436,10 @@ struct CoverFlowOverlay: View {
     private var rowIdentity: String {
         switch displayed {
         case .playlists: return "\(displayed)|\(activePlaylistFilter.id)"
-        case .songs(.likedSongs), .songs(.sidebar(.likedSongs)):
-            return "\(displayed)|\(activeLikedProvider?.rawValue ?? "all")"
         default: return "\(displayed)"
         }
     }
 
-    private var isLikedSongsPage: Bool { isLikedSongsPage(displayed) }
-
-    private func isLikedSongsPage(_ page: Page) -> Bool {
-        switch page {
-        case .songs(.likedSongs), .songs(.sidebar(.likedSongs)): return true
-        default: return false
-        }
-    }
-
-    private var likedProviders: [MusicProvider] {
-        mode.providers.filter { mode.likedPlaylist(of: $0) != nil }
-    }
-
-    private var activeLikedProvider: MusicProvider? {
-        guard let selected = center.likedSongsProvider, likedProviders.contains(selected) else { return nil }
-        return selected
-    }
-
-    /// Top-right glass circle button on the Cover Flow liked-songs page:
-    /// lets the user filter liked songs by platform (or all platforms).
-    private var likedSongsTopTrailingControl: some View {
-        let side: CGFloat = FloatingGlassCircleButton.defaultDiameter
-        let active = activeLikedProvider
-        let selection = Binding<MusicProvider?>(
-            get: { active },
-            set: { center.likedSongsProvider = $0 }
-        )
-        return Menu {
-            Picker("筛选平台", selection: selection) {
-                Label("全部平台", systemImage: "heart.fill")
-                    .tag(MusicProvider?.none)
-                ForEach(likedProviders) { provider in
-                    PlatformMenuLabel(provider: provider)
-                        .tag(MusicProvider?.some(provider))
-                }
-            }
-            .pickerStyle(.inline)
-        } label: {
-            Group {
-                if let provider = active {
-                    PlatformMark(provider: provider, size: 20)
-                } else {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.primary)
-                }
-            }
-            .frame(width: side, height: side)
-            .libraryGlass(in: Circle(), interactive: true)
-        }
-        .tint(.primary)
-        .padding(.top, topInset)
-        .padding(.trailing, LandscapeChromeBar.sideInset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-        .opacity(hidesRow || isTurning ? 0 : 1)
-        .allowsHitTesting(!(hidesRow || isTurning))
-        .accessibilityLabel("筛选红心平台")
-    }
     private var activePlaylistFilter: PlaylistFilter {
         switch playlistFilter {
         case .all: return .all
@@ -1032,7 +961,7 @@ struct CoverFlowOverlay: View {
     }
 
     #if os(iOS)
-    /// Cards for the "继续播放" filter: includes playlists, albums, and aggregated liked songs.
+    /// Cards for the "继续播放" filter: includes playlists, albums, and local liked songs.
     private var recentCollectionFlowItems: [CoverFlowItem] {
         recentCollections.items.map { item in
             switch item.kind {
@@ -1056,7 +985,7 @@ struct CoverFlowOverlay: View {
                     target: .album([item.itemID], name: item.name)
                 )
             case .likedSongs:
-                let countText = item.trackCount.map { String(localized: "\($0) 首歌") } ?? String(localized: "全部平台")
+                let countText = item.trackCount.map { String(localized: "\($0) 首歌") } ?? String(localized: "本地喜欢")
                 return CoverFlowItem(
                     id: item.id,
                     cover: nil,

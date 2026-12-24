@@ -107,7 +107,6 @@ struct LibraryView: View {
             activeProvider: account.provider,
             onSelectProvider: LibraryAccountEntry.switchPrimaryProvider,
             onLiked: { openPhoneShortcut(.likedSongs, requiresLogin: false) },
-            hasLiked: !aggregate.providers.isEmpty,
             menuExtras: profileMenuExtras
         )
         #else

@@ -1242,7 +1242,6 @@ struct SidebarDestinationView: View {
     var searchFocusRequested: Binding<Bool> = .constant(false)
     var onPlaylistDeleted: (() -> Void)? = nil
     @EnvironmentObject private var account: AccountStore
-    @Environment(\.openLogin) private var openLogin
 
     @ViewBuilder
     var body: some View {
@@ -1263,11 +1262,8 @@ struct SidebarDestinationView: View {
         case .search:
             SearchView(query: "", focusRequested: searchFocusRequested).id(account.sessionRevision)
         case .likedSongs:
-            if account.likedSongsPlaylist != nil || !AggregateMode.shared.providers.isEmpty {
-                LikedSongsView()
-            } else {
-                loginPrompt
-            }
+            // Local favorites only: no account, no login prompt.
+            LikedSongsView()
         case .daily:
             DailySongsView()
         case .recents:
@@ -1282,19 +1278,6 @@ struct SidebarDestinationView: View {
         }
     }
 
-    private var loginPrompt: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "heart.circle")
-                .font(.system(size: 48))
-                .foregroundStyle(.tertiary)
-            Text("登录后查看你喜欢的音乐")
-                .font(.headline)
-            Button("登录") { openLogin() }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
 }
 
 #if DEBUG

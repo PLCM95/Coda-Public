@@ -418,7 +418,7 @@ struct PlatformPlaylistsView: View {
     #endif
 }
 
-/// Renders a recent collection item: aggregated 「我喜欢的音乐」 uses a red gradient
+/// Renders a recent collection item: local 「我喜欢的音乐」 uses a red gradient
 /// card with a top-left heart + song count badge (only outside, never inside LikedSongsView).
 @ViewBuilder
 private func recentCollectionCard(_ item: RecentCollectionItem, size: CGFloat, cornerRadius: CGFloat) -> some View {
@@ -443,7 +443,7 @@ private func recentCollectionCard(_ item: RecentCollectionItem, size: CGFloat, c
     }
 }
 
-/// Red-gradient cover card for the aggregated 「我喜欢的音乐」 entry inside 「继续播放」.
+/// Red-gradient cover card for the local 「我喜欢的音乐」 entry inside 「继续播放」.
 private struct AggregatedLikedCard: View {
     let title: String
     var subtitle: String? = nil

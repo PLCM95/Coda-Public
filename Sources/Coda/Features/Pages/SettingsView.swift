@@ -225,6 +225,25 @@ private struct GeneralSettingsPage: View {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
                 }
                 toggle("振动反馈", detail: "播放、切歌、收藏等操作时振动", isOn: $settings.hapticFeedbackEnabled)
+                HStack {
+                    Text("振动强度")
+                        .foregroundStyle(settings.hapticFeedbackEnabled ? .primary : .secondary)
+                    Spacer()
+                    Picker("振动强度", selection: $settings.hapticIntensity) {
+                        ForEach(HapticIntensity.allCases) { intensity in
+                            Text(intensity.displayName).tag(intensity)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 180)
+                }
+                // Greyed out rather than hidden while the switch is off:
+                // the row keeps its place, and turning feedback back on
+                // finds the chosen strength still there.
+                .disabled(!settings.hapticFeedbackEnabled)
+                .onChange(of: settings.hapticIntensity) { _ in Haptics.previewIntensity() }
+                .accessibilityIdentifier("hapticIntensity")
             }
             Section {
                 toggle("锁屏歌词", detail: "锁屏与控制中心显示当前歌词，副标题显示歌名与歌手", isOn: $settings.lockScreenLyrics)

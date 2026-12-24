@@ -702,7 +702,13 @@ struct TrackRow: View {
         }
         // Local favorites need no account, so this shows even where the
         // platform offers no favorite or playlist route at all.
+        // On the local liked page (onUnlike set) the removal item below
+        // already covers this on iOS; macOS has no such item, so keep it.
+        #if os(iOS)
+        if onUnlike == nil { LocalFavoriteMenuItem(track: track) }
+        #else
         LocalFavoriteMenuItem(track: track)
+        #endif
         if let onDeleteFromCloud {
             Button(role: .destructive) {
                 onDeleteFromCloud(track)
@@ -711,16 +717,13 @@ struct TrackRow: View {
             }
         }
         #if os(iOS)
-        // A locally-only favorite still gets the liked list's removal item,
-        // labelled for what it actually removes.
-        let isLocalOnly = LocalFavoritesStore.shared.contains(track.id) && !account.isLiked(track.id)
-        if let onUnlike, trackProvider.supportsFavoriteChanges || isLocalOnly {
+        // Only the local liked page passes onUnlike, and removing there
+        // removes just the local favorite — never a platform red-heart.
+        if let onUnlike {
             Button(role: .destructive) {
                 onUnlike(track)
             } label: {
-                Label(isLocalOnly ? String(localized: "移除本地喜欢")
-                                  : String(localized: "移除\(trackProvider.name)喜欢"),
-                      systemImage: "heart.slash")
+                Label(String(localized: "移除本地喜欢"), systemImage: "heart.slash")
             }
         }
         #endif

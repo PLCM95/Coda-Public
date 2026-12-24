@@ -496,7 +496,15 @@ public struct IOSMainWindow: View {
         // Native portrait tab taps switch directly without offscreen CATransition capture;
         // changes made from code (the landscape bar, Cover Flow) are mirrored back.
         .onChange(of: nativeTab) { tab in
-            if tab != selectedTab { selectPortraitTab(tab) }
+            // Only a tap in the native bar lands here with the tabs out of
+            // step: a switch made in code (landscape bar, Cover Flow)
+            // moves `selectedTab` first and is mirrored below with the
+            // two already equal, so it is not reported twice. Re-tapping
+            // the current tab changes nothing and stays silent.
+            if tab != selectedTab {
+                Haptics.fire(.tabSwitch)
+                selectPortraitTab(tab)
+            }
         }
         .onChange(of: selectedTab) { tab in
             if nativeTab != tab { nativeTab = tab }

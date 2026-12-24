@@ -39,6 +39,8 @@ struct SidebarView: View {
 
             if !aggregateMode.hasLibrary {
                 SidebarSection {
+                    // Local favorites need no account, so this row is always here.
+                    row(.likedSongs, title: "我喜欢的音乐", icon: "heart.fill")
                     row(.downloaded, title: "我的下载", icon: NavigationSymbol.downloads)
                     row(.recents, title: "最近播放", icon: "clock.fill")
                     if aggregateMode.hasCloud {
@@ -50,10 +52,8 @@ struct SidebarView: View {
             }
             if aggregateMode.hasLibrary {
                 SidebarSection {
-                    // Every platform's liked songs together; each list stays in its platform below.
-                    if aggregateMode.providers.contains(where: { $0.descriptor.likedSongsAlwaysAvailable || aggregateMode.likedPlaylist(of: $0) != nil }) {
-                        row(.likedSongs, title: "我喜欢的音乐", icon: "heart.fill")
-                    }
+                    // 「Coda 本地喜欢」 only; each platform's own list stays in its playlists below.
+                    row(.likedSongs, title: "我喜欢的音乐", icon: "heart.fill")
                     row(.recents, title: "最近播放", icon: "clock.fill")
                     if aggregateMode.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }) {
                         row(.collections, title: "我的收藏", icon: "star.fill")
@@ -602,7 +602,6 @@ struct AccountDetailsView: View {
             activeProvider: account.provider,
             onSelectProvider: LibraryAccountEntry.switchPrimaryProvider,
             onLiked: { openDestination(.likedSongs) },
-            hasLiked: aggregate.providers.contains(where: { $0.descriptor.likedSongsAlwaysAvailable || aggregate.likedPlaylist(of: $0) != nil }),
             menuExtras: iosLibraryMenuExtras
         )
         #else

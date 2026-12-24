@@ -112,6 +112,10 @@ struct GlassTabBar: View {
                         if selection == item.tab {
                             onReselect(item.tab)
                         } else {
+                            // A real tap that switches; re-taps above and
+                            // programmatic selection changes stay silent,
+                            // as does dragging the pill across tabs.
+                            Haptics.fire(.tabSwitch)
                             selection = item.tab
                         }
                     } label: {
@@ -1668,6 +1672,14 @@ struct LandscapeChromeBar: View {
     }
 
     private func choose(_ item: LandscapeShortcut) {
+        // The leading capsule is the same four tabs as the portrait bar,
+        // so a tap that moves the selection buzzes like one there. The
+        // trailing library shortcuts are not tabs and stay silent, as
+        // does re-tapping the shown item (it only pops to its root).
+        // This is the one entry every landscape tap passes through —
+        // ordinary pages and Cover Flow alike — so it cannot double up
+        // with the portrait bar's own report when the change mirrors back.
+        if case .tab = item, item != shown { Haptics.fire(.tabSwitch) }
         chosen = item
         // A turn later, so the pill's first frames are committed before the page work.
         DispatchQueue.main.async { onSelect(item) }

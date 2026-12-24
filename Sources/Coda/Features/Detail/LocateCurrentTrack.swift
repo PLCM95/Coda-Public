@@ -189,15 +189,18 @@ struct LocateCurrentTrackButton: View {
                                 .controlSize(.small)
                         } else {
                             Image(systemName: "scope")
-                                .font(.system(size: 22, weight: .semibold))
+                                .font(.system(size: 19, weight: .semibold))
                                 .foregroundStyle(Theme.accent)
                         }
                     }
                     // Same diameter as the native tab bar's library
                     // circle below it, so the two stack as one column;
                     // call sites pad the trailing edge to that circle's
-                    // centre line.
-                    .frame(width: 56, height: 56)
+                    // centre line. 48pt is inferred from the diameter
+                    // ratio in a device screenshot (the old 56pt button
+                    // measured about 56:48 against the library circle),
+                    // not a published system size — confirm on device.
+                    .frame(width: 48, height: 48)
                     .compatGlass(interactive: true, in: Circle())
                     .contentShape(Circle())
                 }
@@ -205,10 +208,11 @@ struct LocateCurrentTrackButton: View {
                 .accessibilityLabel(isPending ? "正在等待当前歌曲载入，点按取消定位" : "定位到当前播放歌曲")
                 .accessibilityIdentifier("locateCurrentTrack")
                 .padding(.bottom, chromeClearance)
-                // Call sites pad to the page edge (24pt); the extra 2pt
+                // Call sites pad to the page edge (24pt); the extra 6pt
                 // puts this circle's centre on the native tab library
-                // circle's centre line below it.
-                .padding(.trailing, 2)
+                // circle's centre line below it (24 + 6 + 24 = 54pt from
+                // the edge, as with the old 56pt button at 24 + 2 + 28).
+                .padding(.trailing, 6)
                 .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
             }
         }
