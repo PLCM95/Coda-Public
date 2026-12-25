@@ -98,9 +98,9 @@ final class YadaFlowPusher {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     let line = Self.lyricLineText(activeIndex: activeIndex, lyrics: lyrics)
-                    guard line != currentLyricLine else { return }
-                    currentLyricLine = line
-                    sendState()
+                    guard line != self.currentLyricLine else { return }
+                    self.currentLyricLine = line
+                    self.sendState()
                 }
             }
             .store(in: &cancellables)
@@ -121,14 +121,14 @@ final class YadaFlowPusher {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if on {
-                        if let track = player.currentTrack { fetchCover(for: track) }
-                        sendState()
-                        startHeartbeat()
+                        if let track = self.player.currentTrack { self.fetchCover(for: track) }
+                        self.sendState()
+                        self.startHeartbeat()
                     } else {
-                        sendBye()
-                        stopHeartbeat()
-                        coverTask?.cancel()
-                        closeSocket()
+                        self.sendBye()
+                        self.stopHeartbeat()
+                        self.coverTask?.cancel()
+                        self.closeSocket()
                     }
                 }
             }
