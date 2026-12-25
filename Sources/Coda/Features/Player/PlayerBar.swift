@@ -233,31 +233,13 @@ struct AdaptiveCapsulePlayerBar: View {
         return artist.isEmpty ? (album.isEmpty ? "Coda" : album) : artist
     }
 
-    @ViewBuilder
     private func inlineFavoriteStar(for track: Track) -> some View {
-        let liked = account.isLiked(track.id)
-        let provider = account.provider(for: track)
-        let canCollect = provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
-        if canCollect {
-            Button {
-                Haptics.fire(.favorite)
-                #if os(macOS)
-                AddToPlaylistPresenter.shared.track = track
-                #else
-                favoriteSheetTrack = track
-                #endif
-            } label: {
-                Image(systemName: liked ? "star.fill" : "star")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(liked ? Color(red: 0.96, green: 0.75, blue: 0.14) : Color.secondary.opacity(0.6))
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("收藏")
-            .accessibilityValue(liked ? "已收藏到「我喜欢」" : "")
+        InlineFavoriteStar(track: track) {
+            Haptics.fire(.favorite)
             #if os(macOS)
-            .help(String(localized: "收藏"))
+            AddToPlaylistPresenter.shared.track = track
+            #else
+            favoriteSheetTrack = track
             #endif
         }
     }
@@ -766,6 +748,35 @@ struct PlayerFavoriteButton: View {
     }
 }
 
+/// Small star beside the title in the wide capsule bar. Observes the
+/// local favorites store itself so the bar around it never rebuilds
+/// when a local favorite changes. Always tappable: a platform that
+/// cannot take favorites only loses its own row in the collect panel,
+/// local favorites never depend on platform support.
+private struct InlineFavoriteStar: View {
+    let track: Track
+    let action: () -> Void
+    @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
+
+    var body: some View {
+        let liked = account.isLiked(track.id) || localFavorites.contains(track.id)
+        Button(action: action) {
+            Image(systemName: liked ? "star.fill" : "star")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(liked ? Color(red: 0.96, green: 0.75, blue: 0.14) : Color.secondary.opacity(0.6))
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("收藏")
+        .accessibilityValue(liked ? "已收藏" : "")
+        #if os(macOS)
+        .help(String(localized: "收藏"))
+        #endif
+    }
+}
+
 private struct PlayerFavoriteButtonBody: View {
     let track: Track?
     let size: CGFloat
@@ -776,19 +787,17 @@ private struct PlayerFavoriteButtonBody: View {
     let circleBackgroundDiameter: CGFloat?
     let onOpen: (() -> Void)?
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
     @State private var feedbackTrigger = 0
     #if os(iOS)
     @State private var sheetTrack: Track?
     #endif
 
-    private var canCollect: Bool {
-        guard let track else { return false }
-        let provider = account.provider(for: track)
-        return provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
-    }
-
     var body: some View {
-        let liked = track.map { account.isLiked($0.id) } ?? false
+        // Lit for either kind of favorite: the platform account's
+        // red heart or 「Coda 本地喜欢」. Reading only the account
+        // left locally favorited songs looking uncollected here.
+        let liked = track.map { account.isLiked($0.id) || localFavorites.contains($0.id) } ?? false
         Button {
             guard let track else { return }
             Haptics.fire(.favorite)
@@ -815,14 +824,17 @@ private struct PlayerFavoriteButtonBody: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
-        .disabled(!canCollect)
+        // Never disabled for platform support: local favorites work
+        // for every song, and the collect panel already hides the
+        // rows a platform cannot take.
+        .disabled(track == nil)
         .onChange(of: liked) { if $0 { feedbackTrigger += 1 } }
         #if os(iOS)
         .sheet(item: $sheetTrack) { AddToPlaylistSheet(track: $0) }
         #endif
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityLabel("收藏")
-        .accessibilityValue(liked ? "已收藏到「我喜欢」" : "")
+        .accessibilityValue(liked ? "已收藏" : "")
         .help(String(localized: "收藏"))
     }
 }

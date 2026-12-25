@@ -832,12 +832,18 @@ private struct LocalFavoriteMenuItem: View {
 
 /// Observes `AccountStore` only for rows that actually display the favorite icon,
 /// so shelves with `showsLikeButton == false` never rebuild on library refreshes.
+/// The local favorites store is observed here too, in this leaf view, for
+/// the same reason: a local toggle rebuilds only the icons, never rows.
 private struct TrackRowFavoriteIcon: View {
     let track: Track
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
 
     var body: some View {
-        if account.provider(for: track).supportsFavoriteChanges, account.isLiked(track.id) {
+        // Same rule as the player star: account red heart or local
+        // favorite, either one lights it.
+        if (account.provider(for: track).supportsFavoriteChanges && account.isLiked(track.id))
+            || localFavorites.contains(track.id) {
             PlayerFavoriteIcon(liked: true, size: 16, tint: Theme.accent)
                 .frame(width: 20, height: 20)
                 .allowsHitTesting(false)

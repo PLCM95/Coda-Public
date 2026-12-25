@@ -561,6 +561,9 @@ final class PlayerService: ObservableObject {
             }
 
         NowPlayingManager.shared.attach(to: self)
+        #if os(iOS)
+        YadaFlowPusher.shared.attach(to: self)
+        #endif
         networkObservation = DownloadManager.shared.$network.removeDuplicates().sink { [weak self] network in
             self?.networkState = network
         }

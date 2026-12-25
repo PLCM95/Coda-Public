@@ -259,6 +259,11 @@ private struct GeneralSettingsPage: View {
             } header: {
                 Text("歌词")
             }
+            Section {
+                toggle("YadaFlow 音乐卡片", detail: "把当前歌曲、封面与歌词推送到 YadaFlow 骑行表盘的音乐卡片", isOn: $settings.yadaFlowPushEnabled)
+            } header: {
+                Text("车载仪表")
+            }
             if UIDevice.current.userInterfaceIdiom == .phone {
                 Section {
                     toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)

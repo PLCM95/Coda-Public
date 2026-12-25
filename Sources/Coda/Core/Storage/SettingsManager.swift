@@ -276,6 +276,7 @@ final class SettingsManager: ObservableObject {
         static let lyricsAutoFullscreen = "settings.lyricsAutoFullscreen"
         static let hapticFeedback = "settings.hapticFeedback"
         static let hapticIntensity = "settings.hapticIntensity"
+        static let yadaFlowPush = "settings.yadaFlowPush"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let wideCoverFlowEnabled = "settings.wideCoverFlowEnabled"
@@ -566,6 +567,13 @@ final class SettingsManager: ObservableObject {
     @Published var hapticIntensity: HapticIntensity {
         didSet { RunLog.setting("振动强度", oldValue, hapticIntensity); UserDefaults.standard.set(hapticIntensity.rawValue, forKey: Keys.hapticIntensity) }
     }
+
+    /// Push now-playing state to YadaFlow's dashboard music card over
+    /// loopback UDP (see `YadaFlowPusher`). On unless turned off;
+    /// off means nothing is sent at all.
+    @Published var yadaFlowPushEnabled: Bool {
+        didSet { RunLog.setting("YadaFlow 音乐卡片推送", oldValue, yadaFlowPushEnabled); UserDefaults.standard.set(yadaFlowPushEnabled, forKey: Keys.yadaFlowPush) }
+    }
     #endif
 
     /// Lock the desktop-lyrics capsule to the horizontal centre of the screen
@@ -657,6 +665,7 @@ final class SettingsManager: ObservableObject {
         lyricsAutoFullscreen = defaults.bool(forKey: Keys.lyricsAutoFullscreen)
         hapticFeedbackEnabled = defaults.object(forKey: Keys.hapticFeedback) as? Bool ?? true
         hapticIntensity = defaults.string(forKey: Keys.hapticIntensity).flatMap(HapticIntensity.init) ?? .standard
+        yadaFlowPushEnabled = defaults.object(forKey: Keys.yadaFlowPush) as? Bool ?? true
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true

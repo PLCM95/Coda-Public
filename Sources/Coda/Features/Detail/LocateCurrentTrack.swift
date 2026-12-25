@@ -140,6 +140,17 @@ struct LocateCurrentTrackButton: View {
     @State private var pendingTrackID: Int?
     @State private var pendingTimeoutTask: Task<Void, Never>?
     @State private var scrollGeneration = 0
+    /// Track whose button is briefly held back after it becomes current
+    /// (or the page appears) while its row is among the displayed rows.
+    /// The anchor's visibility callback lands a layout pass after the
+    /// track change, and until it does "not yet known on screen" reads
+    /// as "off screen", flashing the button for one animated frame
+    /// when the user plays a song that is already on screen. Holding
+    /// ~350ms lets the callback arrive; a row that is genuinely off
+    /// screen is unmaterialized and never calls back, so the button
+    /// simply appears that much later.
+    @State private var graceTrackID: Int?
+    @State private var graceTask: Task<Void, Never>?
 
     private enum Availability {
         case hidden
@@ -174,9 +185,26 @@ struct LocateCurrentTrackButton: View {
 
     private var showsButton: Bool {
         guard availability != .hidden, let currentTrackID else { return false }
+        // Grace after a track change (see `graceTrackID`): only a row
+        // among the displayed rows can call back, so filtered-out and
+        // not-loaded tracks show immediately as before.
+        if availability == .ready, graceTrackID == currentTrackID { return false }
         // Already on screen: nothing to locate. A pending locate whose row
         // the user scrolled to manually is resolved (cancelled) instead.
         return state.visibleTrackID != currentTrackID
+    }
+
+    private func beginGrace() {
+        graceTask?.cancel()
+        graceTrackID = nil
+        guard let currentTrackID, availability == .ready,
+              state.visibleTrackID != currentTrackID else { return }
+        graceTrackID = currentTrackID
+        graceTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, graceTrackID == currentTrackID else { return }
+            graceTrackID = nil
+        }
     }
 
     var body: some View {
@@ -218,11 +246,13 @@ struct LocateCurrentTrackButton: View {
         }
         .animation(.easeInOut(duration: 0.25), value: showsButton)
         .animation(.easeInOut(duration: 0.25), value: isPending)
+        .onAppear { beginGrace() }
         .onChange(of: currentTrackID) { newTrackID in
             // A locate intent belongs to the song it was armed for.
             cancelPending()
             scrollGeneration += 1
             state.clearStaleVisible(currentTrackID: newTrackID)
+            beginGrace()
         }
         .onChange(of: displayedTracks.map(\.id)) { _ in resolvePending() }
         .onChange(of: loadedTracks.count) { _ in resolvePending() }
