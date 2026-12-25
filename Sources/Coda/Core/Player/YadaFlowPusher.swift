@@ -121,7 +121,7 @@ final class YadaFlowPusher {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if on {
-                        if let track = self.player.currentTrack { self.fetchCover(for: track) }
+                        if let track = self.player?.currentTrack { self.fetchCover(for: track) }
                         self.sendState()
                         self.startHeartbeat()
                     } else {
