@@ -51,6 +51,7 @@ final class YadaFlowPusher {
     private var coverLongestSide: CGFloat = 0
     private var coverSendsRemaining = 0
     private var lastCoverSentUptime: TimeInterval = 0
+    private var lastCoverFetchUptime: TimeInterval = 0
 
     private var lastProgressSample: (value: TimeInterval, uptime: TimeInterval, trackID: Int, rate: Double)?
     private var lastSeekSendUptime: TimeInterval = 0
@@ -204,6 +205,7 @@ final class YadaFlowPusher {
         // attach/开关路径不经 trackChanged，coverTrackID 可能是旧值，
         // setCover 的 guard 会把封面丢掉。先对齐当前曲目。
         coverTrackID = track.id
+        lastCoverFetchUptime = ProcessInfo.processInfo.systemUptime
         // 仪表热点无网：先同步取内存缓存里播放页/锁屏已加载的封面
         // （各尺寸都探，命中即发），没有才走 ImageCache 磁盘/网络。
         for size in [1024, 512, 384, 256, 128] {
@@ -232,7 +234,7 @@ final class YadaFlowPusher {
     private func setCover(_ image: UIImage, for trackID: Int) {
         guard coverTrackID == trackID, player?.currentTrack?.id == trackID else { return }
         let longest = max(image.size.width, image.size.height) * image.scale
-        guard longest > coverLongestSide else { return }
+        guard longest > coverLongestSide || coverBase64 == nil else { return }
         let target = min(128, longest)
         guard target > 0 else { return }
         let scale = target / longest
@@ -279,11 +281,20 @@ final class YadaFlowPusher {
             "playing": player.isPlaying,
         ]
         packet["lyric"] = currentLyricLine ?? NSNull()
-        if let coverBase64, coverTrackID == track.id,
-           coverSendsRemaining > 0 || now - lastCoverSentUptime > 10 {
+        // Every packet carries the current cover: ~9KB at 2s cadence
+        // is cheap on loopback, and a receiver that started mid-song
+        // or missed the first sends still gets artwork. The old
+        // first-3-then-10s gate lost covers when the async fetch
+        // landed after a track change had already consumed the sends.
+        if let coverBase64, coverTrackID == track.id {
             packet["cover"] = coverBase64
-            if coverSendsRemaining > 0 { coverSendsRemaining -= 1 }
             lastCoverSentUptime = now
+        } else if coverTrackID == track.id, now - lastCoverFetchUptime > 5 {
+            // Cover still missing (hotspot fetch timed out / cache
+            // miss at track change): retry throttled, the memory
+            // cache may have filled since (playback page loaded it).
+            lastCoverFetchUptime = now
+            fetchCover(for: track)
         }
         send(packet)
     }
