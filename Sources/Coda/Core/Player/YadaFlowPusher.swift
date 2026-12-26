@@ -201,6 +201,18 @@ final class YadaFlowPusher {
 
     private func fetchCover(for track: Track) {
         coverTask?.cancel()
+        // attach/开关路径不经 trackChanged，coverTrackID 可能是旧值，
+        // setCover 的 guard 会把封面丢掉。先对齐当前曲目。
+        coverTrackID = track.id
+        // 仪表热点无网：先同步取内存缓存里播放页/锁屏已加载的封面
+        // （各尺寸都探，命中即发），没有才走 ImageCache 磁盘/网络。
+        for size in [1024, 512, 384, 256, 128] {
+            if let candidate = track.album.picUrl?.resizedImageURL(size),
+               let cached = ImageCache.shared.cachedImage(for: candidate) {
+                setCover(cached, for: track.id)
+                break
+            }
+        }
         guard let url = track.album.picUrl?.resizedImageURL(256) else { return }
         let trackID = track.id
         coverTask = Task { [weak self] in

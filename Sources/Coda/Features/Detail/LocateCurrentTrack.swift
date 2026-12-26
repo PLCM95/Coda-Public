@@ -140,17 +140,17 @@ struct LocateCurrentTrackButton: View {
     @State private var pendingTrackID: Int?
     @State private var pendingTimeoutTask: Task<Void, Never>?
     @State private var scrollGeneration = 0
-    /// Track whose button is briefly held back after it becomes current
-    /// (or the page appears) while its row is among the displayed rows.
-    /// The anchor's visibility callback lands a layout pass after the
-    /// track change, and until it does "not yet known on screen" reads
-    /// as "off screen", flashing the button for one animated frame
-    /// when the user plays a song that is already on screen. Holding
-    /// ~350ms lets the callback arrive; a row that is genuinely off
-    /// screen is unmaterialized and never calls back, so the button
-    /// simply appears that much later.
-    @State private var graceTrackID: Int?
-    @State private var graceTask: Task<Void, Never>?
+    /// Track whose post-change grace period has provably expired. The
+    /// button is suppressed by default for a `.ready` row and only
+    /// shows once this equals the current track: the anchor's
+    /// visibility callback lands a layout pass after the track change,
+    /// and until it does "not yet known on screen" reads as "off
+    /// screen". Setting the hold after the fact (onAppear/onChange)
+    /// still flashed, because SwiftUI could recompute the body with
+    /// the old state first; inverting the default removes that frame.
+    /// A row genuinely off screen never calls back, so the button
+    /// simply appears ~350ms later.
+    @State private var graceExpiredTrackID: Int?
 
     private enum Availability {
         case hidden
@@ -185,26 +185,22 @@ struct LocateCurrentTrackButton: View {
 
     private var showsButton: Bool {
         guard availability != .hidden, let currentTrackID else { return false }
-        // Grace after a track change (see `graceTrackID`): only a row
-        // among the displayed rows can call back, so filtered-out and
-        // not-loaded tracks show immediately as before.
-        if availability == .ready, graceTrackID == currentTrackID { return false }
+        // Default-suppressed grace (see `graceExpiredTrackID`): only a
+        // row among the displayed rows can call back, so filtered-out
+        // and not-loaded tracks show immediately as before.
+        if availability == .ready, graceExpiredTrackID != currentTrackID { return false }
         // Already on screen: nothing to locate. A pending locate whose row
         // the user scrolled to manually is resolved (cancelled) instead.
         return state.visibleTrackID != currentTrackID
     }
 
-    private func beginGrace() {
-        graceTask?.cancel()
-        graceTrackID = nil
-        guard let currentTrackID, availability == .ready,
-              state.visibleTrackID != currentTrackID else { return }
-        graceTrackID = currentTrackID
-        graceTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled, graceTrackID == currentTrackID else { return }
-            graceTrackID = nil
-        }
+    /// Key for the grace timer: restarting it whenever the current
+    /// track changes or the row becomes `.ready` (list finished
+    /// loading) keeps the suppression window anchored to the moment
+    /// the visibility callback could first arrive.
+    private struct GraceKey: Equatable {
+        let trackID: Int?
+        let isReady: Bool
     }
 
     var body: some View {
@@ -246,13 +242,18 @@ struct LocateCurrentTrackButton: View {
         }
         .animation(.easeInOut(duration: 0.25), value: showsButton)
         .animation(.easeInOut(duration: 0.25), value: isPending)
-        .onAppear { beginGrace() }
+        .task(id: GraceKey(trackID: currentTrackID, isReady: availability == .ready)) {
+            guard let currentTrackID, availability == .ready else { return }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            graceExpiredTrackID = currentTrackID
+        }
+        .onDisappear { graceExpiredTrackID = nil }
         .onChange(of: currentTrackID) { newTrackID in
             // A locate intent belongs to the song it was armed for.
             cancelPending()
             scrollGeneration += 1
             state.clearStaleVisible(currentTrackID: newTrackID)
-            beginGrace()
         }
         .onChange(of: displayedTracks.map(\.id)) { _ in resolvePending() }
         .onChange(of: loadedTracks.count) { _ in resolvePending() }
