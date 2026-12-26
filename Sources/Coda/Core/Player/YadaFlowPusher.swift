@@ -18,7 +18,7 @@ import UIKit
 ///   ts (systemUptime at send; the same clock on both sides, so the
 ///   receiver anchors progress as elapsed + (now - ts) * rate),
 ///   playing, lyric (current line or null),
-///   cover (base64 JPEG, 128px) — only on the first sends after a
+///   cover (base64 JPEG, 64px) — only on the first sends after a
 ///   track change and then every ~10s, so a receiver that started
 ///   mid-song still gets artwork without every heartbeat carrying it.
 ///   The cover travels as bytes, never a URL: riding, the phone sits
@@ -235,7 +235,7 @@ final class YadaFlowPusher {
         guard coverTrackID == trackID, player?.currentTrack?.id == trackID else { return }
         let longest = max(image.size.width, image.size.height) * image.scale
         guard longest > coverLongestSide || coverBase64 == nil else { return }
-        let target = min(128, longest)
+        let target = min(64, longest)
         guard target > 0 else { return }
         let scale = target / longest
         let size = CGSize(width: image.size.width * image.scale * scale,
