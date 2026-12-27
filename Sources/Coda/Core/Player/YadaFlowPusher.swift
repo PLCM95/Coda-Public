@@ -64,11 +64,15 @@ final class YadaFlowPusher {
         self.player = player
         cancellables.removeAll()
 
+        // @Published notifies in willSet: reading player.currentTrack
+        // inside the sink still yields the OLD track, so cover fetch
+        // targeted the previous song and setCover's guard then dropped
+        // it — manual/auto skip both lost artwork. Carry the track
+        // value from the publisher itself.
         player.$currentTrack
-            .map { $0?.id }
-            .removeDuplicates()
-            .sink { [weak self] trackID in
-                MainActor.assumeIsolated { self?.trackChanged(to: trackID) }
+            .removeDuplicates { $0?.id == $1?.id }
+            .sink { [weak self] track in
+                MainActor.assumeIsolated { self?.trackChanged(to: track) }
             }
             .store(in: &cancellables)
 
@@ -149,18 +153,27 @@ final class YadaFlowPusher {
 
     // MARK: - Events
 
-    private func trackChanged(to trackID: Int?) {
+    private func trackChanged(to track: Track?) {
         currentLyricLine = nil
         coverTask?.cancel()
-        coverTrackID = trackID
+        coverTrackID = track?.id
         coverBase64 = nil
         coverLongestSide = 0
         coverSendsRemaining = 0
         lastProgressSample = nil
         guard enabled else { return }
-        if let track = player?.currentTrack {
+        if let track {
             fetchCover(for: track)
-            sendState()
+            // sendState reads player.currentTrack, still the old track
+            // during willSet; the cover send + heartbeat heal it, and
+            // fetchCover's sync cache hit already sends the new cover
+            // only if currentTrack matches — defer one runloop so the
+            // new track is installed before sending.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.player?.currentTrack?.id == track.id else { return }
+                if self.coverBase64 == nil { self.fetchCover(for: track) }
+                self.sendState()
+            }
             startHeartbeat()
         } else {
             // Queue cleared: fall back now, not at the timeout.
@@ -232,7 +245,7 @@ final class YadaFlowPusher {
     }
 
     private func setCover(_ image: UIImage, for trackID: Int) {
-        guard coverTrackID == trackID, player?.currentTrack?.id == trackID else { return }
+        guard coverTrackID == trackID else { return }
         let longest = max(image.size.width, image.size.height) * image.scale
         guard longest > coverLongestSide || coverBase64 == nil else { return }
         let target = min(64, longest)
@@ -289,7 +302,7 @@ final class YadaFlowPusher {
         if let coverBase64, coverTrackID == track.id {
             packet["cover"] = coverBase64
             lastCoverSentUptime = now
-        } else if coverTrackID == track.id, now - lastCoverFetchUptime > 5 {
+        } else if now - lastCoverFetchUptime > 5 {
             // Cover still missing (hotspot fetch timed out / cache
             // miss at track change): retry throttled, the memory
             // cache may have filled since (playback page loaded it).
