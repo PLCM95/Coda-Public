@@ -54,7 +54,7 @@ struct LibraryShortcut: Identifiable {
 
 /// Every signed-in platform at the top of the library at once.
 /// On iOS compact/narrow widths, a large card with the current platform's avatar,
-/// username and a segmented platform switch, then 4 icon shortcuts; on iPad wide, keeps the left-aligned layout with
+/// username and a segmented platform switch, then 6 icon shortcuts; on iPad wide, keeps the left-aligned layout with
 /// fanned clickable avatars and adaptive capsule shortcuts. macOS is unchanged.
 struct LibraryAccountHeader: View {
     typealias Entry = LibraryAccountEntry
@@ -123,8 +123,17 @@ struct LibraryAccountHeader: View {
         return list.first
     }
 
+    /// Segment order is derived from the same optimistic/real active entry:
+    /// current platform always first immediately on tap, the rest keep their
+    /// stable displayed order. (Upstream pinToTop reorders `entries` only
+    /// after switching settles, which made the top slot appear inconsistently.)
+    private var segmentedEntries: [Entry] {
+        guard let active = activeEntry else { return displayedEntries }
+        return [active] + displayedEntries.filter { $0.provider != active.provider }
+    }
+
     /// iOS shortcuts in order: 喜欢 · 历史 · 下载 · 收藏 · 云盘 · 报告.
-    /// Compact shows the first three plus 更多 (the rest); wide shows all.
+    /// Compact shows 喜欢·历史·下载·收藏·云盘·更多 (报告/排行 in 更多); wide shows all.
     private var iosSixShortcuts: [LibraryShortcut] {
         var items: [LibraryShortcut] = []
         if let onLiked {
@@ -212,7 +221,7 @@ struct LibraryAccountHeader: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// Large card: current avatar left, username + 当前音源 tag, platform name
+    /// Large card: current avatar left, username, platform name
     /// only underneath, segmented platform switch below.
     private var accountCard: some View {
         VStack(spacing: 16) {
@@ -221,17 +230,9 @@ struct LibraryAccountHeader: View {
                     avatarCircle(for: active, side: 64)
                         .overlay { Circle().strokeBorder(AnyShapeStyle(Theme.accent), lineWidth: 2.5) }
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(active.nickname)
-                                .font(.system(size: 22, weight: .bold))
-                                .lineLimit(1).minimumScaleFactor(0.8).truncationMode(.tail)
-                            Text(String(localized: "当前音源"))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(Theme.accent.opacity(0.18), in: Capsule())
-                                .fixedSize()
-                        }
+                        Text(active.nickname)
+                            .font(.system(size: 22, weight: .bold))
+                            .lineLimit(1).minimumScaleFactor(0.8).truncationMode(.tail)
                         Text(active.provider.name)
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.secondary)
@@ -287,11 +288,11 @@ struct LibraryAccountHeader: View {
     /// instead of squeezing; the selected segment is scrolled into view.
     private var platformSegmentedSwitch: some View {
         Group {
-            if displayedEntries.count > 4 {
+            if segmentedEntries.count > 4 {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
-                            ForEach(displayedEntries) { entry in
+                            ForEach(segmentedEntries) { entry in
                                 platformSegment(entry).frame(width: 76).id(entry.provider)
                             }
                         }
@@ -302,7 +303,7 @@ struct LibraryAccountHeader: View {
                 }
             } else {
                 HStack(spacing: 4) {
-                    ForEach(displayedEntries) { entry in
+                    ForEach(segmentedEntries) { entry in
                         platformSegment(entry).frame(maxWidth: .infinity)
                     }
                 }
@@ -316,10 +317,10 @@ struct LibraryAccountHeader: View {
         guard let provider = activeEntry?.provider else { return }
         if animated && !reduceMotion {
             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                proxy.scrollTo(provider, anchor: .center)
+                proxy.scrollTo(provider, anchor: .leading)
             }
         } else {
-            proxy.scrollTo(provider, anchor: .center)
+            proxy.scrollTo(provider, anchor: .leading)
         }
     }
 
@@ -366,25 +367,26 @@ struct LibraryAccountHeader: View {
         .clipShape(Circle())
     }
 
-    /// Four primary shortcuts: 喜欢 · 历史 · 下载 · 更多. 收藏 and the extras
-    /// (云盘/报告) plus menuExtras (排行) live inside 更多; nothing is dropped.
+    /// Six 44pt circle shortcuts in one row: 喜欢 · 历史 · 下载 · 收藏 · 云盘 · 更多.
+    /// 报告 (the non-cloud extra) and menuExtras (排行) live inside 更多;
+    /// nothing is dropped. 云盘 is picked out of `extras` by its icon so the
+    /// row order holds even if a caller reorders its extras.
     private var centeredShortcutsRow: some View {
         let items = iosSixShortcuts
-        let directItems = Array(items.prefix(3))
-        let overflowItems = Array(items.dropFirst(3)) + menuExtras
-        let buttonSide: CGFloat = width > 0 ? min(58, max(50, floor((width - 3 * 16) / 4))) : 56
-        return HStack(alignment: .top, spacing: 0) {
-            ForEach(Array(directItems.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { Spacer(minLength: 8) }
+        let cloudItems = items.filter { $0.icon == "icloud" }
+        let directItems = items.filter { $0.icon != "icloud" && $0.icon != "chart.pie" } + cloudItems
+        let overflowItems = items.filter { $0.icon == "chart.pie" } + menuExtras
+        return HStack(spacing: 12) {
+            ForEach(directItems) { item in
                 Button(action: item.action) {
-                    VStack(spacing: 7) {
-                        LibraryShortcutCircle(icon: item.icon, side: buttonSide)
+                    VStack(spacing: 5) {
+                        LibraryShortcutCircle(icon: item.icon, side: 44)
                         Text(item.title)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    .frame(minWidth: buttonSide)
+                    .frame(minWidth: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
@@ -394,10 +396,10 @@ struct LibraryAccountHeader: View {
                 .accessibilityIdentifier(shortcutIdentifier(for: item.icon))
             }
             if !overflowItems.isEmpty {
-                Spacer(minLength: 8)
-                moreMenu(items: overflowItems, side: buttonSide, title: String(localized: "更多"))
+                moreMenu(items: overflowItems, side: 44, title: String(localized: "更多"))
             }
         }
+        .frame(maxWidth: .infinity)
         .foregroundStyle(.primary)
     }
 
@@ -625,7 +627,6 @@ struct LibraryAccountHeader: View {
             let primary = Array(items.prefix(3))
             let overflow = Array(items.dropFirst(3)) + menuExtras
             ForEach(Array(primary.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { Spacer(minLength: 8) }
                 Button(action: item.action) { LibraryShortcutCircle(icon: item.icon) }
                     .buttonStyle(.pressable)
                     .disabled(item.isDisabled)
@@ -674,7 +675,7 @@ struct LibraryAccountHeader: View {
             }
         } label: {
             if let title {
-                VStack(spacing: 7) {
+                VStack(spacing: 5) {
                     LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)
                     Text(title)
                         .font(.system(size: 12, weight: .medium))
@@ -709,7 +710,7 @@ private struct LibraryShortcutCircle: View {
 
     var body: some View {
         Image(systemName: icon)
-            .font(.system(size: side * 20 / 48, weight: .semibold))
+            .font(.system(size: side * 18 / 44, weight: .semibold))
             .frame(width: side, height: side)
             .libraryGlass(in: Circle(), interactive: interactive)
     }
