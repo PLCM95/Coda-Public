@@ -192,6 +192,19 @@ struct LyricsPanel: View {
 
 struct QueuePanel: View {
     @EnvironmentObject private var player: PlayerService
+    @State private var rows: [QueuePanelItem]
+    /// Bumped only by a successful jump-play selection, so natural
+    /// advance and removal never scroll the panel.
+    @State private var jumpScrollRequest = 0
+
+    private static let topAnchorID = "queue-panel-top"
+
+    init() {
+        // Seed from the shared player so the first frame already shows the
+        // queue; `onAppear`/`onChange` reconcile from then on, preserving
+        // these identities.
+        _rows = State(initialValue: PlayerService.shared.upcomingTracks.map { QueuePanelItem(track: $0) })
+    }
 
     var body: some View {
         let upcoming = player.upcomingTracks
@@ -199,23 +212,45 @@ struct QueuePanel: View {
             header(upcomingCount: upcoming.count)
             Divider().opacity(0.3)
             if let current = player.currentTrack {
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                        PlaybackHandoffList()
-                            .padding(.bottom, Theme.Spacing.small)
-                        sectionLabel("正在播放")
-                        QueueRow(track: current, isCurrent: true)
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                            // Scroll target for jump-play. Its height plus
+                            // the stack spacing equals the top padding the
+                            // stack used to carry, so scrolling to it lands
+                            // exactly at the natural top: handoff list,
+                            // current track, then the new next song.
+                            Color.clear
+                                .frame(height: Theme.Spacing.control - Theme.Spacing.micro)
+                                .id(Self.topAnchorID)
+                                .accessibilityHidden(true)
+                            PlaybackHandoffList()
+                                .padding(.bottom, Theme.Spacing.small)
+                            sectionLabel("正在播放")
+                            QueueRow(track: current, isCurrent: true)
 
-                        if !upcoming.isEmpty {
-                            sectionLabel("即将播放")
-                                .padding(.top, Theme.Spacing.control)
-                            ForEach(Array(upcoming.prefix(100).enumerated()),
-                                    id: \.offset) { index, track in
-                                QueueRow(track: track, isCurrent: false, upcomingIndex: index)
+                            if !rows.isEmpty {
+                                sectionLabel("即将播放")
+                                    .padding(.top, Theme.Spacing.control)
+                                ForEach(Array(rows.prefix(100).enumerated()),
+                                        id: \.element.id) { index, item in
+                                    QueueRow(track: item.track, isCurrent: false,
+                                             upcomingIndex: index,
+                                             onJump: { jumpToUpcoming(at: index, matching: item.track.id) })
+                                }
+                            }
+                        }
+                        .padding([.horizontal, .bottom], Theme.Spacing.control)
+                    }
+                    .onChange(of: jumpScrollRequest) { _ in
+                        // Deferred a turn so the prefix rows the jump
+                        // consumed are reconciled away before scrolling.
+                        DispatchQueue.main.async {
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                proxy.scrollTo(Self.topAnchorID, anchor: .top)
                             }
                         }
                     }
-                    .padding(Theme.Spacing.control)
                 }
             } else {
                 ScrollView(showsIndicators: false) {
@@ -236,6 +271,39 @@ struct QueuePanel: View {
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
                 .strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
         )
+        .onAppear { reconcile(player.upcomingTracks) }
+        .onChange(of: player.upcomingTracks) { reconcile($0) }
+    }
+
+    /// Keep a distinct identity per occurrence, including duplicate songs,
+    /// so surviving rows keep their identity when a jump removes the
+    /// prefix before them (offset identity would rebind every row).
+    /// Reconciles the full upcoming list, not just the displayed prefix,
+    /// so a row entering the prefix window already has its identity.
+    private func reconcile(_ tracks: [Track]) {
+        var available = Dictionary(grouping: rows, by: { $0.track.id })
+        rows = tracks.map { track in
+            if var matches = available[track.id], !matches.isEmpty {
+                var item = matches.removeFirst()
+                available[track.id] = matches
+                item.track = track
+                return item
+            }
+            return QueuePanelItem(track: track)
+        }
+    }
+
+    /// Jump-play, then request a scroll to the top. `jumpToUpcoming`
+    /// silently no-ops for a stale row, so only request the scroll when
+    /// playback actually moved: a queue jump advances `currentIndex`, an
+    /// inserted (play-next) jump consumes the head of `playNextList`.
+    private func jumpToUpcoming(at index: Int, matching trackID: Int) {
+        let queuePosition = player.currentIndex
+        let insertedCount = player.playNextList.count
+        player.jumpToUpcoming(at: index, matching: trackID)
+        if player.currentIndex != queuePosition || player.playNextList.count != insertedCount {
+            jumpScrollRequest += 1
+        }
     }
 
     private func header(upcomingCount: Int) -> some View {
@@ -270,10 +338,18 @@ struct QueuePanel: View {
     }
 }
 
+private struct QueuePanelItem: Identifiable {
+    let id = UUID()
+    var track: Track
+}
+
 private struct QueueRow: View {
     let track: Track
     let isCurrent: Bool
     var upcomingIndex: Int? = nil
+    /// Jump-play action supplied by the panel, which also scrolls to the
+    /// top afterwards. Nil for the current row, which never jumps.
+    var onJump: (() -> Void)? = nil
 
     private var player: PlayerService { .shared }
     @State private var isHovering = false
@@ -292,7 +368,8 @@ private struct QueueRow: View {
         HStack(spacing: Theme.Spacing.small) {
             Button {
                 guard !isCurrent, !needsNetwork else { return }
-                if let upcomingIndex { player.jumpToUpcoming(at: upcomingIndex, matching: track.id) }
+                if let onJump { onJump() }
+                else if let upcomingIndex { player.jumpToUpcoming(at: upcomingIndex, matching: track.id) }
                 else { player.jumpTo(track) }
             } label: {
                 HStack(spacing: Theme.Spacing.control) {

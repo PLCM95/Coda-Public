@@ -53,8 +53,8 @@ struct LibraryShortcut: Identifiable {
 }
 
 /// Every signed-in platform at the top of the library at once.
-/// On iOS compact/narrow widths, centers a circularly stacked avatar picker with
-/// 6 icon shortcuts underneath; on iPad wide, keeps the left-aligned layout with
+/// On iOS compact/narrow widths, centers the current platform's medium avatar
+/// with username, the other platforms small underneath, then 4 icon shortcuts; on iPad wide, keeps the left-aligned layout with
 /// fanned clickable avatars and adaptive capsule shortcuts. macOS is unchanged.
 struct LibraryAccountHeader: View {
     typealias Entry = LibraryAccountEntry
@@ -87,7 +87,6 @@ struct LibraryAccountHeader: View {
     @State private var mainRowWidth: CGFloat = .infinity
     #if os(iOS)
     @ObservedObject private var accountManager = MusicAccountManager.shared
-    @State private var isAvatarExpanded = false
     @State private var optimisticProvider: MusicProvider?
     @State private var stableEntries: [Entry] = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -124,13 +123,8 @@ struct LibraryAccountHeader: View {
         return list.first
     }
 
-    private var activeIndex: Int {
-        guard let activeEntry else { return 0 }
-        return displayedEntries.firstIndex(of: activeEntry) ?? 0
-    }
-
-    /// All 6 iOS top-level shortcuts in the confirmed order:
-    /// 喜欢 · 历史 · 下载 · 收藏 · 云盘 · 报告
+    /// iOS shortcuts in order: 喜欢 · 历史 · 下载 · 收藏 · 云盘 · 报告.
+    /// Compact shows the first three plus 更多 (the rest); wide shows all.
     private var iosSixShortcuts: [LibraryShortcut] {
         var items: [LibraryShortcut] = []
         if let onLiked {
@@ -165,7 +159,6 @@ struct LibraryAccountHeader: View {
             if !accountManager.isSwitching, !updated.isEmpty {
                 stableEntries = updated
             }
-            if updated.count <= 5 && isAvatarExpanded { isAvatarExpanded = false }
         }
         .onChange(of: activeProvider) { updated in
             if optimisticProvider == nil || updated == optimisticProvider {
@@ -212,50 +205,153 @@ struct LibraryAccountHeader: View {
 
     #if os(iOS)
     private var centeredBody: some View {
-        VStack(spacing: 2) {
-            CenteredCircularAvatarPicker(
-                entries: displayedEntries,
-                activeIndex: activeIndex,
-                isExpanded: $isAvatarExpanded,
-                onLogin: onLogin,
-                onSelect: { provider in
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8)) {
-                        optimisticProvider = provider
-                        if displayedEntries.count > 5 {
-                            isAvatarExpanded = false
-                        }
-                    }
-                    if provider != activeProvider {
-                        onSelectProvider?(provider)
-                    }
-                }
-            )
-
-            nameLine
-
+        VStack(spacing: 14) {
+            currentAccountBlock
+            otherPlatformsRow
             centeredShortcutsRow
-                .padding(.top, 12)
+                .padding(.top, 6)
         }
         .frame(maxWidth: .infinity)
     }
 
-    /// 6 circular buttons filling the width with tight, balanced spacing.
-    /// When `menuExtras` (e.g. 排行) is present, the 6th slot becomes `...` holding
-    /// the overflow items + `menuExtras` so the row stays cleanly at 6 large buttons.
+    /// Current platform front and center: medium avatar, username, and a
+    /// "platform · 当前平台" caption, so the hierarchy reads at a glance.
+    @ViewBuilder
+    private var currentAccountBlock: some View {
+        if let active = activeEntry {
+            VStack(spacing: 8) {
+                avatarCircle(for: active, side: 80)
+                    .overlay {
+                        Circle().strokeBorder(AnyShapeStyle(Theme.accent), lineWidth: 3)
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        PlatformMark(provider: active.provider, size: 24)
+                            .padding(3)
+                            .background(.regularMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(.background, lineWidth: 1.5))
+                            .offset(x: 2, y: 2)
+                    }
+                VStack(spacing: 3) {
+                    Text(active.nickname)
+                        .font(.system(size: 24, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .truncationMode(.tail)
+                    Text("\(active.provider.name) · \(String(localized: "当前平台"))")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(active.nickname)，\(active.provider.name)")
+        } else {
+            Button(action: onLogin) {
+                VStack(spacing: 8) {
+                    placeholderAvatar(side: 80)
+                    Text("登录 Coda")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(Theme.accent)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel("登录 Coda")
+        }
+    }
+
+    /// The other signed-in platforms, small and dimmed; tapping one switches
+    /// the global primary platform (same optimistic path as before).
+    @ViewBuilder
+    private var otherPlatformsRow: some View {
+        let others = displayedEntries.filter { $0.provider != activeEntry?.provider }
+        if !others.isEmpty {
+            if others.count <= 4 {
+                HStack(alignment: .top, spacing: 24) {
+                    otherPlatformButtons(others)
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 24) {
+                        otherPlatformButtons(others)
+                    }
+                    .padding(.horizontal, 4)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func otherPlatformButtons(_ others: [Entry]) -> some View {
+        ForEach(others) { entry in
+            Button {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8)) {
+                    optimisticProvider = entry.provider
+                }
+                onSelectProvider?(entry.provider)
+            } label: {
+                VStack(spacing: 6) {
+                    avatarCircle(for: entry, side: 48)
+                        .overlay {
+                            Circle().strokeBorder(.background, lineWidth: 1.5)
+                        }
+                        .overlay(alignment: .bottomTrailing) {
+                            PlatformMark(provider: entry.provider, size: 16)
+                                .padding(2)
+                                .background(.regularMaterial, in: Circle())
+                                .overlay(Circle().strokeBorder(.background, lineWidth: 1))
+                                .offset(x: 1, y: 1)
+                        }
+                        .opacity(0.8)
+                    Text(entry.provider.name)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(width: 72)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(entry.provider.name)
+        }
+    }
+
+    private func avatarCircle(for entry: LibraryAccountEntry, side: CGFloat) -> some View {
+        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:)), animated: false) {
+            placeholderAvatar(side: side)
+        }
+        .frame(width: side, height: side)
+        .clipShape(Circle())
+    }
+
+    private func placeholderAvatar(side: CGFloat) -> some View {
+        ZStack {
+            Rectangle().fill(.quaternary)
+            Image(systemName: "person.fill")
+                .font(.system(size: side * 0.4))
+                .foregroundStyle(.secondary)
+        }
+        .frame(width: side, height: side)
+        .clipShape(Circle())
+    }
+
+    /// Four primary shortcuts: 喜欢 · 历史 · 下载 · 更多. 收藏 and the extras
+    /// (云盘/报告) plus menuExtras (排行) live inside 更多; nothing is dropped.
     private var centeredShortcutsRow: some View {
         let items = iosSixShortcuts
-        let hasOverflow = !menuExtras.isEmpty
-        let directItems = hasOverflow ? Array(items.prefix(5)) : items
-        let overflowItems = hasOverflow ? (Array(items.dropFirst(5)) + menuExtras) : []
-        let buttonSide: CGFloat = width > 0 ? min(50, max(44, floor((width - 5 * 8) / 6))) : 48
+        let directItems = Array(items.prefix(3))
+        let overflowItems = Array(items.dropFirst(3)) + menuExtras
+        let buttonSide: CGFloat = width > 0 ? min(58, max(50, floor((width - 3 * 16) / 4))) : 56
         return HStack(alignment: .top, spacing: 0) {
             ForEach(Array(directItems.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { Spacer(minLength: 4) }
+                if index > 0 { Spacer(minLength: 8) }
                 Button(action: item.action) {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 7) {
                         LibraryShortcutCircle(icon: item.icon, side: buttonSide)
                         Text(item.title)
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -269,7 +365,7 @@ struct LibraryAccountHeader: View {
                 .accessibilityIdentifier(shortcutIdentifier(for: item.icon))
             }
             if !overflowItems.isEmpty {
-                Spacer(minLength: 4)
+                Spacer(minLength: 8)
                 moreMenu(items: overflowItems, side: buttonSide, title: String(localized: "更多"))
             }
         }
@@ -549,10 +645,10 @@ struct LibraryAccountHeader: View {
             }
         } label: {
             if let title {
-                VStack(spacing: 6) {
+                VStack(spacing: 7) {
                     LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)
                     Text(title)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -572,209 +668,6 @@ struct LibraryAccountHeader: View {
         .accessibilityLabel("更多操作")
     }
 }
-
-// MARK: - Centered Circular Avatar Picker (iOS compact)
-
-#if os(iOS)
-/// Centered avatar stack with symmetric circular stacking around the active platform.
-/// Tapping expands a horizontally scrollable platform picker; choosing a platform
-/// switches the global primary platform and returns that avatar to center front.
-private struct CenteredCircularAvatarPicker: View {
-    let entries: [LibraryAccountEntry]
-    let activeIndex: Int
-    @Binding var isExpanded: Bool
-    let onLogin: () -> Void
-    let onSelect: (MusicProvider) -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var containerWidth: CGFloat = 0
-    @State private var panOffset: CGFloat = 0
-    @GestureState private var dragDelta: CGFloat = 0
-
-    private static let avatarSize: CGFloat = 96
-    private static let expandedScale: CGFloat = 64.0 / 96.0
-    private static let collapsedStep: CGFloat = 40
-    private static let expandedStep: CGFloat = 78
-    private static let stackedHeight: CGFloat = 100
-    private static let spreadHeight: CGFloat = 104
-    /// Collapse into a circular stack only when there are 6 or more platforms.
-    private static let stackThreshold = 6
-
-    private var isAlwaysSpread: Bool {
-        entries.count > 1 && entries.count < Self.stackThreshold
-    }
-
-    private var showsSpread: Bool {
-        isAlwaysSpread || isExpanded
-    }
-
-    var body: some View {
-        ZStack {
-            if entries.isEmpty {
-                Button(action: onLogin) {
-                    placeholderAvatar(side: Self.avatarSize)
-                }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("登录 Coda")
-            } else {
-                unifiedAvatarRow
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: showsSpread ? Self.spreadHeight : Self.stackedHeight)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { containerWidth = $0 }
-        .onChange(of: isExpanded) { expanded in
-            if !expanded {
-                withAnimation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.82)) {
-                    panOffset = 0
-                }
-            }
-        }
-        .onChange(of: activeIndex) { _ in
-            guard panOffset != 0 else { return }
-            withAnimation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8)) {
-                panOffset = 0
-            }
-        }
-    }
-
-    /// Single persistent avatar layer: up to 5 platforms stay spread side-by-side
-    /// around the active center; 6+ platforms stack symmetrically and spread outward on tap.
-    private var unifiedAvatarRow: some View {
-        let n = entries.count
-        let spread = showsSpread
-        let offsets = entries.indices.map { Self.signedCircularOffset(index: $0, center: activeIndex, count: n) }
-        let spreadStep: CGFloat = {
-            guard isAlwaysSpread, n > 1, containerWidth > 0 else { return Self.expandedStep }
-            let fit = (containerWidth - 72) / CGFloat(n - 1)
-            return min(Self.expandedStep, max(62, fit))
-        }()
-        let rawMinOffset = CGFloat(offsets.min() ?? 0) * spreadStep
-        let rawMaxOffset = CGFloat(offsets.max() ?? 0) * spreadStep
-        // When ≤ 5 platforms stay spread side-by-side, center the whole group so even counts
-        // (2 or 4) sit symmetrically instead of leaning to the right.
-        let centerShift: CGFloat = isAlwaysSpread ? (rawMinOffset + rawMaxOffset) / 2 : 0
-        let minOffset = rawMinOffset - centerShift
-        let maxOffset = rawMaxOffset - centerShift
-        let halfVisible = max(0, (containerWidth - 76) / 2)
-        let minPan = min(0, halfVisible - maxOffset)
-        let maxPan = max(0, -halfVisible - minOffset)
-        let effectivePan = spread ? max(minPan, min(maxPan, panOffset + dragDelta)) : 0
-
-        let activeProviderID = entries.indices.contains(activeIndex) ? entries[activeIndex].id : nil
-        let animationKey = "\(spread)|\(activeProviderID?.rawValue ?? "")"
-
-        return ZStack {
-            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                let offset = offsets[index]
-                let depth = abs(offset)
-                let isActive = depth == 0
-
-                let x = CGFloat(offset) * (spread ? spreadStep : Self.collapsedStep) - centerShift + effectivePan
-                let y: CGFloat = spread ? -10 : 0
-                let scale: CGFloat = spread
-                    ? (isActive ? Self.expandedScale * 1.08 : Self.expandedScale * 0.90)
-                    : (isActive ? 1.0 : max(0.72, 1.0 - CGFloat(depth) * 0.14))
-                let opacity: Double = spread
-                    ? 1.0
-                    : (isActive ? 1.0 : max(0.55, 1.0 - Double(depth) * 0.22))
-
-                Button {
-                    guard n > 1 else { return }
-                    if spread {
-                        if isAlwaysSpread, isActive { return }
-                        onSelect(entry.provider)
-                    } else {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8)) {
-                            isExpanded = true
-                        }
-                    }
-                } label: {
-                    avatarCircle(for: entry, side: Self.avatarSize)
-                        .overlay {
-                            Circle()
-                                .strokeBorder(
-                                    spread && isActive ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.background),
-                                    lineWidth: spread && isActive ? 3.5 : (isActive ? 2.5 : 2)
-                                )
-                        }
-                        .overlay(alignment: .bottomTrailing) {
-                            if isActive || spread {
-                                PlatformMark(provider: entry.provider, size: 22)
-                                    .padding(3)
-                                    .background(.regularMaterial, in: Circle())
-                                    .overlay(Circle().strokeBorder(.background, lineWidth: 1.5))
-                                    .offset(x: 2, y: 2)
-                            }
-                        }
-                        .contentShape(Circle())
-                        .scaleEffect(scale)
-                        .overlay(alignment: .bottom) {
-                            Text(entry.provider.name)
-                                .font(.system(size: 11, weight: isActive ? .semibold : .regular))
-                                .foregroundStyle(isActive ? .primary : .secondary)
-                                .lineLimit(1)
-                                .frame(width: 72)
-                                .offset(y: 6)
-                                .opacity(spread ? 1 : 0)
-                                .allowsHitTesting(false)
-                        }
-                }
-                .buttonStyle(.plain)
-                .offset(x: x, y: y)
-                .opacity(opacity)
-                .zIndex(Double(n - depth) + (isActive ? 1 : 0))
-                .accessibilityLabel(spread ? entry.provider.name : (n > 1 ? String(localized: "切换当前平台") : entry.nickname))
-                .accessibilityAddTraits(spread && isActive ? .isSelected : [])
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 10)
-                .updating($dragDelta) { value, state, _ in
-                    state = value.translation.width
-                }
-                .onEnded { value in
-                    let target = panOffset + value.predictedEndTranslation.width * 0.4
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.84)) {
-                        panOffset = max(minPan, min(maxPan, target))
-                    }
-                },
-            including: (spread && maxPan > minPan) ? .gesture : .subviews
-        )
-        .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8), value: animationKey)
-    }
-
-    /// Maps each index into `[-floor((count-1)/2) ... +ceil((count-1)/2)]` so `center`
-    /// is always `0` and the remaining items distribute symmetrically left and right.
-    private static func signedCircularOffset(index: Int, center: Int, count: Int) -> Int {
-        guard count > 1 else { return 0 }
-        var delta = (index - center + count) % count
-        if delta > count / 2 { delta -= count }
-        return delta
-    }
-
-    private func avatarCircle(for entry: LibraryAccountEntry, side: CGFloat) -> some View {
-        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:)), animated: false) {
-            placeholderAvatar(side: side)
-        }
-        .frame(width: side, height: side)
-        .clipShape(Circle())
-    }
-
-    private func placeholderAvatar(side: CGFloat) -> some View {
-        ZStack {
-            Rectangle().fill(.quaternary)
-            Image(systemName: "person.fill")
-                .font(.system(size: side * 0.4))
-                .foregroundStyle(.secondary)
-        }
-        .frame(width: side, height: side)
-        .clipShape(Circle())
-    }
-}
-#endif
 
 // MARK: - Shortcut surfaces
 

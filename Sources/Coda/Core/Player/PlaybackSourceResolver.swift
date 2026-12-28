@@ -162,20 +162,25 @@ enum PlaybackSourceResolver {
     /// The own platform's answer with a hard ceiling: a hung platform
     /// request must not stall playback start (or, now that it races the
     /// other sources, the decision between them).
-    private static func officialWithTimeout(_ track: Track) async -> Official {
+    private static func officialWithTimeout(_ track: Track,
+                                            qualityOverride: AudioQuality? = nil) async -> Official {
         do {
-            return try await AudioSourceResolver.withTimeout(8) { await Self.official(track) }
+            return try await AudioSourceResolver.withTimeout(8) {
+                await Self.official(track, qualityOverride: qualityOverride)
+            }
         } catch {
             return Official(error: error)
         }
     }
 
     /// Asks the track's own platform.
-    static func official(_ track: Track) async -> Official {
+    static func official(_ track: Track, qualityOverride: AudioQuality? = nil) async -> Official {
         let settings = SettingsManager.shared
-        let preferSpatial = settings.preferSpatialAudio
-        let quality = settings.preferredPlaybackQuality
-        let alwaysHighest = settings.alwaysHighestAudioQuality
+        // A quality override (prefetch downgrade after a slow CDN) asks for
+        // exactly that tier: no spatial mix, no always-highest climb back.
+        let preferSpatial = qualityOverride == nil && settings.preferSpatialAudio
+        let quality = qualityOverride ?? settings.preferredPlaybackQuality
+        let alwaysHighest = qualityOverride == nil && settings.alwaysHighestAudioQuality
         let trackID = track.id
         do {
             // Query the spatial mix and the expected tier concurrently so songs
@@ -215,8 +220,9 @@ enum PlaybackSourceResolver {
     /// serving the expected tier plays (`QualityRace`).
     static func resolve(_ track: Track, official known: Official? = nil,
                         excluding excluded: Set<AudioSourceID> = [],
-                        purpose: AudioSourceResolver.Purpose = .playback) async -> Resolution {
-        let goal = QualityRace.Goal.current
+                        purpose: AudioSourceResolver.Purpose = .playback,
+                        goalOverride: QualityRace.Goal? = nil) async -> Resolution {
+        let goal = goalOverride ?? QualityRace.Goal.current
         let wanted = goal.wanted
         let mode = SettingsManager.shared.playbackSourceMode
         let cacheKey = ResolutionCacheKey(trackID: track.id, wanted: wanted.rawValue,
@@ -242,9 +248,11 @@ enum PlaybackSourceResolver {
             resolution = await resolveCustom(track, excluding: excluded, wanted: wanted)
         case .official:
             resolution = await resolveRace(track, official: known, excluding: excluded.union([.custom]),
-                                           purpose: purpose, goal: goal)
+                                           purpose: purpose, goal: goal,
+                                           qualityOverride: goalOverride?.wanted)
         case .auto:
-            resolution = await resolveRace(track, official: known, excluding: excluded, purpose: purpose, goal: goal)
+            resolution = await resolveRace(track, official: known, excluding: excluded, purpose: purpose, goal: goal,
+                                           qualityOverride: goalOverride?.wanted)
         }
         // A platform's own encrypted file (e.g. QQ Music's mflac, Qishui's
         // encrypted MP4, Bodian's mflac): QMC and fast-start Qishui streams
@@ -447,7 +455,8 @@ enum PlaybackSourceResolver {
     /// The track's own platform is asked only while it is enabled, unless the
     /// caller already has its answer (`known`).
     private static func resolveRace(_ track: Track, official known: Official?, excluding excluded: Set<AudioSourceID>,
-                                    purpose: AudioSourceResolver.Purpose, goal: QualityRace.Goal) async -> Resolution {
+                                    purpose: AudioSourceResolver.Purpose, goal: QualityRace.Goal,
+                                    qualityOverride: AudioQuality? = nil) async -> Resolution {
         let wanted = goal.wanted
         let query = AudioSourceQuery(track: track)
         let enabled = await AudioSourceResolver.enabledPlatforms()
@@ -465,7 +474,7 @@ enum PlaybackSourceResolver {
         // once an external winner meets the goal, the own platform only
         // gets the short grace below instead of its full timeout.
         let officialTask: Task<Official, Never>? = (asksOwn && known == nil)
-            ? Task { await Self.officialWithTimeout(track) } : nil
+            ? Task { await Self.officialWithTimeout(track, qualityOverride: qualityOverride) } : nil
 
         let others = await AudioSourceResolver.platformCandidates(query, excluding: excluded, purpose: purpose)
         let otherEntries: [@Sendable () async -> QualityRace.Answer<Candidate>] = others.map { source in

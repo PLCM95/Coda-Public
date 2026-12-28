@@ -8,13 +8,19 @@ struct AudioCacheTests {
         let normalizedValues = await MainActor.run {
             (
                 SettingsManager.normalizedAudioCacheSizeMB(20),
+                SettingsManager.normalizedAudioCacheSizeMB(250),
+                SettingsManager.normalizedAudioCacheSizeMB(500),
                 SettingsManager.normalizedAudioCacheSizeMB(550),
+                SettingsManager.normalizedAudioCacheSizeMB(2_000),
                 SettingsManager.normalizedAudioCacheSizeMB(25_000)
             )
         }
-        #expect(normalizedValues.0 == 100)
-        #expect(normalizedValues.1 == 600)
-        #expect(normalizedValues.2 == 10_000)
+        #expect(normalizedValues.0 == 250)
+        #expect(normalizedValues.1 == 250)
+        #expect(normalizedValues.2 == 500)
+        #expect(normalizedValues.3 == 500)
+        #expect(normalizedValues.4 == 1_000)
+        #expect(normalizedValues.5 == 1_000)
     }
 
     @Test func exactQualityHitRestoresMetadata() async throws {

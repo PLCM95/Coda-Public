@@ -275,7 +275,11 @@ final class LiveActivityManager: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.userDismissed = false
-                    self.refresh()
+                    // Foreground retry only: playback-driven refreshes stay
+                    // immediate, this one waits out the foreground spike.
+                    ForegroundDiagnostics.stagger("liveActivity foregroundRefresh", delay: 0.5) { [weak self] in
+                        self?.refresh()
+                    }
                 }
             }
             .store(in: &cancellables)

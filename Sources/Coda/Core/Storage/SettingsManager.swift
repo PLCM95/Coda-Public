@@ -405,8 +405,8 @@ final class SettingsManager: ObservableObject {
         downloadQuality.fixedQuality ?? preferredPlaybackQuality
     }
 
-    static let audioCacheSizeRangeMB = 100...10_000
-    static let audioCacheSizeStepMB = 100
+    static let audioCacheSizeChoicesMB = [250, 500, 1_000]
+    static let audioCacheSizeRangeMB = 250...1_000
 
     /// Use locally stored audio files before resolving a remote source and
     /// retain completed remote playback for future requests.
@@ -443,14 +443,16 @@ final class SettingsManager: ObservableObject {
     }
 
     static func normalizedAudioCacheSizeMB(_ value: Int) -> Int {
+        // Manual limits are intentionally limited to 250 MB, 500 MB, and
+        // 1 GB. Snap legacy values (including old limits above 1 GB) to the
+        // nearest supported choice so stored settings always match the UI.
         let boundedValue = min(
             max(value, audioCacheSizeRangeMB.lowerBound),
             audioCacheSizeRangeMB.upperBound
         )
-        let distanceFromLowerBound = boundedValue - audioCacheSizeRangeMB.lowerBound
-        return audioCacheSizeRangeMB.lowerBound
-            + Int((Double(distanceFromLowerBound) / Double(audioCacheSizeStepMB)).rounded())
-                * audioCacheSizeStepMB
+        return audioCacheSizeChoicesMB.min {
+            abs($0 - boundedValue) < abs($1 - boundedValue)
+        } ?? audioCacheSizeRangeMB.lowerBound
     }
 
     @Published var audioCacheSizeMB: Int {

@@ -71,7 +71,15 @@ actor ImageCache {
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil, queue: nil) { _ in
-            cache.totalCostLimit = fullLimit
+            // Restoring the full limit at once lets the homepage decode a
+            // screenful of covers into the foreground memory spike; give
+            // the first frame a second, then restore.
+            ForegroundDiagnostics.mark("imageCache foreground (limit restore staggered)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                ForegroundDiagnostics.trace("imageCache limitRestore") {
+                    cache.totalCostLimit = fullLimit
+                }
+            }
         }
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,

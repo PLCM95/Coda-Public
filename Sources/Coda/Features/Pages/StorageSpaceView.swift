@@ -201,13 +201,7 @@ struct StorageSpaceSections: View {
                 })
     }
     private var manualCacheLimitsMB: [Int] {
-        var sizes = [500, 1_000, 2_000, 5_000, 10_000]
-        // A size chosen on the old slider stays selectable until it is changed.
-        if !settings.audioCacheAutomatic, !sizes.contains(settings.audioCacheSizeMB) {
-            sizes.append(settings.audioCacheSizeMB)
-            sizes.sort()
-        }
-        return sizes
+        SettingsManager.audioCacheSizeChoicesMB
     }
     private var deviceName: String {
         #if os(macOS)

@@ -1661,7 +1661,14 @@ final class DownloadManager: ObservableObject {
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.resumeAfterForeground() }
+            // Non-first-frame wake-up: library refresh and download
+            // scheduling wait out the foreground spike (see
+            // ForegroundDiagnostics).
+            Task { @MainActor in
+                ForegroundDiagnostics.stagger("downloadManager resume", delay: 0.7) { [weak self] in
+                    self?.resumeAfterForeground()
+                }
+            }
         }
         #endif
     }

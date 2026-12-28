@@ -38,6 +38,9 @@ struct QueuePrefetchSource {
     var servedBitrate: Int? = nil
     /// The source and goal the cache records with the file.
     var origin = AudioCacheOrigin()
+    /// Which source served this address, so a slow transfer can exclude
+    /// it and ask the others. Nil when unknown (test fixtures).
+    var sourceID: AudioSourceID? = nil
 }
 
 /// Fills the song cache with the next few songs while the network is free, so
@@ -47,9 +50,11 @@ struct QueuePrefetchSource {
 @MainActor
 final class QueuePrefetcher {
     typealias Resolver = (Track, String) async throws -> QueuePrefetchSource?
+    typealias ExcludingResolver = (Track, String, Set<AudioSourceID>) async throws -> QueuePrefetchSource?
     typealias Downloader = (URLRequest) async throws -> (URL, URLResponse)
     private let cache: AudioCache
     private let resolver: Resolver
+    private let excludingResolver: ExcludingResolver?
     private let download: Downloader
     private let cacheLimitMB: () async -> Int
     private let isDownloaded: @MainActor (Int) -> Bool
@@ -89,6 +94,7 @@ final class QueuePrefetcher {
     private struct ResolutionKey: Hashable {
         let trackID: Int
         let quality: String
+        var excluded: String = ""
     }
 
     /// One song's answer from the sources, shared by every worker that asks
@@ -109,6 +115,7 @@ final class QueuePrefetcher {
          cacheLimitMB: @escaping () async -> Int = { await SettingsManager.shared.effectiveAudioCacheSizeMB() },
          isDownloaded: @escaping @MainActor (Int) -> Bool = { DownloadManager.shared.isDownloaded(trackID: $0) },
          resolver: @escaping Resolver = QueuePrefetcher.resolveSongURL,
+         excludingResolver: ExcludingResolver? = QueuePrefetcher.resolveSongURLExcluding,
          download: @escaping Downloader = QueuePrefetcher.downloadLowPriority,
          completion: @escaping (Track) async -> Void = QueuePrefetcher.keepPlaybackData) {
         self.cache = cache
@@ -116,6 +123,7 @@ final class QueuePrefetcher {
         self.cacheLimitMB = cacheLimitMB
         self.isDownloaded = isDownloaded
         self.resolver = resolver
+        self.excludingResolver = excludingResolver
         self.download = download
         self.completion = completion
     }
@@ -134,6 +142,17 @@ final class QueuePrefetcher {
     private static let downloadTaskPriority: Float = 0.1
 
     static func downloadLowPriority(_ request: URLRequest) async throws -> (URL, URLResponse) {
+        // Keyed requests go through the resumable transfer: partial bytes
+        // survive cancellation and the speed watchdog can trip.
+        if let key = request.value(forHTTPHeaderField: "X-Coda-Prefetch-Key") {
+            var stripped = request
+            stripped.setValue(nil, forHTTPHeaderField: "X-Coda-Prefetch-Key")
+            let expected = request.value(forHTTPHeaderField: "X-Coda-Prefetch-Bytes")
+                .flatMap(Int64.init) ?? 0
+            stripped.setValue(nil, forHTTPHeaderField: "X-Coda-Prefetch-Bytes")
+            return try await PrefetchTransfer(request: stripped, key: key,
+                                              expectedBytes: expected).run()
+        }
         let taskBox = PrefetchTaskBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -273,8 +292,10 @@ final class QueuePrefetcher {
 
     /// The song's answer: a recent one, the one already being asked for, or a
     /// new resolve that outlives the worker that started it.
-    private func resolve(_ track: Track, quality: String) async throws -> QueuePrefetchSource? {
-        let key = ResolutionKey(trackID: track.id, quality: quality)
+    private func resolve(_ track: Track, quality: String,
+                         excluding excluded: Set<AudioSourceID> = []) async throws -> QueuePrefetchSource? {
+        let key = ResolutionKey(trackID: track.id, quality: quality,
+                                excluded: excluded.map(\.rawValue).sorted().joined(separator: ","))
         let now = ProcessInfo.processInfo.systemUptime
         let task: Task<QueuePrefetchSource?, Error>
         switch resolutions[key] {
@@ -285,7 +306,13 @@ final class QueuePrefetcher {
             task = running
         default:
             let resolver = resolver
-            task = Task { try await resolver(track, quality) }
+            let excludingResolver = excludingResolver
+            task = Task {
+                if !excluded.isEmpty, let excludingResolver {
+                    return try await excludingResolver(track, quality, excluded)
+                }
+                return try await resolver(track, quality)
+            }
             resolutions[key] = .running(task)
         }
         do {
@@ -305,8 +332,23 @@ final class QueuePrefetcher {
     }
 
     /// An address that failed to download is not offered again.
-    private func forgetResolution(of trackID: Int, quality: String) {
-        resolutions[ResolutionKey(trackID: trackID, quality: quality)] = nil
+    private func forgetResolution(of trackID: Int, quality: String,
+                                  excluding excluded: Set<AudioSourceID> = []) {
+        let key = ResolutionKey(trackID: trackID, quality: quality,
+                                excluded: excluded.map(\.rawValue).sorted().joined(separator: ","))
+        resolutions[key] = nil
+    }
+
+    /// One tier below `quality`, for the slow-CDN downgrade. Spatial and
+    /// master tiers step down to lossless, lossless to exhigh, and so on.
+    static func downgradedQuality(_ quality: String) -> String? {
+        switch AudioQuality(rawValue: quality) {
+        case .jymaster, .sky, .jyeffect, .hires: return AudioQuality.lossless.rawValue
+        case .lossless: return AudioQuality.exhigh.rawValue
+        case .exhigh: return AudioQuality.higher.rawValue
+        case .higher: return AudioQuality.standard.rawValue
+        case .standard, nil: return nil
+        }
     }
 
     /// Drops the answers for songs that left the window, stopping those
@@ -339,54 +381,19 @@ final class QueuePrefetcher {
                 // Resolve gate: wait for the release (`update`); the song is
                 // not visited yet, so the resumed worker picks it up again.
                 guard !resolveHeld else { return }
-                guard let source = try await resolve(track, quality: request.quality) else {
-                    visitedTrackIDs.insert(track.id); continue
-                }
-                guard isCurrent(ticket) else { return }
-                // A better copy is already cached: nothing to fetch. Every
-                // skip below marks the song visited, or the loop would pick
-                // the same song again at once, forever.
-                guard try await cache.keeps(trackID: track.id, served: source.servedQuality) else {
-                    visitedTrackIDs.insert(track.id); continue
-                }
-                guard isCurrent(ticket) else { return }
-                // Became an explicit download meanwhile: leave it unvisited
-                // (the loop predicate excludes pending songs, so this still
-                // makes progress) and pick it up if that download is dropped.
-                guard !pendingDownloadTrackIDs.contains(track.id) else { continue }
-                let limitMB = await cacheLimitMB()
-                guard isCurrent(ticket) else { return }
-                // A song the cache could never hold is skipped; one the window
-                // has no room for ends the window.
-                guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else {
-                    visitedTrackIDs.insert(track.id); continue
-                }
-                guard source.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
-                // Download gate: the address is cached for a few minutes, so
-                // waiting here costs nothing when the gate opens.
-                guard !held else { return }
-                visitedTrackIDs.insert(track.id)
-                PlaybackDiagnostics.note("prefetch download start track=\(track.id)")
-                let stored: Int64?
-                do {
-                    stored = try await store(source, track: track, quality: request.quality, limitMB: limitMB,
-                                             allowsExpensiveNetwork: request.allowsExpensiveNetwork,
-                                             ticket: ticket, workerID: workerID)
-                } catch {
-                    if !(error is CancellationError), (error as? URLError)?.code != .cancelled {
-                        forgetResolution(of: track.id, quality: request.quality)
-                    }
-                    throw error
-                }
-                guard isCurrent(ticket) else { return }
-                guard let stored else {
-                    PlaybackDiagnostics.note("prefetch download stop track=\(track.id) not kept")
+                switch try await fetch(track, request: request, ticket: ticket, workerID: workerID) {
+                case .stored(let stored):
+                    windowBytes += stored
+                    await completion(track)
+                    if isCurrent(ticket) { completedTrackIDs.append(track.id) }
+                case .skipped:
                     continue
+                case .windowStopped:
+                    windowStopped = true
+                    return
+                case .held:
+                    return
                 }
-                PlaybackDiagnostics.note("prefetch download complete track=\(track.id) bytes=\(stored)")
-                windowBytes += stored
-                await completion(track)
-                if isCurrent(ticket) { completedTrackIDs.append(track.id) }
             } catch {
                 // A gate-cancelled (or replaced) worker returns here with its
                 // song already un-visited by `cancelDownloadForGate`, so the
@@ -399,6 +406,96 @@ final class QueuePrefetcher {
                 // Network trouble ends this window rather than retrying on a
                 // playback timer; an unavailable song only consumes its slot.
                 if error is URLError { windowStopped = true; return }
+            }
+        }
+    }
+
+    private enum FetchOutcome {
+        case stored(Int64)
+        case skipped
+        case windowStopped
+        case held
+    }
+
+    /// One song, with the slow-CDN ladder: the first transfer that trips
+    /// the watchdog (see `PrefetchTransfer`) excludes its source and asks
+    /// the others at the same tier; a second slow transfer downgrades one
+    /// tier and asks again. Partial bytes are kept on disk keyed by song
+    /// and tier, so every retry — and a later window or gate reopening —
+    /// resumes instead of starting over. A song that is still slow after
+    /// the ladder consumes its slot like any other failure.
+    private func fetch(_ track: Track, request: QueuePrefetchRequest,
+                       ticket: Int, workerID: Int) async throws -> FetchOutcome {
+        var quality = request.quality
+        var excluded: Set<AudioSourceID> = []
+        var slowTrips = 0
+        while true {
+            guard let source = try await resolve(track, quality: quality, excluding: excluded) else {
+                visitedTrackIDs.insert(track.id)
+                return .skipped
+            }
+            guard isCurrent(ticket) else { return .held }
+            // A better copy is already cached: nothing to fetch. Every
+            // skip below marks the song visited, or the loop would pick
+            // the same song again at once, forever.
+            guard try await cache.keeps(trackID: track.id, served: source.servedQuality) else {
+                visitedTrackIDs.insert(track.id)
+                return .skipped
+            }
+            guard isCurrent(ticket) else { return .held }
+            // Became an explicit download meanwhile: leave it unvisited
+            // (the loop predicate excludes pending songs, so this still
+            // makes progress) and pick it up if that download is dropped.
+            guard !pendingDownloadTrackIDs.contains(track.id) else { return .skipped }
+            let limitMB = await cacheLimitMB()
+            guard isCurrent(ticket) else { return .held }
+            // A song the cache could never hold is skipped; one the window
+            // has no room for ends the window.
+            guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else {
+                visitedTrackIDs.insert(track.id)
+                return .skipped
+            }
+            guard source.byteCount <= limits.bytes - windowBytes else { return .windowStopped }
+            // Download gate: the address is cached for a few minutes, so
+            // waiting here costs nothing when the gate opens.
+            guard !held else { return .held }
+            visitedTrackIDs.insert(track.id)
+            PlaybackDiagnostics.note("prefetch download start track=\(track.id) quality=\(quality)"
+                + (excluded.isEmpty ? "" : " excluding=\(excluded.map(\.rawValue).sorted())"))
+            do {
+                let stored = try await store(source, track: track, quality: quality, limitMB: limitMB,
+                                             allowsExpensiveNetwork: request.allowsExpensiveNetwork,
+                                             ticket: ticket, workerID: workerID)
+                guard isCurrent(ticket) else { return .held }
+                guard let stored else {
+                    PlaybackDiagnostics.note("prefetch download stop track=\(track.id) not kept")
+                    return .skipped
+                }
+                PlaybackDiagnostics.note("prefetch download complete track=\(track.id) bytes=\(stored)")
+                return .stored(stored)
+            } catch let slow as PrefetchSlowError {
+                guard isCurrent(ticket) else { throw slow }
+                slowTrips += 1
+                forgetResolution(of: track.id, quality: quality, excluding: excluded)
+                PlaybackDiagnostics.note("prefetch slow track=\(track.id) source=\(source.sourceID?.rawValue ?? "?") "
+                    + "bytes=\(slow.bytes) in \(Int(slow.seconds))s trip=\(slowTrips)")
+                if slowTrips == 1 {
+                    // Switch source at the same tier.
+                    if let sourceID = source.sourceID { excluded.insert(sourceID) }
+                    continue
+                }
+                if slowTrips == 2, let downgraded = Self.downgradedQuality(quality) {
+                    // Downgrade one tier; the slow source stays excluded.
+                    quality = downgraded
+                    PlaybackDiagnostics.note("prefetch downgrade track=\(track.id) to=\(quality)")
+                    continue
+                }
+                throw slow
+            } catch {
+                if !(error is CancellationError), (error as? URLError)?.code != .cancelled {
+                    forgetResolution(of: track.id, quality: quality, excluding: excluded)
+                }
+                throw error
             }
         }
     }
@@ -422,6 +519,14 @@ final class QueuePrefetcher {
             let lock = try ContentDecryption.fileLock(for: source.url)
             let remoteURL = ContentDecryption.remote(source.url)
             var urlRequest = URLRequest(url: NeteaseCDNHost.preferred(for: remoteURL))
+            // Partial-resume identity for the default downloader: partial
+            // bytes are kept per song+tier across restarts, gate holds and
+            // source switches. Injected downloaders ignore these headers.
+            urlRequest.setValue("\(track.id)|\(quality)|\(source.servedQuality ?? "")",
+                                forHTTPHeaderField: "X-Coda-Prefetch-Key")
+            if source.byteCount > 0 {
+                urlRequest.setValue("\(source.byteCount)", forHTTPHeaderField: "X-Coda-Prefetch-Bytes")
+            }
             urlRequest.allowsExpensiveNetworkAccess = allowsExpensiveNetwork
             urlRequest.allowsConstrainedNetworkAccess = false
             if lock != nil {
@@ -519,10 +624,30 @@ final class QueuePrefetcher {
     /// to playback, which knows how to fall back. An encrypted custom-source
     /// file arrives as its decrypted local copy, which the cache takes as it is.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
+        try await resolveSongURL(track: track, quality: quality, excluding: [])
+    }
+
+    static func resolveSongURLExcluding(track: Track, quality: String,
+                                        excluding excluded: Set<AudioSourceID>) async throws -> QueuePrefetchSource? {
+        try await resolveSongURL(track: track, quality: quality, excluding: excluded)
+    }
+
+    private static func resolveSongURL(track: Track, quality: String,
+                                       excluding excluded: Set<AudioSourceID>) async throws -> QueuePrefetchSource? {
         await MainActor.run { PlatformCatalogStore.shared.restore(track) }
         // Behind playback in the custom sources' queue (`CustomSourcePriority`).
+        // The goal carries the requested tier so a downgrade really asks
+        // for the lower tier instead of climbing back to the preferred one.
+        // Only a downgraded tier overrides the goal; the ordinary request
+        // keeps the exact playback goal (spatial preference included).
+        let goalOverride: QualityRace.Goal? = await MainActor.run {
+            quality == SettingsManager.shared.preferredPlaybackQuality.rawValue
+                ? nil
+                : QualityRace.Goal(wanted: AudioQuality(rawValue: quality) ?? .exhigh, strict: true)
+        }
         let resolution = await CustomSourcePriority.$current.withValue(.prefetch) {
-            await PlaybackSourceResolver.resolve(track, purpose: .prefetch)
+            await PlaybackSourceResolver.resolve(track, excluding: excluded, purpose: .prefetch,
+                                                 goalOverride: goalOverride)
         }
         if let source = resolution.external {
             let byteCount = source.url.isFileURL
@@ -530,7 +655,8 @@ final class QueuePrefetcher {
             return .init(url: source.url, servedQuality: source.quality?.rawValue, byteCount: byteCount,
                          fileExtension: source.url.pathExtension.isEmpty ? nil : source.url.pathExtension,
                          cacheSource: .external(source.displayName), servedBitrate: source.bitrate,
-                         origin: AudioCacheOrigin(sourceID: source.id, pin: source.pin, bestFor: Self.goal(quality)))
+                         origin: AudioCacheOrigin(sourceID: source.id, pin: source.pin, bestFor: Self.goal(quality)),
+                         sourceID: source.id)
         }
         guard let data = resolution.data, !resolution.isTrial, let url = resolution.url else { return nil }
         let byteCount = url.isFileURL
@@ -539,7 +665,8 @@ final class QueuePrefetcher {
         let ext = url.isFileURL && !url.pathExtension.isEmpty ? url.pathExtension : data.type
         return .init(url: url, servedQuality: data.level, byteCount: byteCount, fileExtension: ext,
                      cacheSource: .netease, servedBitrate: data.br > 0 ? data.br : nil,
-                     origin: AudioCacheOrigin(bestFor: Self.goal(quality)))
+                     origin: AudioCacheOrigin(bestFor: Self.goal(quality)),
+                     sourceID: AudioSourceID(platform: track.provider))
     }
 
     /// The goal prefetch fills the cache for: the playback goal, at the
@@ -554,6 +681,387 @@ final class QueuePrefetcher {
     static func keepPlaybackData(track: Track) async {
         await OfflineMetadataStore.shared.keepPlaybackData(track: track, scope: DownloadManager.scope)
         await DownloadManager.shared.refreshCachedTracks()
+    }
+}
+
+/// A prefetch transfer tripped the speed watchdog: the CDN node is
+/// delivering far below realtime, so waiting would take minutes. Partial
+/// bytes stay on disk for the retry.
+struct PrefetchSlowError: Error {
+    let bytes: Int64
+    let seconds: Double
+}
+
+/// Resumable prefetch download with a speed watchdog.
+///
+/// Bytes append to a `.part` file keyed by song+tier under Caches, with a
+/// sidecar recording the total length and ETag. A later attempt — gate
+/// reopening, a new window, a source switch at the same tier — sends
+/// `Range`/`If-Range` and appends only on a verified `206`; a `200`
+/// restarts from zero (appending a full body would corrupt the file),
+/// and a `416` with a complete partial finalizes it. The watchdog trips
+/// when, after a grace period, throughput stays below a floor or no data
+/// arrives at all, so a hung CDN node costs seconds, not minutes.
+private final class PrefetchTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let request: URLRequest
+    private let key: String
+    private let expectedBytes: Int64
+    private let partialURL: URL
+    private let metadataURL: URL
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var handle: FileHandle?
+    private var response: HTTPURLResponse?
+    private var existingBytes: Int64 = 0
+    private var receivedBytes: Int64 = 0
+    private var totalBytes: Int64 = 0
+    private var beganAt = ProcessInfo.processInfo.systemUptime
+    private var lastDataAt = ProcessInfo.processInfo.systemUptime
+    private var slowTripped = false
+    private var cancelled = false
+    private var finished = false
+    private var watchdog: DispatchSourceTimer?
+
+    /// Grace before the watchdog judges throughput, the floor it must
+    /// beat, and the no-data stall that trips it outright.
+    private static let graceSeconds: Double = 15
+    private static let floorBytesPerSecond: Double = 48 * 1024
+    private static let stallSeconds: Double = 12
+
+    init(request: URLRequest, key: String, expectedBytes: Int64) {
+        self.request = request
+        self.key = key
+        self.expectedBytes = expectedBytes
+        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CodaPrefetchPartial", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let name = Self.stableName(for: key)
+        partialURL = directory.appendingPathComponent("\(name).part")
+        metadataURL = directory.appendingPathComponent("\(name).json")
+        super.init()
+        Self.prunePartials(in: directory)
+    }
+
+    private static func stableName(for key: String) -> String {
+        // FNV-1a: stable across launches, no crypto needed for a filename.
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        return String(hash, radix: 16)
+    }
+
+    private static func prunePartials(in directory: URL) {
+        let manager = FileManager.default
+        guard let files = try? manager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        let cutoff = Date().addingTimeInterval(-7 * 86_400)
+        for file in files {
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate
+            if let modified, modified < cutoff { try? manager.removeItem(at: file) }
+        }
+    }
+
+    private struct Metadata: Codable {
+        var totalBytes: Int64
+        var eTag: String?
+    }
+
+    private func loadMetadata() -> Metadata? {
+        guard let data = try? Data(contentsOf: metadataURL) else { return nil }
+        return try? JSONDecoder().decode(Metadata.self, from: data)
+    }
+
+    private func saveMetadata(total: Int64, eTag: String?) {
+        let metadata = Metadata(totalBytes: total, eTag: eTag)
+        if let data = try? JSONEncoder().encode(metadata) {
+            try? data.write(to: metadataURL)
+        }
+    }
+
+    func run() async throws -> (URL, URLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                self.continuation = continuation
+                let alreadyCancelled = cancelled
+                lock.unlock()
+                if alreadyCancelled {
+                    finish(.failure(CancellationError()))
+                    return
+                }
+                start()
+            }
+        } onCancel: {
+            cancel()
+        }
+    }
+
+    private func start() {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        lock.unlock()
+        if alreadyCancelled {
+            finish(.failure(CancellationError()))
+            return
+        }
+        var request = request
+        let manager = FileManager.default
+        existingBytes = Int64((try? partialURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        let metadata = loadMetadata()
+        if let metadata, metadata.totalBytes > 0 { totalBytes = metadata.totalBytes }
+        if expectedBytes > 0, totalBytes == 0 { totalBytes = expectedBytes }
+        // The source now reports a different total than the partial was
+        // fetched under: a different encode, whose bytes must not be
+        // appended to. Start clean.
+        if existingBytes > 0, let metadata, metadata.totalBytes > 0,
+           expectedBytes > 0, expectedBytes != metadata.totalBytes {
+            truncatePartial()
+            existingBytes = 0
+            totalBytes = expectedBytes
+        }
+        // A partial at or past the known total cannot be appended to;
+        // the Range request below answers 416 and finalizes, or the
+        // server disagrees and we restart clean.
+        if existingBytes > 0 {
+            request.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
+            if let eTag = metadata?.eTag {
+                request.setValue(eTag, forHTTPHeaderField: "If-Range")
+            }
+        }
+        if !manager.fileExists(atPath: partialURL.path) {
+            manager.createFile(atPath: partialURL.path, contents: nil)
+        }
+        let configuration = URLSessionConfiguration.default
+        configuration.networkServiceType = .background
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        lock.lock()
+        self.session = session
+        let dataTask = session.dataTask(with: request)
+        dataTask.priority = 0.1
+        task = dataTask
+        beganAt = ProcessInfo.processInfo.systemUptime
+        lastDataAt = beganAt
+        lock.unlock()
+        startWatchdog()
+        dataTask.resume()
+    }
+
+    private func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = task
+        lock.unlock()
+        task?.cancel()
+    }
+
+    private func startWatchdog() {
+        let timer = DispatchSource.makeTimerSource(
+            queue: DispatchQueue(label: "wow.caicai.coda.prefetch-watchdog"))
+        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in self?.watchdogTick() }
+        watchdog = timer
+        timer.resume()
+    }
+
+    private func watchdogTick() {
+        lock.lock()
+        let done = finished
+        let elapsed = ProcessInfo.processInfo.systemUptime - beganAt
+        let received = receivedBytes
+        let stalled = ProcessInfo.processInfo.systemUptime - lastDataAt
+        let nearComplete = totalBytes > 0 && existingBytes + received >= totalBytes - 512 * 1024
+        let task = task
+        lock.unlock()
+        guard !done, !nearComplete, elapsed >= Self.graceSeconds else { return }
+        let rate = Double(received) / max(elapsed, 1)
+        guard rate < Self.floorBytesPerSecond || stalled >= Self.stallSeconds else { return }
+        lock.lock()
+        slowTripped = true
+        lock.unlock()
+        task?.cancel()
+    }
+
+    // MARK: - URLSessionDataDelegate
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(.failure(URLError(.badServerResponse)))
+            return
+        }
+        lock.lock()
+        self.response = http
+        lock.unlock()
+        switch http.statusCode {
+        case 206:
+            // Append only when the range starts exactly where we left off.
+            let range = http.value(forHTTPHeaderField: "Content-Range") ?? ""
+            let start = Self.contentRangeStart(range)
+            guard start == existingBytes else {
+                completionHandler(.cancel)
+                truncatePartial()
+                finish(.failure(URLError(.badServerResponse)))
+                return
+            }
+            if let total = Self.contentRangeTotal(range) { totalBytes = total }
+            openHandle(append: true)
+            saveMetadata(total: totalBytes, eTag: http.value(forHTTPHeaderField: "ETag"))
+            completionHandler(.allow)
+        case 200:
+            // Full body: restart from zero rather than append.
+            if http.expectedContentLength > 0 { totalBytes = http.expectedContentLength }
+            truncatePartial()
+            existingBytes = 0
+            openHandle(append: false)
+            saveMetadata(total: totalBytes, eTag: http.value(forHTTPHeaderField: "ETag"))
+            completionHandler(.allow)
+        case 416:
+            completionHandler(.cancel)
+            let range = http.value(forHTTPHeaderField: "Content-Range") ?? ""
+            if let total = Self.contentRangeTotal(range), existingBytes >= total, total > 0 {
+                totalBytes = total
+                finishSuccess(http)
+            } else {
+                truncatePartial()
+                finish(.failure(URLError(.badServerResponse)))
+            }
+        default:
+            // Let the caller see the refusal status; no body is kept.
+            completionHandler(.cancel)
+            let empty = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+            FileManager.default.createFile(atPath: empty.path, contents: nil)
+            finish(.success((empty, http)))
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        receivedBytes += Int64(data.count)
+        lastDataAt = ProcessInfo.processInfo.systemUptime
+        let handle = handle
+        lock.unlock()
+        try? handle?.write(contentsOf: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let slow = slowTripped
+        let wasCancelled = cancelled
+        let received = receivedBytes
+        let elapsed = ProcessInfo.processInfo.systemUptime - beganAt
+        let http = response
+        lock.unlock()
+        closeHandle()
+        if slow {
+            finish(.failure(PrefetchSlowError(bytes: existingBytes + received, seconds: elapsed)))
+            return
+        }
+        if let error {
+            // Partial bytes stay for the next attempt.
+            if wasCancelled || (error as? URLError)?.code == .cancelled {
+                finish(.failure(CancellationError()))
+            } else {
+                finish(.failure(error))
+            }
+            return
+        }
+        guard let http else {
+            finish(.failure(URLError(.badServerResponse)))
+            return
+        }
+        // A short body is not a complete song: keep the partial and fail,
+        // so the retry resumes instead of caching a truncated file.
+        let size = Int64((try? partialURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        if totalBytes > 0, size < totalBytes {
+            finish(.failure(URLError(.networkConnectionLost)))
+            return
+        }
+        finishSuccess(http)
+    }
+
+    // MARK: - Finishing
+
+    private func finishSuccess(_ http: HTTPURLResponse) {
+        closeHandle()
+        // A 416-finalized partial is a complete file; report it as the 200
+        // it stands for, or the caller's status check would discard it.
+        let http = (200..<300).contains(http.statusCode) ? http
+            : HTTPURLResponse(url: http.url ?? request.url ?? partialURL, statusCode: 200,
+                              httpVersion: nil,
+                              headerFields: http.mimeType.map { ["Content-Type": $0] }) ?? http
+        let kept = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.moveItem(at: partialURL, to: kept)
+            try? FileManager.default.removeItem(at: metadataURL)
+            finish(.success((kept, http)))
+        } catch {
+            finish(.failure(error))
+        }
+    }
+
+    private func finish(_ result: Result<(URL, URLResponse), Error>) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let continuation = continuation
+        self.continuation = nil
+        let session = session
+        self.session = nil
+        let watchdog = watchdog
+        self.watchdog = nil
+        lock.unlock()
+        watchdog?.cancel()
+        session?.invalidateAndCancel()
+        continuation?.resume(with: result)
+    }
+
+    private func openHandle(append: Bool) {
+        closeHandle()
+        let handle = try? FileHandle(forWritingTo: partialURL)
+        if append { handle?.seekToEndOfFile() } else { handle?.truncateFile(atOffset: 0) }
+        lock.lock()
+        self.handle = handle
+        lock.unlock()
+    }
+
+    private func closeHandle() {
+        lock.lock()
+        let handle = handle
+        self.handle = nil
+        lock.unlock()
+        try? handle?.synchronize()
+        try? handle?.close()
+    }
+
+    private func truncatePartial() {
+        closeHandle()
+        try? FileManager.default.removeItem(at: partialURL)
+        FileManager.default.createFile(atPath: partialURL.path, contents: nil)
+        try? FileManager.default.removeItem(at: metadataURL)
+    }
+
+    /// `bytes 100-199/500` → 100; `bytes */500` → nil.
+    private static func contentRangeStart(_ value: String) -> Int64? {
+        guard value.hasPrefix("bytes ") else { return nil }
+        let rest = value.dropFirst(6)
+        guard let dash = rest.firstIndex(of: "-") else { return nil }
+        return Int64(rest[..<dash])
+    }
+
+    private static func contentRangeTotal(_ value: String) -> Int64? {
+        guard let slash = value.lastIndex(of: "/") else { return nil }
+        return Int64(value[value.index(after: slash)...])
     }
 }
 

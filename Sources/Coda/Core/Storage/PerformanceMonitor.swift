@@ -43,6 +43,7 @@ public final class PerformanceMonitor {
     public func start() {
         guard !started else { return }
         started = true
+        ForegroundDiagnostics.start()
         pthread_threadid_np(nil, &mainThreadID)
         #if os(iOS)
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -107,6 +108,12 @@ public final class PerformanceMonitor {
     }
 
     private func setForeground(_ value: Bool) {
+        ForegroundDiagnostics.trace(value ? "performanceMonitor foreground" : "performanceMonitor background") {
+            setForegroundLocked(value)
+        }
+    }
+
+    private func setForegroundLocked(_ value: Bool) {
         guard value != foreground else { return }
         // 先把上一段（前台或后台）结清，再开始新的一段。
         if let delta = sample() { window.add(delta) }

@@ -343,6 +343,10 @@ final class PlayerService: ObservableObject {
                                 awake: Duration, lastTick: ContinuousClock.Instant)?
     /// Automatic restarts spent on the current song by the stall watchdog.
     private var stallRecoveries: (trackID: Int, count: Int)?
+    /// Backup-source switches spent on the current song after repeated
+    /// rebuffering, and when the last one started (cooldown).
+    private var rebufferSwitches: (trackID: Int, count: Int, lastAt: TimeInterval)?
+    private var rebufferSwitchInFlight = false
 
     /// Live playback position straight from the player, for smooth per-frame
     /// karaoke highlighting (the published `progress` is intentionally coarse).
@@ -541,8 +545,10 @@ final class PlayerService: ObservableObject {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    PlaybackDiagnostics.note("app \(label) playing=\(self.isPlaying) engine=\(self.engine.state) "
-                        + "resolving=\(self.trackResolution != nil) at=\(Int(self.progress))")
+                    ForegroundDiagnostics.trace("playerService \(label)") {
+                        PlaybackDiagnostics.note("app \(label) playing=\(self.isPlaying) engine=\(self.engine.state) "
+                            + "resolving=\(self.trackResolution != nil) at=\(Int(self.progress))")
+                    }
                 }
             }
         }
@@ -1954,6 +1960,8 @@ final class PlayerService: ObservableObject {
         externalSource = nil
         currentExternalSourceID = nil
         attempts.reset()
+        rebufferSwitches = nil
+        rebufferSwitchInFlight = false
         playbackFailure = nil
         isTrial = false
         lyrics = nil
@@ -2043,8 +2051,9 @@ final class PlayerService: ObservableObject {
         checkQishuiPrefetch()
     }
 
-    /// Downloads first, then the song cache, then every enabled source at
-    /// once (`PlaybackSourceResolver`). A local copy plays when it serves the
+    /// Downloads first (any tier: an explicit download is never gated),
+    /// then the song cache, then every enabled source at once
+    /// (`PlaybackSourceResolver`). A cached copy plays when it serves the
     /// expected tier, or was lately found as good as anything the sources had
     /// for it (`BestOfferMemory`, `AudioCacheMetadata.bestFor`); otherwise
     /// the sources are asked, and a local copy at least as good as their best
@@ -2064,7 +2073,10 @@ final class PlayerService: ObservableObject {
         streamOrigin = AudioCacheOrigin(bestFor: attempts.excluded.isEmpty ? goal : nil)
 
         // A downloaded copy beats the network, and is all there is without one.
-        if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease, goal: goal) {
+        // It is the listener's explicit choice — often downloaded precisely
+        // because no higher tier exists — so it plays at once at whatever
+        // tier it is, never gated behind the quality goal or the source race.
+        if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease) {
             await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
             return
         }
@@ -2091,7 +2103,7 @@ final class PlayerService: ObservableObject {
                                                         prefersLocalCopy: !skipsLocalCopies, resumeAt: resumeAt) else { return }
         if resolution.url == nil || resolution.isTrial {
             // No full stream anywhere: any local copy beats a preview.
-            if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
+            if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation) {
                 await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
                 return
             }
@@ -2568,7 +2580,7 @@ final class PlayerService: ObservableObject {
                                    requiresActivePlayback: Bool, resumeAt: TimeInterval) {
         Task {
             if let reason, ConnectivityFailure.matches(reason),
-               let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
+               let lease = await acquireOfflineLease(for: track, generation: generation) {
                 await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
                 return
             }
@@ -2979,9 +2991,11 @@ final class PlayerService: ObservableObject {
         let settings = SettingsManager.shared
         let wanted = settings.preferredPlaybackQuality.rawValue
         let goal = QualityRace.Goal.current
+        // Downloaded copies play directly here too (see `resolveAndLoad`):
+        // no quality gate on an explicit download.
         if let lease = try? await OfflineStore.shared.acquire(
             accountScope: DownloadManager.scope, trackID: track.id, preferredQuality: wanted,
-            accepts: await downloadFilter(for: track, goal: goal)) {
+            accepts: nil) {
             return AutoMixIncomingSource(
                 source: PlaybackSource(url: lease.url, format: lease.url.pathExtension),
                 isLocal: true,
@@ -3366,6 +3380,7 @@ final class PlayerService: ObservableObject {
         case let .rebufferBegan(level, required, buffered, count):
             PlaybackDiagnostics.note("rebuffer began level=\(level) required=\(required)s "
                 + "buffered=\(String(format: "%.2f", buffered))s count=\(count) track=\(event.trackID ?? 0)")
+            if count >= 3 { switchSourceAfterRebuffering(count: count) }
         case let .rebufferEnded(durationSeconds, count):
             PlaybackDiagnostics.note("rebuffer ended after=\(String(format: "%.2f", durationSeconds))s count=\(count)")
         case let .lowWater(buffered):
@@ -3385,33 +3400,129 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    /// A downloaded copy of the track. Online it must match the chosen quality
-    /// or better; offline, any quality will do.
-    /// Which downloaded tiers are good enough for `goal`: one serving its
-    /// tier, or one at least as good as the best the sources lately had
-    /// (`BestOfferMemory`). Without a network every tier is.
-    private func downloadFilter(for track: Track, goal: QualityRace.Goal) async -> (@Sendable (String) -> Bool)? {
-        guard networkState.connected else { return nil }
-        let floor = await BestOfferMemory.shared.floor(trackID: track.id, goal: goal)
-        return { quality in
-            goal.meetsTier(AudioQuality(rawValue: quality)) || floor.map { AudioCache.rank(quality) >= $0 } == true
+    /// Repeated rebuffering on a remote stream: the CDN node serving it
+    /// cannot sustain realtime. Resolve a backup source first — the
+    /// current stream keeps buffering meanwhile — and only swap when a
+    /// backup actually answered, resuming at the live position. A local
+    /// download or cached copy is the best backup and needs no resolve.
+    /// At most two switches per song, 30 s apart, so a bad network does
+    /// not turn into source ping-pong.
+    private func switchSourceAfterRebuffering(count: Int) {
+        guard isPlaying, !rebufferSwitchInFlight, !autoMixStatus.isActive,
+              let track = currentTrack,
+              offlinePlaybackLease == nil, audioCacheLease == nil,
+              let currentURL = currentAudioURL, !currentURL.isFileURL else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let spent = rebufferSwitches?.trackID == track.id ? rebufferSwitches : nil
+        guard (spent?.count ?? 0) < 2, now - (spent?.lastAt ?? 0) >= 30 else { return }
+        rebufferSwitches = (track.id, (spent?.count ?? 0) + 1, now)
+        rebufferSwitchInFlight = true
+        let generation = resolveGeneration
+        let position = livePlaybackTime
+        let sourceID = currentExternalSourceID ?? AudioSourceID(platform: track.provider)
+        let pin = pinnedSource.flatMap { $0.trackID == track.id ? $0.pin : nil }
+        PlaybackDiagnostics.note("rebuffer switch \(track.id) count=\(count) "
+            + "from=\(sourceID?.rawValue ?? "official") host=\(currentURL.host ?? "?") at=\(Int(position))")
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.rebufferSwitchInFlight = false }
+            // Local copies first: no network, no race.
+            if let lease = await self.acquireOfflineLease(for: track, generation: generation) {
+                guard generation == self.resolveGeneration, self.currentTrack?.id == track.id else {
+                    try? await OfflineStore.shared.release(lease)
+                    return
+                }
+                self.cancelAutoMixPreparation()
+                await self.playOfflineFile(lease, for: track, generation: generation,
+                                           resumeAt: max(position, self.livePlaybackTime))
+                return
+            }
+            guard generation == self.resolveGeneration, self.currentTrack?.id == track.id,
+                  self.isPlaying else { return }
+            if SettingsManager.shared.enableAudioCache,
+               await self.loadFallbackCache(for: track, generation: generation,
+                                            resumeAt: max(position, self.livePlaybackTime)) {
+                return
+            }
+            guard generation == self.resolveGeneration, self.currentTrack?.id == track.id,
+                  self.isPlaying else { return }
+            // Exclude the slow source, then resolve a backup. Custom
+            // sources step down a script/tier instead of losing the whole
+            // custom entry (`StreamAttempts.streamFailed`).
+            if let sourceID {
+                await self.attempts.streamFailed(sourceID, pin: pin, track: track,
+                                                 error: URLError(.timedOut))
+            }
+            guard generation == self.resolveGeneration, self.currentTrack?.id == track.id,
+                  self.isPlaying else { return }
+            let official = self.currentExternalSourceID == nil
+                ? PlaybackSourceResolver.Official(error: URLError(.timedOut)) : nil
+            let resolution = await PlaybackSourceResolver.resolve(
+                track, official: official, excluding: self.attempts.excluded)
+            guard generation == self.resolveGeneration, self.currentTrack?.id == track.id,
+                  self.isPlaying else { return }
+            self.attempts.resolved(resolution.attemptedSources)
+            let resumeAt = max(position, self.livePlaybackTime)
+            if let external = resolution.external {
+                self.cancelAutoMixPreparation()
+                self.currentExternalSourceID = external.id
+                self.pinnedSource = external.pin.map { PinnedPlaybackSource(trackID: track.id, pin: $0) }
+                self.streamOrigin = AudioCacheOrigin(sourceID: external.id, pin: external.pin,
+                                                     bestFor: nil)
+                self.externalSource = external.displayName
+                self.externalQualityTitle = external.title
+                self.externalBitrate = external.bitrate
+                self.reportingBitrate = external.bitrate.map { $0 / 1000 }
+                self.servedQishuiQualityOption = nil
+                self.servedQuality = external.quality?.rawValue
+                self.isTrial = false
+                let result = await self.loadResolvedURL(track, url: external.url, durationMS: nil,
+                                                        generation: generation, resumeAt: resumeAt)
+                if case .failed = result, generation == self.resolveGeneration {
+                    await self.attempts.streamFailed(external.id, pin: external.pin,
+                                                     track: track, error: self.engine.error)
+                    self.currentExternalSourceID = nil
+                    self.externalSource = nil
+                    self.openAnotherSource(track, generation: generation, reason: nil,
+                                           requiresActivePlayback: true, resumeAt: resumeAt)
+                }
+                return
+            }
+            if let url = resolution.url, !resolution.isTrial {
+                self.cancelAutoMixPreparation()
+                self.currentExternalSourceID = nil
+                self.externalSource = nil
+                self.externalQualityTitle = nil
+                self.externalBitrate = nil
+                self.servedQuality = resolution.data?.resolvedAudioQuality?.rawValue
+                    ?? resolution.data?.level
+                self.reportingBitrate = resolution.data.flatMap { $0.br > 0 ? $0.br / 1000 : nil }
+                let result = await self.loadResolvedURL(track, url: url,
+                                                        durationMS: resolution.data?.time,
+                                                        generation: generation, resumeAt: resumeAt)
+                if case .failed = result, generation == self.resolveGeneration {
+                    self.openAnotherSource(track, generation: generation, reason: nil,
+                                           requiresActivePlayback: true, resumeAt: resumeAt)
+                }
+                return
+            }
+            // No backup answered: keep the slow stream rather than skip.
+            PlaybackDiagnostics.note("rebuffer switch \(track.id) no backup; keeping current stream")
         }
     }
 
-    /// A downloaded copy of the song to play. With a `goal` and a network,
-    /// only one good enough for it: one serving the goal's tier, or one at
-    /// least as good as the best the sources lately had (`BestOfferMemory`).
-    /// Otherwise any tier, the best first.
+    /// A downloaded copy of the song to play, any tier, the best first.
+    /// A download is the listener's explicit choice and is never gated
+    /// behind the quality goal: it often exists precisely because no
+    /// higher tier could be had, and gating it once made a downloaded
+    /// song wait through a full source race before playing the local file.
     private func acquireOfflineLease(for track: Track, generation: Int, reusing lease: OfflinePlaybackLease? = nil,
-                                     goal: QualityRace.Goal? = nil,
-                                     anyQuality: Bool = false) async -> OfflinePlaybackLease? {
+                                     goal: QualityRace.Goal? = nil) async -> OfflinePlaybackLease? {
         var lease = lease
         if lease == nil {
-            var accepts: (@Sendable (String) -> Bool)?
-            if !anyQuality, let goal { accepts = await downloadFilter(for: track, goal: goal) }
             lease = try? await OfflineStore.shared.acquire(accountScope: DownloadManager.scope, trackID: track.id,
                 preferredQuality: (goal?.wanted ?? SettingsManager.shared.preferredPlaybackQuality).rawValue,
-                accepts: accepts)
+                accepts: nil)
         }
         guard let lease else { return nil }
         guard generation == resolveGeneration else {
@@ -3442,7 +3553,7 @@ final class PlayerService: ObservableObject {
         clearEngine()
         releaseCurrentPlaybackResources()
         Task {
-            if let lease = await acquireOfflineLease(for: track, generation: recovery, anyQuality: true) {
+            if let lease = await acquireOfflineLease(for: track, generation: recovery) {
                 await playOfflineFile(lease, for: track, generation: recovery, resumeAt: position)
                 return
             }
