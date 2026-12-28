@@ -24,26 +24,49 @@ import UIKit
 ///   The cover travels as bytes, never a URL: riding, the phone sits
 ///   on the dashboard's hotspot, which has no internet to fetch from.
 ///
-/// Cadence: immediately on track change, play/pause, seek and lyric
-/// line change; heartbeat every 2s while playing, 5s while paused
-/// (for as long as the process lives — a long pause lets iOS suspend
-/// Coda, the packets stop, and the receiver times the card out).
-/// Turning the setting off, clearing the track, or terminating sends
-/// "bye" so the card falls back at once instead of waiting out the
-/// timeout. Nothing here touches playback; with the setting off the
-/// pusher sends nothing and holds no socket.
+/// Scheme C (2026-12-29): event-driven only, NO heartbeat. The old
+/// 2s/5s MainActor heartbeat Task was proven (push off = 20min
+/// background foreground-return fine; push on = process death between
+/// willEnterForeground and didBecomeActive) to kill Coda on
+/// foreground return after a long paused background. Sends happen
+/// only on track change, play/pause, seek, lyric line change, cover
+/// arrival, setting on, and didBecomeActive full sync. Progress is
+/// interpolated receiver-side from elapsed/ts/rate. Paused +
+/// background closes the socket and suspends sending until
+/// didBecomeActive; playing in background still sends events (audio
+/// keeps the process alive). Every state is also written as an App
+/// Group snapshot (group.wow.caicai.coda, same Apple ID signs both
+/// apps) + Darwin notification, so YadaFlow can read the last state
+/// even while Coda is suspended; if the group container is
+/// unavailable (signing without the entitlement) this silently
+/// no-ops and UDP events remain the channel. Cover travels only
+/// when its coverId changed (or on foreground full sync), never in
+/// every packet. Turning the setting off, clearing the track, or
+/// terminating sends "bye". Nothing here touches playback; with the
+/// setting off the pusher sends nothing and holds no socket.
 @MainActor
 final class YadaFlowPusher {
     static let shared = YadaFlowPusher()
 
-    private static let port: UInt16 = 48271
+    nonisolated private static let port: UInt16 = 48271
     private let session = UUID().uuidString
     private var seq = 0
     private weak var player: PlayerService?
     private var cancellables: Set<AnyCancellable> = []
-    private var heartbeatTask: Task<Void, Never>?
     private var coverTask: Task<Void, Never>?
-    private var socketFD: Int32 = -1
+    /// Socket + snapshot file I/O live in Transport on its own
+    /// serial queue, never on MainActor.
+    private let transport = Transport()
+    /// Paused in background: socket closed, sends suspended until
+    /// didBecomeActive. Playing again (remote/lock screen) clears it.
+    private var suspendedPaused = false
+    private var forceCoverNextSend = true
+    private var lastSentCoverID: String?
+    private var coverID: String?
+    private var coverJPEGData: Data?
+
+    nonisolated static let appGroupID = "group.wow.caicai.coda"
+    nonisolated static let darwinNotificationName = "wow.caicai.coda.yadaflow.state" 
 
     private var currentLyricLine: String?
     private var coverTrackID: Int?
@@ -79,8 +102,17 @@ final class YadaFlowPusher {
         player.$isPlaying
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.sendState() }
+            .sink { [weak self] playing in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.sendState()
+                    // Paused while backgrounded: deliver the pause
+                    // state, then go fully quiet (scheme C).
+                    if !playing, UIApplication.shared.applicationState == .background {
+                        self.suspendedPaused = true
+                        self.closeSocket()
+                    }
+                }
             }
             .store(in: &cancellables)
 
@@ -112,7 +144,7 @@ final class YadaFlowPusher {
 
         // Seek has no event of its own; a progress jump against the
         // predicted position is one. Throttled so scrubbing does not
-        // flood, and the heartbeat anchor heals anything missed.
+        // flood, and didBecomeActive full sync heals anything missed.
         player.clock.$progress
             .sink { [weak self] value in
                 MainActor.assumeIsolated { self?.progressSampled(value) }
@@ -126,12 +158,12 @@ final class YadaFlowPusher {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if on {
+                        self.suspendedPaused = false
+                        self.forceCoverNextSend = true
                         if let track = self.player?.currentTrack { self.fetchCover(for: track) }
                         self.sendState()
-                        self.startHeartbeat()
                     } else {
                         self.sendBye()
-                        self.stopHeartbeat()
                         self.coverTask?.cancel()
                         self.closeSocket()
                     }
@@ -144,10 +176,39 @@ final class YadaFlowPusher {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.sendBye() }
         }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.enabled else { return }
+                // Snapshot the latest elapsed before going quiet.
+                self.sendState()
+                if self.player?.isPlaying != true {
+                    self.suspendedPaused = true
+                    self.closeSocket()
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.enabled else { return }
+                // Full sync after foreground return; nothing heavy in
+                // willEnterForeground (the proven death window).
+                self.suspendedPaused = false
+                self.forceCoverNextSend = true
+                if self.coverBase64 == nil, let track = self.player?.currentTrack {
+                    self.fetchCover(for: track)
+                }
+                self.sendState()
+            }
+        }
 
         if enabled {
             if let track = player.currentTrack { fetchCover(for: track) }
-            startHeartbeat()
+            // Paused-open fills the dashboard card at once (sun usage).
+            sendState()
         }
     }
 
@@ -158,6 +219,8 @@ final class YadaFlowPusher {
         coverTask?.cancel()
         coverTrackID = track?.id
         coverBase64 = nil
+        coverID = nil
+        coverJPEGData = nil
         coverLongestSide = 0
         coverSendsRemaining = 0
         lastProgressSample = nil
@@ -165,7 +228,7 @@ final class YadaFlowPusher {
         if let track {
             fetchCover(for: track)
             // sendState reads player.currentTrack, still the old track
-            // during willSet; the cover send + heartbeat heal it, and
+            // during willSet; the cover send + didBecomeActive sync heal it, and
             // fetchCover's sync cache hit already sends the new cover
             // only if currentTrack matches — defer one runloop so the
             // new track is installed before sending.
@@ -174,7 +237,6 @@ final class YadaFlowPusher {
                 if self.coverBase64 == nil { self.fetchCover(for: track) }
                 self.sendState()
             }
-            startHeartbeat()
         } else {
             // Queue cleared: fall back now, not at the timeout.
             sendBye()
@@ -191,24 +253,6 @@ final class YadaFlowPusher {
         guard abs(value - predicted) > 1.2, now - lastSeekSendUptime > 0.5 else { return }
         lastSeekSendUptime = now
         sendState()
-    }
-
-    private func startHeartbeat() {
-        heartbeatTask?.cancel()
-        heartbeatTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                let playing = self?.player?.isPlaying ?? false
-                try? await Task.sleep(for: .seconds(playing ? 2 : 5))
-                guard !Task.isCancelled, let self, enabled,
-                      player?.currentTrack != nil else { continue }
-                sendState()
-            }
-        }
-    }
-
-    private func stopHeartbeat() {
-        heartbeatTask?.cancel()
-        heartbeatTask = nil
     }
 
     // MARK: - Cover
@@ -263,8 +307,8 @@ final class YadaFlowPusher {
         guard let data = rendered.jpegData(compressionQuality: 0.72) else { return }
         coverLongestSide = longest
         coverBase64 = data.base64EncodedString()
-        // A few immediate sends (one datagram can still be lost),
-        // then the ~10s heartbeat refresh takes over.
+        coverJPEGData = data
+        coverID = Self.coverIdentifier(trackID: trackID, data: data)
         coverSendsRemaining = 3
         sendState()
     }
@@ -273,6 +317,12 @@ final class YadaFlowPusher {
 
     private func sendState() {
         guard enabled, let player, let track = player.currentTrack else { return }
+        if suspendedPaused {
+            // Remote/lock-screen play while backgrounded resumes
+            // event sending; anything else stays quiet.
+            guard player.isPlaying else { return }
+            suspendedPaused = false
+        }
         let now = ProcessInfo.processInfo.systemUptime
         seq += 1
         var packet: [String: Any] = [
@@ -294,15 +344,20 @@ final class YadaFlowPusher {
             "playing": player.isPlaying,
         ]
         packet["lyric"] = currentLyricLine ?? NSNull()
-        // Every packet carries the current cover: ~9KB at 2s cadence
-        // is cheap on loopback, and a receiver that started mid-song
-        // or missed the first sends still gets artwork. The old
-        // first-3-then-10s gate lost covers when the async fetch
-        // landed after a track change had already consumed the sends.
-        if let coverBase64, coverTrackID == track.id {
+        if let coverID, coverTrackID == track.id {
+            packet["coverId"] = coverID
+        }
+        // Cover bytes only when coverId changed, on foreground full
+        // sync, or for the first few sends after arrival (one lost
+        // datagram must not lose artwork; no heartbeat heals it now).
+        if let coverBase64, coverTrackID == track.id,
+           forceCoverNextSend || coverSendsRemaining > 0 || coverID != lastSentCoverID {
             packet["cover"] = coverBase64
+            lastSentCoverID = coverID
+            forceCoverNextSend = false
+            if coverSendsRemaining > 0 { coverSendsRemaining -= 1 }
             lastCoverSentUptime = now
-        } else if now - lastCoverFetchUptime > 5 {
+        } else if coverBase64 == nil, now - lastCoverFetchUptime > 5 {
             // Cover still missing (hotspot fetch timed out / cache
             // miss at track change): retry throttled, the memory
             // cache may have filled since (playback page loaded it).
@@ -332,34 +387,88 @@ final class YadaFlowPusher {
 
     private func send(_ packet: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: packet) else { return }
-        if socketFD < 0 {
-            socketFD = socket(AF_INET, SOCK_DGRAM, 0)
-            guard socketFD >= 0 else { return }
-        }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = Self.port.bigEndian
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let sent = data.withUnsafeBytes { buffer in
-            withUnsafePointer(to: &address) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
-                    sendto(socketFD, buffer.baseAddress, data.count, 0,
-                           sockaddrPointer, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
-        if sent < 0 {
-            // Nobody listening is the normal case when YadaFlow is
-            // closed; drop the socket and recreate on the next send
-            // rather than surfacing an error nobody can act on.
-            closeSocket()
-        }
+        let isBye = (packet["type"] as? String) == "bye"
+        transport.send(data: data, coverData: isBye ? nil : coverJPEGData, isBye: isBye)
     }
 
     private func closeSocket() {
-        if socketFD >= 0 { close(socketFD) }
-        socketFD = -1
+        transport.closeSocket()
+    }
+
+    /// UDP socket + App Group snapshot writer on a serial utility
+    /// queue. @unchecked Sendable: all mutable state (socketFD) is
+    /// touched only on `queue`.
+    private final class Transport: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "coda.yadaflow.send", qos: .utility)
+        private var socketFD: Int32 = -1
+
+        func send(data: Data, coverData: Data?, isBye: Bool) {
+            queue.async { [self] in
+                writeSnapshotLocked(data: data, coverData: coverData, isBye: isBye)
+                if socketFD < 0 {
+                    socketFD = socket(AF_INET, SOCK_DGRAM, 0)
+                    guard socketFD >= 0 else { return }
+                }
+                var address = sockaddr_in()
+                address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                address.sin_family = sa_family_t(AF_INET)
+                address.sin_port = YadaFlowPusher.port.bigEndian
+                address.sin_addr.s_addr = inet_addr("127.0.0.1")
+                let fd = socketFD
+                let sent = data.withUnsafeBytes { buffer in
+                    withUnsafePointer(to: &address) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                            sendto(fd, buffer.baseAddress, data.count, 0,
+                                   sockaddrPointer, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+                if sent < 0 {
+                    // Nobody listening is normal when YadaFlow is
+                    // closed; drop the socket, recreate on next event.
+                    closeSocketLocked()
+                }
+            }
+        }
+
+        func closeSocket() {
+            queue.async { [self] in closeSocketLocked() }
+        }
+
+        private func closeSocketLocked() {
+            if socketFD >= 0 { close(socketFD) }
+            socketFD = -1
+        }
+
+        /// App Group snapshot: same JSON packet + cover.jpg, atomic
+        /// replace, Darwin notification. No container (signing
+        /// without the entitlement) = silent no-op; UDP events
+        /// still work. Called only on `queue`.
+        private func writeSnapshotLocked(data: Data, coverData: Data?, isBye: Bool) {
+            guard let container = FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: YadaFlowPusher.appGroupID) else { return }
+            let stateURL = container.appendingPathComponent("yadaflow-state.json")
+            try? data.write(to: stateURL, options: .atomic)
+            let coverURL = container.appendingPathComponent("yadaflow-cover.jpg")
+            if isBye {
+                try? FileManager.default.removeItem(at: coverURL)
+            } else if let coverData {
+                try? coverData.write(to: coverURL, options: .atomic)
+            }
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(rawValue: YadaFlowPusher.darwinNotificationName as CFString),
+                nil, nil, true)
+        }
+    }
+
+    private static func coverIdentifier(trackID: Int, data: Data) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return "\(trackID)-\(data.count)-\(String(hash, radix: 16))"
     }
 
     private static func lyricLineText(activeIndex: Int?, lyrics: ParsedLyrics?) -> String? {
