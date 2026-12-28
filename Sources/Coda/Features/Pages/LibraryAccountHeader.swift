@@ -53,7 +53,7 @@ struct LibraryShortcut: Identifiable {
 }
 
 /// Every signed-in platform at the top of the library at once.
-/// On iOS compact/narrow widths, a large card with the current platform's avatar,
+/// On iOS compact/narrow widths, the current platform's avatar,
 /// username and a segmented platform switch, then 6 icon shortcuts; on iPad wide, keeps the left-aligned layout with
 /// fanned clickable avatars and adaptive capsule shortcuts. macOS is unchanged.
 struct LibraryAccountHeader: View {
@@ -221,8 +221,9 @@ struct LibraryAccountHeader: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// Large card: current avatar left, username, platform name
-    /// only underneath, segmented platform switch below.
+    /// Current avatar left, username, platform name only underneath,
+    /// segmented platform switch below. No card background: the header
+    /// sits directly on the page, matching the overall style.
     private var accountCard: some View {
         VStack(spacing: 16) {
             if let active = activeEntry {
@@ -259,12 +260,6 @@ struct LibraryAccountHeader: View {
             if displayedEntries.count > 1 {
                 platformSegmentedSwitch
             }
-        }
-        .padding(18)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         }
     }
 
