@@ -364,10 +364,11 @@ private struct QueueRow: View {
     @State private var isHovering = false
     @ObservedObject private var downloadState: TrackDownloadState
 
-    init(track: Track, isCurrent: Bool, upcomingIndex: Int? = nil) {
+    init(track: Track, isCurrent: Bool, upcomingIndex: Int? = nil, onJump: (() -> Void)? = nil) {
         self.track = track
         self.isCurrent = isCurrent
         self.upcomingIndex = upcomingIndex
+        self.onJump = onJump
         _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
     }
 
