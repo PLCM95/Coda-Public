@@ -1,48 +1,41 @@
 name: Unsigned IPA (Xcode 26.3)
-
 on:
   workflow_dispatch:
-  push:
-    branches: [my-ui-dev]
-    paths: [".github/workflows/unsigned-ipa.yml"]
-
 permissions:
   contents: read
-
-env:
-  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
-
 jobs:
-  build-unsigned-ipa:
-    runs-on: macos-15
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            xcode: /Applications/Xcode_26.3.app/Contents/Developer
+          - os: macos-26
+            xcode: /Applications/Xcode_26.3.app/Contents/Developer
+          - os: macos-26
+            xcode: /Applications/Xcode_26.6.app/Contents/Developer
+          - os: macos-26-intel
+            xcode: /Applications/Xcode_26.3.app/Contents/Developer
+          - os: xcode-27
+            xcode: /Applications/Xcode_27.1.app/Contents/Developer
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: ${{ matrix.xcode }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check pinned Xcode
-        run: |
-          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
-          xcodebuild -version
-          swift --version
-
-      - name: Build unsigned iOS IPA
-        run: |
-          bash Scripts/build-unsigned-ipa.sh \
-            --derived-data "$RUNNER_TEMP/ios-dd" \
-            --output-dir dist \
-            --log "$RUNNER_TEMP/xcodebuild.log"
-
-      - name: Upload IPA
-        uses: actions/upload-artifact@v4
         with:
-          name: Coda-unsigned-${{ github.sha }}
+          ref: 9b712b92268a65ba7f7b9a888fee31b6fe14b852
+      - name: Check Xcode
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || { ls /Applications | grep -i xcode; exit 1; }
+          xcodebuild -version
+      - name: Build
+        run: bash Scripts/build-unsigned-ipa.sh --derived-data "$RUNNER_TEMP/ios-dd" --output-dir dist --log "$RUNNER_TEMP/xcodebuild.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Coda-unsigned-race-${{ matrix.os }}-${{ github.run_id }}-${{ strategy.job-index }}
           path: |
             dist/Coda-unsigned-*.ipa
             dist/Coda-unsigned-*.ipa.sha256
-
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: xcodebuild-log
-          path: ${{ runner.temp }}/xcodebuild.log
