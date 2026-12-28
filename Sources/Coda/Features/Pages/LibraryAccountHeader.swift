@@ -53,8 +53,8 @@ struct LibraryShortcut: Identifiable {
 }
 
 /// Every signed-in platform at the top of the library at once.
-/// On iOS compact/narrow widths, centers the current platform's medium avatar
-/// with username, the other platforms small underneath, then 4 icon shortcuts; on iPad wide, keeps the left-aligned layout with
+/// On iOS compact/narrow widths, a large card with the current platform's avatar,
+/// username and a segmented platform switch, then 4 icon shortcuts; on iPad wide, keeps the left-aligned layout with
 /// fanned clickable avatars and adaptive capsule shortcuts. macOS is unchanged.
 struct LibraryAccountHeader: View {
     typealias Entry = LibraryAccountEntry
@@ -206,116 +206,145 @@ struct LibraryAccountHeader: View {
     #if os(iOS)
     private var centeredBody: some View {
         VStack(spacing: 14) {
-            currentAccountBlock
-            otherPlatformsRow
+            accountCard
             centeredShortcutsRow
-                .padding(.top, 6)
         }
         .frame(maxWidth: .infinity)
     }
 
-    /// Current platform front and center: medium avatar, username, and a
-    /// "platform · 当前平台" caption, so the hierarchy reads at a glance.
-    @ViewBuilder
-    private var currentAccountBlock: some View {
-        if let active = activeEntry {
-            VStack(spacing: 8) {
-                avatarCircle(for: active, side: 80)
-                    .overlay {
-                        Circle().strokeBorder(AnyShapeStyle(Theme.accent), lineWidth: 3)
+    /// Large card: current avatar left, username + 当前音源 tag, platform name
+    /// only underneath, segmented platform switch below.
+    private var accountCard: some View {
+        VStack(spacing: 16) {
+            if let active = activeEntry {
+                HStack(spacing: 16) {
+                    avatarCircle(for: active, side: 64)
+                        .overlay { Circle().strokeBorder(AnyShapeStyle(Theme.accent), lineWidth: 2.5) }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(active.nickname)
+                                .font(.system(size: 22, weight: .bold))
+                                .lineLimit(1).minimumScaleFactor(0.8).truncationMode(.tail)
+                            Text(String(localized: "当前音源"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(Theme.accent.opacity(0.18), in: Capsule())
+                                .fixedSize()
+                        }
+                        Text(active.provider.name)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    .overlay(alignment: .bottomTrailing) {
-                        PlatformMark(provider: active.provider, size: 24)
-                            .padding(3)
-                            .background(.regularMaterial, in: Circle())
-                            .overlay(Circle().strokeBorder(.background, lineWidth: 1.5))
-                            .offset(x: 2, y: 2)
-                    }
-                VStack(spacing: 3) {
-                    Text(active.nickname)
-                        .font(.system(size: 24, weight: .bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .truncationMode(.tail)
-                    Text("\(active.provider.name) · \(String(localized: "当前平台"))")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Spacer(minLength: 0)
                 }
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(active.nickname)，\(active.provider.name)")
-        } else {
-            Button(action: onLogin) {
-                VStack(spacing: 8) {
-                    placeholderAvatar(side: 80)
-                    Text("登录 Coda")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(Theme.accent)
-                        .lineLimit(1)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.pressable)
-            .accessibilityLabel("登录 Coda")
-        }
-    }
-
-    /// The other signed-in platforms, small and dimmed; tapping one switches
-    /// the global primary platform (same optimistic path as before).
-    @ViewBuilder
-    private var otherPlatformsRow: some View {
-        let others = displayedEntries.filter { $0.provider != activeEntry?.provider }
-        if !others.isEmpty {
-            if others.count <= 4 {
-                HStack(alignment: .top, spacing: 24) {
-                    otherPlatformButtons(others)
-                }
-                .frame(maxWidth: .infinity)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(active.nickname)，\(active.provider.name)")
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 24) {
-                        otherPlatformButtons(others)
+                Button(action: onLogin) {
+                    HStack(spacing: 16) {
+                        placeholderAvatar(side: 64)
+                        Text("登录 Coda")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(Theme.accent).lineLimit(1)
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.pressable)
+                .accessibilityLabel("登录 Coda")
             }
+            if displayedEntries.count > 1 {
+                platformSegmentedSwitch
+            }
+        }
+        .padding(18)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         }
     }
 
-    @ViewBuilder
-    private func otherPlatformButtons(_ others: [Entry]) -> some View {
-        ForEach(others) { entry in
-            Button {
-                withAnimation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8)) {
-                    optimisticProvider = entry.provider
-                }
-                onSelectProvider?(entry.provider)
-            } label: {
-                VStack(spacing: 6) {
-                    avatarCircle(for: entry, side: 48)
-                        .overlay {
-                            Circle().strokeBorder(.background, lineWidth: 1.5)
-                        }
-                        .overlay(alignment: .bottomTrailing) {
-                            PlatformMark(provider: entry.provider, size: 16)
-                                .padding(2)
-                                .background(.regularMaterial, in: Circle())
-                                .overlay(Circle().strokeBorder(.background, lineWidth: 1))
-                                .offset(x: 1, y: 1)
-                        }
-                        .opacity(0.8)
-                    Text(entry.provider.name)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(width: 72)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.pressable)
-            .accessibilityLabel(entry.provider.name)
+    private func shortPlatformName(_ entry: Entry) -> String {
+        switch entry.provider.rawValue {
+        case "apple", "applemusic", "apple-music": return "Apple"
+        case "qishui": return String(localized: "汽水")
+        case "netease": return String(localized: "网易云")
+        case "qq": return "QQ"
+        case "kugou": return String(localized: "酷狗")
+        case "bodian": return String(localized: "波点")
+        default:
+            let name = entry.provider.name
+            return name.contains("Apple") ? "Apple" : name
         }
+    }
+
+    /// Segmented switch over every signed-in platform; tapping switches the
+    /// global primary platform via the existing optimistic path.
+    /// More than four platforms scroll horizontally at a fixed segment width
+    /// instead of squeezing; the selected segment is scrolled into view.
+    private var platformSegmentedSwitch: some View {
+        Group {
+            if displayedEntries.count > 4 {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(displayedEntries) { entry in
+                                platformSegment(entry).frame(width: 76).id(entry.provider)
+                            }
+                        }
+                        .padding(4)
+                    }
+                    .onAppear { scrollSelectedSegment(proxy, animated: false) }
+                    .onChange(of: activeEntry?.provider) { _ in scrollSelectedSegment(proxy, animated: true) }
+                }
+            } else {
+                HStack(spacing: 4) {
+                    ForEach(displayedEntries) { entry in
+                        platformSegment(entry).frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(4)
+            }
+        }
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func scrollSelectedSegment(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let provider = activeEntry?.provider else { return }
+        if animated && !reduceMotion {
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                proxy.scrollTo(provider, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(provider, anchor: .center)
+        }
+    }
+
+    private func platformSegment(_ entry: Entry) -> some View {
+        let isActive = entry.provider == activeEntry?.provider
+        return Button {
+            guard !isActive else { return }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8)) {
+                optimisticProvider = entry.provider
+            }
+            onSelectProvider?(entry.provider)
+        } label: {
+            Text(shortPlatformName(entry))
+                .font(.system(size: 15, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(isActive ? Color.primary.opacity(0.14) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel(entry.provider.name)
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
     }
 
     private func avatarCircle(for entry: LibraryAccountEntry, side: CGFloat) -> some View {
