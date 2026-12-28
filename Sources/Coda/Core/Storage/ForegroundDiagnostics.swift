@@ -259,10 +259,9 @@ private final class MetricSubscriber: NSObject, MXMetricManagerSubscriber {
         for payload in payloads {
             let crashes = payload.crashDiagnostics?.count ?? 0
             let hangs = payload.hangDiagnostics?.count ?? 0
-            let memory = payload.memoryExceptionDiagnostics?.count ?? 0
-            guard crashes + hangs + memory > 0 else { continue }
+            guard crashes + hangs > 0 else { continue }
             RunLog.warning(.performance,
-                "MetricKit 诊断：崩溃 \(crashes) 卡死 \(hangs) 内存异常 \(memory)")
+                "MetricKit 诊断：崩溃 \(crashes) 卡死 \(hangs)")
         }
     }
 }

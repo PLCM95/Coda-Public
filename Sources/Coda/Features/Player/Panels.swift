@@ -232,11 +232,10 @@ struct QueuePanel: View {
                             if !rows.isEmpty {
                                 sectionLabel("即将播放")
                                     .padding(.top, Theme.Spacing.control)
-                                ForEach(Array(rows.prefix(100).enumerated()),
-                                        id: \.element.id) { index, item in
-                                    QueueRow(track: item.track, isCurrent: false,
-                                             upcomingIndex: index,
-                                             onJump: { jumpToUpcoming(at: index, matching: item.track.id) })
+                                ForEach(displayRows) { entry in
+                                    QueueRow(track: entry.item.track, isCurrent: false,
+                                             upcomingIndex: entry.index,
+                                             onJump: { jumpToUpcoming(at: entry.index, matching: entry.item.track.id) })
                                 }
                             }
                         }
@@ -273,6 +272,16 @@ struct QueuePanel: View {
         )
         .onAppear { reconcile(player.upcomingTracks) }
         .onChange(of: player.upcomingTracks) { reconcile($0) }
+    }
+
+    private struct DisplayEntry: Identifiable {
+        let index: Int
+        let item: QueuePanelItem
+        var id: UUID { item.id }
+    }
+
+    private var displayRows: [DisplayEntry] {
+        rows.prefix(100).enumerated().map { DisplayEntry(index: $0.offset, item: $0.element) }
     }
 
     /// Keep a distinct identity per occurrence, including duplicate songs,
