@@ -1005,6 +1005,7 @@ private final class ScreenAwakeCoordinator {
                 MainActor.assumeIsolated { self?.appIsActive = true; self?.apply() }
             },
         ]
+        RunLog.info(.app, "[常亮] 启动 setting=\(settingOn) player=\(playerShown) active=\(appIsActive) idleTimerDisabled=\(UIApplication.shared.isIdleTimerDisabled)")
         apply()
     }
 
