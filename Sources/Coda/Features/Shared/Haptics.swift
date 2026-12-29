@@ -39,6 +39,8 @@ enum Haptics {
         /// Bottom tab switches (推荐 / 探索 / 搜索 / 音乐库), by tap only:
         /// re-tapping the current tab and programmatic switches stay silent.
         case tabSwitch
+        /// Finger lands on the progress / volume rail.
+        case scrubStart
         /// Progress scrub released (the seek commits).
         case scrubEnd
         /// Tapping a lyric line to jump there.
@@ -87,6 +89,7 @@ enum Haptics {
         // guards a mirrored double-report landing a runloop later; a
         // shorter window keeps rapid tab-to-tab taps each felt.
         case .tabSwitch: 0.12
+        case .scrubStart, .scrubEnd: 0.05
         default: 0.22
         }
         if let last = lastFired[kind], now - last < window { return }
@@ -159,13 +162,22 @@ enum Haptics {
         case (.panel, .strong), (.tabSwitch, .strong):
             medium.impactOccurred(intensity: 0.85)
             medium.prepare()
-        case (.scrubEnd, .weak), (.lyricSeek, .weak):
+        case (.scrubStart, .weak), (.scrubEnd, .weak):
+            light.impactOccurred(intensity: 0.25)
+            light.prepare()
+        case (.lyricSeek, .weak):
             light.impactOccurred(intensity: 0.55)
             light.prepare()
-        case (.scrubEnd, .standard), (.lyricSeek, .standard):
-            light.impactOccurred(intensity: 1)
+        case (.scrubStart, .standard), (.scrubEnd, .standard):
+            light.impactOccurred(intensity: 0.35)
             light.prepare()
-        case (.scrubEnd, .strong), (.lyricSeek, .strong):
+        case (.lyricSeek, .standard):
+            light.impactOccurred(intensity: 0.7)
+            light.prepare()
+        case (.scrubStart, .strong), (.scrubEnd, .strong):
+            light.impactOccurred(intensity: 0.55)
+            light.prepare()
+        case (.lyricSeek, .strong):
             medium.impactOccurred(intensity: 1)
             medium.prepare()
         case (.selectionTick, .strong):

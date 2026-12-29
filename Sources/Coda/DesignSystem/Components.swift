@@ -284,6 +284,17 @@ struct PlayOverlayButton: View {
 /// Visual values shared by the playback scrubber and the system volume rail.
 enum NowPlayingSliderStyle {
     static let trackHeight: CGFloat = 5
+    /// Rail thickness while scrubbing (Apple Music style expansion).
+    /// Apple Music roughly doubles the rail while scrubbing.
+    static func expandedTrackHeight(for rest: CGFloat) -> CGFloat { min(rest * 2, 14) }
+    /// Press expands fast; release settles on a spring (external params).
+    static let pressAnimation = Animation.easeOut(duration: 0.16)
+    static let releaseSpring = Animation.spring(response: 0.34, dampingFraction: 0.72)
+    static let labelSpring = Animation.spring(response: 0.32, dampingFraction: 0.76)
+    static let labelScale: CGFloat = 1.12
+    static func expandAnimation(dragging: Bool) -> Animation {
+        dragging ? pressAnimation : releaseSpring
+    }
     static let trackOpacity: Double = 0.25
     static let draggingThumbDiameter: CGFloat = 13
     static let hoveringThumbDiameter: CGFloat = 11
@@ -358,6 +369,9 @@ struct PlayerSlider: View {
     var bufferedColor: Color? = nil
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
+    /// Apple Music scrub feel: while dragging the rail thickens and
+    /// brightens and the thumb disappears; release springs it back.
+    var expandsOnDrag = false
     var onChanged: (Double) -> Void
     var onEnded: (Double) -> Void = { _ in }
     var onCancelled: () -> Void = { }
@@ -366,17 +380,23 @@ struct PlayerSlider: View {
     @State private var isDragging = false
     @State private var acceptedGesture = false
     @GestureState private var gestureIsActive = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         GeometryReader { geometry in
             PlayerSliderRail(
                 fraction: fraction, bufferedFraction: bufferedFraction, axis: axis,
-                fillColor: fillColor, bufferedColor: bufferedColor, trackColor: trackColor,
-                trackHeight: trackHeight,
+                fillColor: fillColor, bufferedColor: bufferedColor,
+                trackColor: expandsOnDrag && isDragging
+                    ? fillColor.opacity(0.38) : trackColor,
+                trackHeight: expandsOnDrag && isDragging
+                    ? NowPlayingSliderStyle.expandedTrackHeight(for: trackHeight) : trackHeight,
                 thumbDiameter: isDragging ? NowPlayingSliderStyle.draggingThumbDiameter
                     : NowPlayingSliderStyle.hoveringThumbDiameter,
-                showsThumb: isDragging || isHovering
+                showsThumb: expandsOnDrag ? isHovering && !isDragging
+                    : isDragging || isHovering
             )
+            .animation(NowPlayingSliderStyle.expandAnimation(dragging: isDragging), value: isDragging)
             .contentShape(Rectangle())
             #if os(macOS)
             .overlay {
@@ -433,11 +453,17 @@ struct PlayerSlider: View {
                 isDragging = false
             }
         }
-        .onDisappear {
-            if acceptedGesture { onCancelled() }
-            acceptedGesture = false
-            isDragging = false
+        .onDisappear { resetDrag() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { resetDrag() }
         }
+    }
+
+    private func resetDrag() {
+        if acceptedGesture { onCancelled() }
+        acceptedGesture = false
+        isDragging = false
+        isHovering = false
     }
 
     private func fraction(at point: CGPoint, size: CGSize) -> Double? {

@@ -138,6 +138,10 @@ struct NowPlayingView: View {
     #endif
     @State private var showLyricsOnMobile = false
     @State private var qualityPopoverPresented = false
+    /// Last 5% bucket felt on the fallback volume rail.
+    @State private var volumeTickBucket: Int?
+    @State private var volumeSnappedStep: Int?
+    @State private var volumeDragging = false
     private enum IPadPanel: String { case lyrics, queue, comments }
     @AppStorage("player.activePanel") private var iPadPanelRaw: String = IPadPanel.lyrics.rawValue
     private var iPadPanel: IPadPanel {
@@ -1586,20 +1590,54 @@ struct NowPlayingView: View {
                                trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight) -> some View {
         HStack(spacing: Theme.Spacing.control) {
             Image(systemName: "speaker.fill").font(.system(size: 13))
+                .foregroundStyle(.white.opacity(volumeDragging ? 1 : 0.6))
+                .scaleEffect(volumeDragging ? NowPlayingSliderStyle.labelScale : 1)
+                .animation(volumeDragging ? NowPlayingSliderStyle.pressAnimation : NowPlayingSliderStyle.labelSpring, value: volumeDragging)
             #if os(iOS) && !targetEnvironment(simulator)
-            IOSSystemVolumeSlider(trackHeight: trackHeight, showsLevelIcon: true).frame(height: rowHeight)
+            IOSSystemVolumeSlider(trackHeight: trackHeight, showsLevelIcon: true, isDragging: $volumeDragging).frame(height: rowHeight)
             #else
             // The simulator has no system volume route (MPVolumeView shows
             // "No Volume Available"), so drive the in-app gain there instead.
             PlayerSlider(fraction: Double(player.volume), trackHeight: trackHeight,
-                         onChanged: { player.volume = Float($0) },
-                         onEnded: { player.volume = Float($0) })
+                         expandsOnDrag: true,
+                         onChanged: { value in
+                             // 5% snap with hysteresis: enter within 1.2%,
+                             // stay snapped until 2.0% away (no edge jitter).
+                             let nearest = Int((value * 20).rounded())
+                             if let held = volumeSnappedStep,
+                                abs(value - Double(held) / 20) > 0.02 {
+                                 volumeSnappedStep = nil
+                             }
+                             if volumeSnappedStep == nil,
+                                abs(value - Double(nearest) / 20) <= 0.012 {
+                                 volumeSnappedStep = nearest
+                                 if volumeTickBucket != nil { Haptics.fire(.selectionTick) }
+                             }
+                             let snapped = volumeSnappedStep.map { Double($0) / 20 } ?? value
+                             if volumeTickBucket == nil {
+                                 volumeTickBucket = nearest
+                                 Haptics.prepare()
+                                 Haptics.fire(.scrubStart)
+                             } else {
+                                 volumeTickBucket = nearest
+                             }
+                             player.volume = Float(snapped)
+                         },
+                         onEnded: { value in
+                             let snapped = volumeSnappedStep.map { Double($0) / 20 } ?? value
+                             player.volume = Float(snapped)
+                             volumeTickBucket = nil
+                             volumeSnappedStep = nil
+                             Haptics.fire(.scrubEnd)
+                         },
+                         onCancelled: { volumeTickBucket = nil; volumeSnappedStep = nil })
                 .frame(height: rowHeight)
             PlayerVolumeIcon(volume: Double(player.volume))
             #endif
         }
         .foregroundStyle(.white.opacity(0.6))
         .frame(height: rowHeight)
+        .onDisappear { volumeDragging = false; volumeTickBucket = nil; volumeSnappedStep = nil }
     }
 
     private func desktopRegularLayout(size: CGSize) -> some View {
@@ -2386,6 +2424,8 @@ struct NowPlayingScrubber: View {
     @State private var dragTrackID: Int?
     @State private var cancelledDuringGesture = false
     @State private var tick: UInt = 0
+    /// Last 10-second bucket felt while scrubbing, for the tick haptic.
+    @State private var scrubTickBucket: Int?
 
     private var updatesContinuously: Bool {
         player.isPlaying && !player.isBuffering && !isDragging && !blurGate.suppressed
@@ -2440,7 +2480,13 @@ struct NowPlayingScrubber: View {
                 cancelScrubbing()
             }
         }
-        .onDisappear { cancelScrubbing() }
+        .onDisappear { cancelScrubbing(); cancelledDuringGesture = false }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                if isDragging { cancelledDuringGesture = true }
+                cancelScrubbing()
+            }
+        }
     }
 
     private var streamingCacheProgress: Double? {
@@ -2458,7 +2504,8 @@ struct NowPlayingScrubber: View {
                          fillColor: tint,
                          bufferedColor: tint.opacity(0.32),
                          trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
-                         trackHeight: trackHeight, onChanged: { value in
+                         trackHeight: trackHeight, expandsOnDrag: true,
+                         onChanged: { value in
                 guard !cancelledDuringGesture else { return }
                 if !isDragging {
                     guard player.duration.isFinite, player.duration > 0 else { return }
@@ -2466,6 +2513,9 @@ struct NowPlayingScrubber: View {
                     dragTrackID = player.currentTrack?.id
                     isDragging = true
                     player.isScrubbing = true
+                    scrubTickBucket = Int((value * dragDuration) / 10)
+                    Haptics.prepare()
+                    Haptics.fire(.scrubStart)
                 }
                 guard dragTrackID == player.currentTrack?.id else {
                     cancelledDuringGesture = true
@@ -2473,6 +2523,11 @@ struct NowPlayingScrubber: View {
                     return
                 }
                 dragProgress = value * dragDuration
+                let bucket = Int(dragProgress / 10)
+                if let last = scrubTickBucket, bucket != last {
+                    scrubTickBucket = bucket
+                    Haptics.fire(.selectionTick)
+                }
             }, onEnded: { value in
                 if isDragging, dragTrackID == player.currentTrack?.id {
                     Haptics.fire(.scrubEnd)
@@ -2489,14 +2544,14 @@ struct NowPlayingScrubber: View {
             .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
 
             if !alignsWithTrackSummary {
-                timeLabels(elapsed: elapsed)
+                timeLabels(elapsed: elapsed, duration: duration)
             }
         }
         .frame(width: size.width, height: size.height)
         .overlay {
             if alignsWithTrackSummary {
                 // Match the dock's 18pt title + 3pt gap above its 16pt artist line.
-                timeLabels(elapsed: elapsed).offset(y: (18 + 3) / 2)
+                timeLabels(elapsed: elapsed, duration: duration).offset(y: (18 + 3) / 2)
             }
         }
     }
@@ -2512,25 +2567,31 @@ struct NowPlayingScrubber: View {
         return min(max(duration / Double(width) * 0.5, 1.0 / 30), 0.25)
     }
 
-    private func timeLabels(elapsed: TimeInterval) -> some View {
+    private func timeLabels(elapsed: TimeInterval, duration: TimeInterval) -> some View {
         HStack {
             Text(Formatters.duration(elapsed))
                 .accessibilityIdentifier("nowPlayingElapsedTime")
+                .scaleEffect(isDragging ? NowPlayingSliderStyle.labelScale : 1, anchor: .leading)
             Spacer()
-            if showsRemainingTime {
-                Text("−" + Formatters.duration(max(0, player.duration - elapsed)))
-                    .accessibilityIdentifier("nowPlayingRemainingTime")
-            } else {
-                Text(Formatters.duration(player.duration))
+            Group {
+                if showsRemainingTime {
+                    Text("−" + Formatters.duration(max(0, duration - elapsed)))
+                        .accessibilityIdentifier("nowPlayingRemainingTime")
+                } else {
+                    Text(Formatters.duration(duration))
+                }
             }
+            .scaleEffect(isDragging ? NowPlayingSliderStyle.labelScale : 1, anchor: .trailing)
         }
         .font(Theme.Typography.caption.monospacedDigit())
-        .foregroundStyle(tint.opacity(0.55))
+        .foregroundStyle(tint.opacity(isDragging ? 1 : 0.55))
+        .animation(isDragging ? NowPlayingSliderStyle.pressAnimation : NowPlayingSliderStyle.labelSpring, value: isDragging)
     }
 
     private func cancelScrubbing() {
         guard isDragging else { return }
         isDragging = false
+        scrubTickBucket = nil
         dragTrackID = nil
         dragDuration = 0
         player.isScrubbing = false

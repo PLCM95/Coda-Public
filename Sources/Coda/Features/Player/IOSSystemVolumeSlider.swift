@@ -7,15 +7,30 @@ import SwiftUI
 struct IOSSystemVolumeSlider: View {
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var showsLevelIcon = false
+    @Binding var isDragging: Bool
     @StateObject private var volume = SystemVolume()
+
+    init(trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight,
+         showsLevelIcon: Bool = false,
+         isDragging: Binding<Bool> = .constant(false)) {
+        self.trackHeight = trackHeight
+        self.showsLevelIcon = showsLevelIcon
+        _isDragging = isDragging
+    }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.control) {
-            SystemVolumeBridge(trackHeight: trackHeight)
+            SystemVolumeBridge(trackHeight: trackHeight,
+                               onDragChanged: { isDragging = $0 })
                 .frame(maxWidth: .infinity)
                 .layoutPriority(1)
             if showsLevelIcon {
                 PlayerVolumeIcon(volume: volume.fraction)
+                    .foregroundStyle(.white.opacity(isDragging ? 1 : 0.6))
+                    .scaleEffect(isDragging ? NowPlayingSliderStyle.labelScale : 1)
+                    .animation(isDragging ? NowPlayingSliderStyle.pressAnimation
+                               : NowPlayingSliderStyle.labelSpring,
+                               value: isDragging)
             }
         }
     }
@@ -38,12 +53,16 @@ struct IOSSystemVolumeSlider: View {
 
     private struct SystemVolumeBridge: UIViewRepresentable {
         let trackHeight: CGFloat
+        var onDragChanged: (Bool) -> Void = { _ in }
 
         func makeUIView(context: Context) -> CompactVolumeView {
-            CompactVolumeView(trackHeight: trackHeight)
+            let view = CompactVolumeView(trackHeight: trackHeight)
+            view.onDragChanged = onDragChanged
+            return view
         }
 
         func updateUIView(_ view: CompactVolumeView, context: Context) {
+            view.onDragChanged = onDragChanged
             view.applyStyle(trackHeight: trackHeight)
         }
 
@@ -72,6 +91,11 @@ struct IOSSystemVolumeSlider: View {
         private weak var trackedSlider: UISlider?
         private var volumeObservation: NSKeyValueObservation?
         private var lastSliderChange = Date.distantPast
+        var onDragChanged: (Bool) -> Void = { _ in }
+        private var expanded = false
+        private var tickBucket: Int?
+        private var snappedStep: Int?
+        private var snapping = false
 
         init(trackHeight: CGFloat) {
             self.trackHeight = trackHeight
@@ -92,6 +116,9 @@ struct IOSSystemVolumeSlider: View {
                 [weak self] _, _ in
                 DispatchQueue.main.async { self?.updateRail() }
             }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(resetDragState),
+                name: UIApplication.didEnterBackgroundNotification, object: nil)
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -107,6 +134,9 @@ struct IOSSystemVolumeSlider: View {
             if let slider = volumeSlider, slider !== trackedSlider {
                 trackedSlider = slider
                 slider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
+                slider.addTarget(self, action: #selector(sliderTouchDown), for: .touchDown)
+                slider.addTarget(self, action: #selector(sliderTouchUp),
+                                 for: [.touchUpInside, .touchUpOutside, .touchCancel])
                 slider.accessibilityLabel = "音量"
             }
             updateRail()
@@ -118,12 +148,11 @@ struct IOSSystemVolumeSlider: View {
             styledTrackHeight = height
             self.trackHeight = height
             let clearTrack = Self.clearTrackImage()
-            let thumb = Self.thumbImage(visible: true)
             let hiddenThumb = Self.thumbImage(visible: false)
             for state: UIControl.State in [.normal, .highlighted, .disabled] {
                 setMinimumVolumeSliderImage(clearTrack, for: state)
                 setMaximumVolumeSliderImage(clearTrack, for: state)
-                setVolumeThumbImage(state == .highlighted ? thumb : hiddenThumb, for: state)
+                setVolumeThumbImage(hiddenThumb, for: state)
             }
             // Keep VoiceOver on the native adjustable control.
             volumeSlider?.accessibilityLabel = "音量"
@@ -134,14 +163,81 @@ struct IOSSystemVolumeSlider: View {
             subviews.compactMap { $0 as? UISlider }.first
         }
 
+        @objc private func sliderTouchDown() {
+            setExpanded(true)
+            if let slider = volumeSlider {
+                tickBucket = Int((normalised(slider) * 20).rounded())
+            }
+            Haptics.prepare()
+            Haptics.fire(.scrubStart)
+        }
+
+        @objc private func sliderTouchUp() {
+            let wasExpanded = expanded
+            resetDragState()
+            if wasExpanded { Haptics.fire(.scrubEnd) }
+        }
+
+        @objc private func resetDragState() {
+            tickBucket = nil
+            snappedStep = nil
+            setExpanded(false)
+        }
+
+        override func willMove(toWindow newWindow: UIWindow?) {
+            super.willMove(toWindow: newWindow)
+            if newWindow == nil { resetDragState() }
+        }
+
+        private func setExpanded(_ value: Bool) {
+            guard expanded != value else { return }
+            expanded = value
+            onDragChanged(value)
+            trackLayer.backgroundColor = UIColor.white
+                .withAlphaComponent(value ? 0.38 : NowPlayingSliderStyle.trackOpacity).cgColor
+            updateRail(animated: true)
+        }
+
+        private func normalised(_ slider: UISlider) -> Double {
+            let span = slider.maximumValue - slider.minimumValue
+            guard span > 0 else { return 0 }
+            return Double((slider.value - slider.minimumValue) / span)
+        }
+
         @objc private func sliderValueChanged() {
             lastSliderChange = Date()
+            if let slider = volumeSlider, slider.isTracking, !snapping {
+                // 5% snap with hysteresis: enter within 1.2%, stay snapped
+                // until 2.0% away, so the edge does not jitter. Tick once
+                // on entering a step.
+                let value = normalised(slider)
+                if let held = snappedStep,
+                   abs(value - Double(held) / 20) > 0.02 {
+                    snappedStep = nil
+                }
+                if snappedStep == nil {
+                    let nearest = Int((value * 20).rounded())
+                    if abs(value - Double(nearest) / 20) <= 0.012 {
+                        snappedStep = nearest
+                        if tickBucket != nearest { Haptics.fire(.selectionTick) }
+                        tickBucket = nearest
+                    }
+                }
+                if let held = snappedStep {
+                    snapping = true
+                    let span = slider.maximumValue - slider.minimumValue
+                    slider.setValue(slider.minimumValue + Float(held) / 20 * span,
+                                    animated: false)
+                    snapping = false
+                }
+            }
             updateRail()
         }
 
-        private func updateRail() {
+        private func updateRail(animated: Bool = false) {
             let width = bounds.width
-            let height = min(trackHeight, bounds.height)
+            let height = min(expanded ? NowPlayingSliderStyle.expandedTrackHeight(for: trackHeight)
+                             : trackHeight, bounds.height)
             let y = (bounds.height - height) / 2
             // While dragging (and briefly after, until the session catches up) the
             // slider leads the system volume; otherwise follow the session so
@@ -157,7 +253,14 @@ struct IOSSystemVolumeSlider: View {
             let fraction = CGFloat(value.isFinite ? min(max(value, 0), 1) : 0)
             let filled = fillEnd(fraction: fraction, width: width)
             CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            if animated {
+                // Press expands fast (0.16 easeOut); release settles slower.
+                CATransaction.setAnimationDuration(expanded ? 0.16 : 0.34)
+                CATransaction.setAnimationTimingFunction(
+                    CAMediaTimingFunction(name: .easeOut))
+            } else {
+                CATransaction.setDisableActions(true)
+            }
             trackLayer.frame = CGRect(x: 0, y: y, width: width, height: height)
             trackLayer.cornerRadius = height / 2
             fillLayer.frame = CGRect(x: 0, y: y, width: filled, height: height)
