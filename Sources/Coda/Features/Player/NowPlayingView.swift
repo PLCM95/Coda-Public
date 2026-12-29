@@ -2499,7 +2499,10 @@ struct NowPlayingScrubber: View {
     }
 
     private func scrubber(fraction: Double, elapsed: TimeInterval, size: CGSize) -> some View {
-        VStack(spacing: 5) {
+        // While dragging, labels follow the duration captured at drag
+        // start, not the player's live value.
+        let duration = isDragging ? dragDuration : player.duration
+        return VStack(spacing: 5) {
             PlayerSlider(fraction: fraction, bufferedFraction: streamingCacheProgress,
                          fillColor: tint,
                          bufferedColor: tint.opacity(0.32),
