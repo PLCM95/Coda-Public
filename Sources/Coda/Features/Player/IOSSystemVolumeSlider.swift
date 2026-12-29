@@ -228,6 +228,11 @@ struct IOSSystemVolumeSlider: View {
                     let span = slider.maximumValue - slider.minimumValue
                     slider.setValue(slider.minimumValue + Float(held) / 20 * span,
                                     animated: false)
+                    // Programmatic setValue does not fire valueChanged, so
+                    // MPVolumeView would not apply the snapped value to the
+                    // system volume; send it explicitly (snapping guard
+                    // prevents re-entry into this handler's snap logic).
+                    slider.sendActions(for: .valueChanged)
                     snapping = false
                 }
             }
