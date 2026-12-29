@@ -107,7 +107,12 @@ struct IOSSystemVolumeSlider: View {
             rail.backgroundColor = .clear
             trackLayer.backgroundColor = UIColor.white
                 .withAlphaComponent(NowPlayingSliderStyle.trackOpacity).cgColor
-            fillLayer.backgroundColor = UIColor.white.cgColor
+            fillLayer.backgroundColor = UIColor.white
+                .withAlphaComponent(NowPlayingSliderStyle.restFillOpacity).cgColor
+            fillLayer.shadowColor = UIColor.white.cgColor
+            fillLayer.shadowOffset = .zero
+            fillLayer.shadowRadius = NowPlayingSliderStyle.draggingGlowRadius
+            fillLayer.shadowOpacity = 0
             rail.layer.addSublayer(trackLayer)
             rail.layer.addSublayer(fillLayer)
             addSubview(rail)
@@ -194,7 +199,12 @@ struct IOSSystemVolumeSlider: View {
             expanded = value
             onDragChanged(value)
             trackLayer.backgroundColor = UIColor.white
-                .withAlphaComponent(value ? 0.38 : NowPlayingSliderStyle.trackOpacity).cgColor
+                .withAlphaComponent(value ? NowPlayingSliderStyle.draggingTrackOpacity
+                                          : NowPlayingSliderStyle.trackOpacity).cgColor
+            fillLayer.backgroundColor = UIColor.white
+                .withAlphaComponent(value ? 1 : NowPlayingSliderStyle.restFillOpacity).cgColor
+            fillLayer.shadowOpacity = value
+                ? Float(NowPlayingSliderStyle.draggingGlowOpacity) : 0
             updateRail(animated: true)
         }
 

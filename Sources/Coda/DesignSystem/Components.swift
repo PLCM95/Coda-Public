@@ -296,6 +296,14 @@ enum NowPlayingSliderStyle {
         dragging ? pressAnimation : releaseSpring
     }
     static let trackOpacity: Double = 0.25
+    /// Apple Music highlight comes from contrast: the fill rests dimmed
+    /// and goes full white while scrubbing, the unfilled track lifts too.
+    /// (Fill resting at 1.0 and only lifting the track 0.25→0.38 read as
+    /// no highlight at all on device.)
+    static let restFillOpacity: Double = 0.6
+    static let draggingTrackOpacity: Double = 0.5
+    static let draggingGlowOpacity: Double = 0.45
+    static let draggingGlowRadius: CGFloat = 7
     static let draggingThumbDiameter: CGFloat = 13
     static let hoveringThumbDiameter: CGFloat = 11
     static let thumbShadowOpacity: Double = 0.3
@@ -386,9 +394,11 @@ struct PlayerSlider: View {
         GeometryReader { geometry in
             PlayerSliderRail(
                 fraction: fraction, bufferedFraction: bufferedFraction, axis: axis,
-                fillColor: fillColor, bufferedColor: bufferedColor,
+                fillColor: expandsOnDrag && !isDragging
+                    ? fillColor.opacity(NowPlayingSliderStyle.restFillOpacity) : fillColor,
+                bufferedColor: bufferedColor,
                 trackColor: expandsOnDrag && isDragging
-                    ? fillColor.opacity(0.38) : trackColor,
+                    ? fillColor.opacity(NowPlayingSliderStyle.draggingTrackOpacity) : trackColor,
                 trackHeight: expandsOnDrag && isDragging
                     ? NowPlayingSliderStyle.expandedTrackHeight(for: trackHeight) : trackHeight,
                 thumbDiameter: isDragging ? NowPlayingSliderStyle.draggingThumbDiameter
@@ -396,6 +406,9 @@ struct PlayerSlider: View {
                 showsThumb: expandsOnDrag ? isHovering && !isDragging
                     : isDragging || isHovering
             )
+            .shadow(color: .white.opacity(expandsOnDrag && isDragging
+                        ? NowPlayingSliderStyle.draggingGlowOpacity : 0),
+                    radius: NowPlayingSliderStyle.draggingGlowRadius)
             .animation(NowPlayingSliderStyle.expandAnimation(dragging: isDragging), value: isDragging)
             .contentShape(Rectangle())
             #if os(macOS)
