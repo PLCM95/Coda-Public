@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f0a31569cb03f15c6eb2fa79b16365dfc2de29f1
+          ref: 13fb10c934d2325e461c5a5c94301d0e9da2ca2f
       - name: Check Xcode
         run: |
           [ -d "$DEVELOPER_DIR" ] || { ls /Applications | grep -i xcode; exit 1; }
