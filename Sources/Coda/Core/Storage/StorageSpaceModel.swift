@@ -29,6 +29,14 @@ final class StorageSpaceModel: ObservableObject {
             appDataLocations: Self.appDataLocations)
     }
 
+    /// Resumable prefetch partials (`.part` + sidecar) live directly
+    /// under Caches, outside the namespaced folders. They are song
+    /// bytes, so they count and clear with the song cache row.
+    static var prefetchPartialDirectory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CodaPrefetchPartial", isDirectory: true)
+    }
+
     /// The song cache the player on this platform actually writes to.
     static var musicCacheDirectories: [URL] {
         // Decrypted Qishui songs are played from the temporary folder.
@@ -36,7 +44,25 @@ final class StorageSpaceModel: ObservableObject {
         // refetchable, so they count and clear with this row instead
         // of swelling the undeletable bucket.
         [AudioCache.shared.directory, ContentDecryption.qishuiDirectory,
-         CodaDirectories.caches("DecryptedPlayback"), CodaDirectories.caches("WholeFilePlayback")]
+         CodaDirectories.caches("DecryptedPlayback"), CodaDirectories.caches("WholeFilePlayback"),
+         prefetchPartialDirectory]
+    }
+
+    /// Partials older than a week are dead weight: the stream address
+    /// and ETag they resume against have long expired. The prefetcher
+    /// prunes on each transfer; pruning here too covers a user who
+    /// opens this page without playing anything since.
+    nonisolated static func pruneExpiredPartials() {
+        let manager = FileManager.default
+        let directory = prefetchPartialDirectory
+        guard let files = try? manager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        let cutoff = Date().addingTimeInterval(-7 * 86_400)
+        for file in files {
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate
+            if let modified, modified < cutoff { try? manager.removeItem(at: file) }
+        }
     }
 
     /// Where each kind of app data lives. Paths not listed count as `.other`.
@@ -256,6 +282,7 @@ final class StorageSpaceModel: ObservableObject {
         if clearMessage { message = nil }
         isLoading = true
         defer { isLoading = false }
+        await Task.detached(priority: .utility) { Self.pruneExpiredPartials() }.value
         do {
             let files = try await audio.storageFiles()
             snapshot = await reader.read(audioFiles: files)
@@ -289,7 +316,8 @@ final class StorageSpaceModel: ObservableObject {
                 _ = await Task.detached(priority: .userInitiated) {
                     Self.remove([ContentDecryption.qishuiDirectory,
                                  CodaDirectories.caches("DecryptedPlayback"),
-                                 CodaDirectories.caches("WholeFilePlayback")],
+                                 CodaDirectories.caches("WholeFilePlayback"),
+                                 Self.prefetchPartialDirectory],
                                 keepingModifiedAfter: cutoff)
                 }.value
                 await DownloadManager.shared.refreshCachedTracks()
