@@ -32,7 +32,7 @@ final class StorageSpaceModel: ObservableObject {
     /// Resumable prefetch partials (`.part` + sidecar) live directly
     /// under Caches, outside the namespaced folders. They are song
     /// bytes, so they count and clear with the song cache row.
-    static var prefetchPartialDirectory: URL {
+    nonisolated static var prefetchPartialDirectory: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("CodaPrefetchPartial", isDirectory: true)
     }
