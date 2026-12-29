@@ -1012,6 +1012,7 @@ private final class ScreenAwakeCoordinator {
         let awake = settingOn && playerShown && appIsActive
         if UIApplication.shared.isIdleTimerDisabled != awake {
             UIApplication.shared.isIdleTimerDisabled = awake
+            RunLog.info(.app, "[常亮] idleTimerDisabled=\(awake) setting=\(settingOn) player=\(playerShown) active=\(appIsActive)")
         }
     }
 }
