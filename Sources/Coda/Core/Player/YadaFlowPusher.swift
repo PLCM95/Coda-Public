@@ -105,7 +105,13 @@ final class YadaFlowPusher {
             .sink { [weak self] playing in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.sendState()
+                    // @Published willSet: player.isPlaying is still
+                    // the OLD value here. Carry the sink's new value
+                    // explicitly, and clear the paused suspension
+                    // BEFORE sending a play edge or the guard in
+                    // sendState drops the very packet that resumes.
+                    if playing { self.suspendedPaused = false }
+                    self.sendState(playingOverride: playing, keyEdge: true)
                     // Paused while backgrounded: deliver the pause
                     // state, then go fully quiet (scheme C).
                     if !playing, UIApplication.shared.applicationState == .background {
@@ -121,8 +127,10 @@ final class YadaFlowPusher {
         player.$duration
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.sendState() }
+            .sink { [weak self] duration in
+                // willSet again: player.duration still reads old in
+                // the sink, so carry the publisher's new value.
+                MainActor.assumeIsolated { self?.sendState(durationOverride: duration) }
             }
             .store(in: &cancellables)
 
@@ -181,8 +189,9 @@ final class YadaFlowPusher {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.enabled else { return }
-                // Snapshot the latest elapsed before going quiet.
-                self.sendState()
+                // Snapshot the latest elapsed before going quiet,
+                // even if already suspended-paused.
+                self.sendState(forceSend: true)
                 if self.player?.isPlaying != true {
                     self.suspendedPaused = true
                     self.closeSocket()
@@ -196,6 +205,9 @@ final class YadaFlowPusher {
                 guard let self, self.enabled else { return }
                 // Full sync after foreground return; nothing heavy in
                 // willEnterForeground (the proven death window).
+                // Clear suspension explicitly here: returning still
+                // paused fires no $isPlaying edge to clear it, and a
+                // foreground paused track change would stay blocked.
                 self.suspendedPaused = false
                 self.forceCoverNextSend = true
                 if self.coverBase64 == nil, let track = self.player?.currentTrack {
@@ -235,7 +247,9 @@ final class YadaFlowPusher {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.player?.currentTrack?.id == track.id else { return }
                 if self.coverBase64 == nil { self.fetchCover(for: track) }
-                self.sendState()
+                // Paused track change is a state change: the card
+                // must refresh even while suspended-paused.
+                self.sendState(forceSend: true, keyEdge: true)
             }
         } else {
             // Queue cleared: fall back now, not at the timeout.
@@ -252,7 +266,8 @@ final class YadaFlowPusher {
         let predicted = last.value + max(0, now - last.uptime) * last.rate
         guard abs(value - predicted) > 1.2, now - lastSeekSendUptime > 0.5 else { return }
         lastSeekSendUptime = now
-        sendState()
+        // Paused seek likewise: progress anchor changed, send it.
+        sendState(elapsedOverride: value, forceSend: true, keyEdge: true)
     }
 
     // MARK: - Cover
@@ -310,18 +325,44 @@ final class YadaFlowPusher {
         coverJPEGData = data
         coverID = Self.coverIdentifier(trackID: trackID, data: data)
         coverSendsRemaining = 3
-        sendState()
+        // Cover for a paused track change must reach the card too.
+        // But a synchronous cache hit inside trackChanged runs in
+        // $currentTrack's willSet, where sendState would still read
+        // the OLD track and emit a stale packet; the deferred
+        // track-change send carries this cover instead.
+        if player?.currentTrack?.id == trackID {
+            sendState(forceSend: true)
+        }
     }
 
     // MARK: - Sending
 
-    private func sendState() {
+    /// playingOverride: the sink's new value during @Published
+    /// willSet, when player.isPlaying still reads old. Paused
+    /// packets force rate 0 so receiver extrapolation freezes.
+    /// forceSend: paused track/seek/cover edges send one
+    /// packet and re-close the socket, staying suspended. It is a
+    /// per-call parameter, never a shared flag another event could
+    /// consume. durationOverride/elapsedOverride likewise carry a
+    /// sink's new value past willSet readback.
+    /// keyEdge: resend the same seq once after 60ms (receiver drops
+    /// duplicates by seq) so one lost datagram cannot lose a
+    /// play/pause/track/seek transition; no heartbeat returns.
+    private func sendState(playingOverride: Bool? = nil,
+                           durationOverride: TimeInterval? = nil,
+                           elapsedOverride: TimeInterval? = nil,
+                           forceSend: Bool = false,
+                           keyEdge: Bool = false) {
         guard enabled, let player, let track = player.currentTrack else { return }
+        let playing = playingOverride ?? player.isPlaying
+        let wasSuspended = suspendedPaused
         if suspendedPaused {
-            // Remote/lock-screen play while backgrounded resumes
-            // event sending; anything else stays quiet.
-            guard player.isPlaying else { return }
-            suspendedPaused = false
+            if playing {
+                // Remote/lock-screen play resumes event sending.
+                suspendedPaused = false
+            } else if !forceSend {
+                return
+            }
         }
         let now = ProcessInfo.processInfo.systemUptime
         seq += 1
@@ -337,11 +378,11 @@ final class YadaFlowPusher {
             "album": track.album.name,
             // Finite-guarded: one NaN would fail the whole JSON
             // encoding and silently drop the packet.
-            "duration": (player.duration > 0 ? player.duration : track.duration).finiteOrZero,
-            "elapsed": player.livePlaybackTime.finiteOrZero,
-            "rate": player.isPlaying ? 1.0 : 0.0,
+            "duration": ((durationOverride ?? player.duration) > 0 ? (durationOverride ?? player.duration) : track.duration).finiteOrZero,
+            "elapsed": (elapsedOverride ?? player.livePlaybackTime).finiteOrZero,
+            "rate": playing ? 1.0 : 0.0,
             "ts": now,
-            "playing": player.isPlaying,
+            "playing": playing,
         ]
         packet["lyric"] = currentLyricLine ?? NSNull()
         if let coverID, coverTrackID == track.id {
@@ -357,14 +398,31 @@ final class YadaFlowPusher {
             forceCoverNextSend = false
             if coverSendsRemaining > 0 { coverSendsRemaining -= 1 }
             lastCoverSentUptime = now
-        } else if coverBase64 == nil, now - lastCoverFetchUptime > 5 {
+        }
+        send(packet)
+        if coverBase64 == nil, now - lastCoverFetchUptime > 5 {
             // Cover still missing (hotspot fetch timed out / cache
             // miss at track change): retry throttled, the memory
             // cache may have filled since (playback page loaded it).
+            // After send(): a synchronous cache hit re-enters
+            // sendState via setCover, and that newer packet must
+            // not be overwritten by this one in the snapshot.
             lastCoverFetchUptime = now
             fetchCover(for: track)
         }
-        send(packet)
+        if wasSuspended, !playing {
+            // One allowed packet while suspended-paused; restore
+            // the fully-quiet state (transport queue keeps order).
+            closeSocket()
+        }
+        if keyEdge {
+            let sentSeq = seq
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                guard let self, self.enabled, self.seq == sentSeq else { return }
+                self.send(packet)
+                if self.suspendedPaused { self.closeSocket() }
+            }
+        }
     }
 
     /// Sent even when the setting was just turned off — that is the
@@ -388,7 +446,13 @@ final class YadaFlowPusher {
     private func send(_ packet: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: packet) else { return }
         let isBye = (packet["type"] as? String) == "bye"
-        transport.send(data: data, coverData: isBye ? nil : coverJPEGData, isBye: isBye)
+        // Snapshot cover must belong to the packet's track; a nil
+        // cover clears the snapshot image rather than leaving the
+        // previous song's artwork beside the new title.
+        let packetTrackID = packet["trackID"] as? Int
+        let coverData = (!isBye && packetTrackID != nil && packetTrackID == coverTrackID)
+            ? coverJPEGData : nil
+        transport.send(data: data, coverData: coverData, isBye: isBye)
     }
 
     private func closeSocket() {
@@ -404,7 +468,13 @@ final class YadaFlowPusher {
 
         func send(data: Data, coverData: Data?, isBye: Bool) {
             queue.async { [self] in
+                // Snapshot first: it updates even if the socket is
+                // closed/fails, so a suspended Coda still leaves the
+                // latest state for YadaFlow to read.
                 writeSnapshotLocked(data: data, coverData: coverData, isBye: isBye)
+                // Lazy rebuild: paused-background closeSocket only
+                // drops the fd; the next event send recreates it
+                // here (also after a sendto failure closed it).
                 if socketFD < 0 {
                     socketFD = socket(AF_INET, SOCK_DGRAM, 0)
                     guard socketFD >= 0 else { return }
@@ -450,10 +520,12 @@ final class YadaFlowPusher {
             let stateURL = container.appendingPathComponent("yadaflow-state.json")
             try? data.write(to: stateURL, options: .atomic)
             let coverURL = container.appendingPathComponent("yadaflow-cover.jpg")
-            if isBye {
-                try? FileManager.default.removeItem(at: coverURL)
-            } else if let coverData {
+            if let coverData, !isBye {
                 try? coverData.write(to: coverURL, options: .atomic)
+            } else {
+                // Bye, or a track whose cover has not arrived:
+                // never leave stale artwork in the snapshot.
+                try? FileManager.default.removeItem(at: coverURL)
             }
             CFNotificationCenterPostNotification(
                 CFNotificationCenterGetDarwinNotifyCenter(),
