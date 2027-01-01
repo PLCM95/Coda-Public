@@ -41,11 +41,11 @@ struct MainWindowAmbientBackground: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .animation(
-            Platform.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.6),
+            Platform.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.45),
             value: colors
         )
         .animation(
-            Platform.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.6),
+            Platform.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.45),
             value: intensity
         )
     }

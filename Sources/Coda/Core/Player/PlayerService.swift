@@ -568,6 +568,7 @@ final class PlayerService: ObservableObject {
         var writerCompletedBeforeCommit = false
         var fadeCompleted = false
         var fadeContinuation: CheckedContinuation<Void, Never>?
+        var coldSwitchFinished = false
     }
 
     private init() {
@@ -1582,7 +1583,43 @@ final class PlayerService: ObservableObject {
             audioCacheLease = nil
             offlinePlaybackLease = nil
             var transferredPreviousLeases = false
+            // Cold-switch watchdog: each load has its own 12 s start
+            // timeout, but a rollback load can hang past it (observed
+            // in background), leaving the switching spinner up
+            // forever. Bound the whole cold path at 20 s: abandon,
+            // restore the old source's displayed state, clear the
+            // engine so a late load cannot start playing, and end
+            // the spinner. The abandoned flow's generation guard
+            // makes it return without touching state again.
+            let coldFlag = SeamlessCommitFlag()
+            let coldStartedAt = Date()
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(20))
+                guard let self, !coldFlag.coldSwitchFinished,
+                      generation == self.resolveGeneration,
+                      self.currentTrack?.id == track.id else { return }
+                RunLog.warning(.playback, "切音质冷切换超时 track=\(track.id) "
+                    + "elapsed=\(String(format: "%.1f", Date().timeIntervalSince(coldStartedAt)))s "
+                    + "servedQuality=\(served ?? "nil") previousQuality=\(previousQuality ?? "nil")")
+                self.resolveGeneration &+= 1
+                self.clearEngine()
+                self.servedQuality = previousQuality
+                self.servedQishuiQualityOption = previousQishuiQualityOption
+                self.reportingBitrate = previousBitrate
+                self.duration = previousDuration
+                self.isTrial = previousTrial
+                self.externalSource = previousExternal
+                self.externalQualityTitle = previousExternalTitle
+                self.externalBitrate = previousExternalBitrate
+                self.currentExternalSourceID = previousSourceID
+                self.streamOrigin = previousStreamOrigin
+                self.localAudioPlaybackKind = previousLocalKind
+                self.isReplacingQualityStream = false
+                self.isSwitchingAudioQuality = false
+                ToastCenter.shared.show("音质切换超时，请重试播放")
+            }
             defer {
+                coldFlag.coldSwitchFinished = true
                 isReplacingQualityStream = false
                 if !transferredPreviousLeases {
                     if let previousCacheLease { releaseAudioCacheLease(previousCacheLease) }
@@ -1607,6 +1644,9 @@ final class PlayerService: ObservableObject {
             let loaded = await loadResolvedURL(track, url: url, durationMS: durationMS,
                 generation: generation, resumeAt: position)
             guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+            RunLog.info(.playback, "切音质冷切换结果 track=\(track.id) "
+                + "loaded=\(loaded == .loaded) servedQuality=\(served ?? "nil") "
+                + "elapsed=\(String(format: "%.1f", Date().timeIntervalSince(coldStartedAt)))s")
             if case .loaded = loaded {
                 scheduleLyricsResync()
                 persistState()
@@ -1644,6 +1684,9 @@ final class PlayerService: ObservableObject {
                     cacheLease: previousCacheLease, offlineLease: previousOfflineLease,
                     resumeAt: position)
                 guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+                RunLog.info(.playback, "切音质冷切换回滚结果 track=\(track.id) "
+                    + "loaded=\(restored == .loaded) previousQuality=\(previousQuality ?? "nil") "
+                    + "elapsed=\(String(format: "%.1f", Date().timeIntervalSince(coldStartedAt)))s")
                 if case .loaded = restored {
                     localAudioPlaybackKind = previousLocalKind
                     scheduleLyricsResync()

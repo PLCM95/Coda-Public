@@ -14,11 +14,13 @@ private enum PortraitPageMotion {
     /// sequences them around the cover (see below), which is what keeps
     /// the header from flying across the lyrics.
     static func pageSwitch(reduced: Bool) -> Animation? {
-        reduced ? nil : .smooth(duration: 0.32)
+        reduced ? nil : .spring(response: 0.24, dampingFraction: 1.0)
     }
 
+    /// beta3 never uses the system .smooth curve; its shared-cover
+    /// clock is a critically damped spring of the same response.
     static func smooth(duration: Double) -> Animation {
-        .smooth(duration: duration)
+        .spring(response: duration, dampingFraction: 1.0)
     }
 
     /// Mini header, Apple timing. Lyrics -> artwork: it rides the
@@ -684,7 +686,7 @@ struct NowPlayingView: View {
             // Annotation buttons live outside the moving panel: riding
             // its 300pt exit push carried them down into the control
             // bar while still visible. Anchored here they only fade,
-            // on the panel's own opacity clock (0.045s out, delayed in).
+            // on the panel's own opacity clock (0.2s out, delayed in).
             // Keyed to the displayed page for the same reason: mounting
             // on the instantaneous selection popped the buttons in at
             // full opacity over the outgoing comments/queue list.
@@ -862,7 +864,9 @@ struct NowPlayingView: View {
             portraitPanelOpacity = visible ? 1 : 0
             return
         }
-        withAnimation(visible ? .easeOut(duration: 0.20).delay(0.14) : .easeOut(duration: 0.045)) {
+        // beta3 panel timing: easeInOut 0.24 in (delay keeps the cover
+        // sequencing), easeInOut 0.2 out — not the old 0.045s snap.
+        withAnimation(visible ? .easeInOut(duration: 0.24).delay(0.14) : .easeInOut(duration: 0.2)) {
             portraitPanelOpacity = visible ? 1 : 0
         }
     }
@@ -871,7 +875,7 @@ struct NowPlayingView: View {
     /// one clock for every route, decided by whether the full controls
     /// belong on screen. Lyrics <-> artwork never flips this, so the
     /// Apple-timed cover switch is untouched. Entering, the upper
-    /// layers wait out the panel's 0.045s exit fade, then fade/rise in
+    /// layers wait out the panel's exit fade, then fade/rise in
     /// over 0.14s and land before the cover (0.32s), becoming
     /// interactive only once mostly visible; leaving, they
     /// fade out in 0.10s with the artwork metadata while the incoming
@@ -1110,7 +1114,7 @@ struct NowPlayingView: View {
 
     private func portraitInterfaceAnimation(duration: Double, delay: Double = 0) -> Animation? {
         guard !reducePlayerMotion else { return nil }
-        return .smooth(duration: duration).delay(delay)
+        return .spring(response: duration, dampingFraction: 1.0).delay(delay)
     }
 
     private func registerPortraitControlsActivity() {
@@ -1789,7 +1793,12 @@ struct NowPlayingView: View {
         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
         .animation(.easeIn(duration: 0.25), value: artworkImage != nil)
         .scaleEffect(player.isPlaying ? 1 : 0.95)
-        .animation(AppAnimation.bouncy, value: player.isPlaying)
+        // beta3 two-stage cover bounce: easeOut 0.17 shrinking on pause,
+        // spring(0.42, 0.76) growing back on play (was bouncy damping 0.6).
+        .animation(player.isPlaying
+                   ? .spring(response: 0.42, dampingFraction: 0.76)
+                   : .easeOut(duration: 0.17),
+                   value: player.isPlaying)
     }
 
     // MARK: - Lyrics column

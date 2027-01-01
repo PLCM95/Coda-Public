@@ -328,7 +328,7 @@ struct PlayerSymbolTransition: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(1.6)))
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(1.0)))
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: symbol)
     }
 }
@@ -340,7 +340,7 @@ struct PlayerSymbolBounce: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .symbolEffect(.bounce, options: .speed(1.3), value: trigger)
+            .symbolEffect(.bounce, options: .speed(1.0), value: trigger)
             .symbolEffectsRemoved(reduceMotion)
     }
 }
