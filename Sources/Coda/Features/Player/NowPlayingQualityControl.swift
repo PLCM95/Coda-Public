@@ -344,9 +344,11 @@ struct NowPlayingQualityControl: View {
                     } else if let sourceID = activeCustomSourceID,
                               // A merged 高品质 row may stand for the sibling
                               // tier the source actually pinned.
-                              let pins = sourceProbe.optionsAndPins(for: sourceID).pins,
-                              let pin = pins[option.quality]
-                                ?? pins.first(where: { AudioQualityOption.sameBadge($0.key, option.quality) })?.value {
+                              let pin = {
+                                  let pins = sourceProbe.optionsAndPins(for: sourceID).pins
+                                  return pins[option.quality]
+                                    ?? pins.first(where: { AudioQualityOption.sameBadge($0.key, option.quality) })?.value
+                              }() {
                         Task { await player.switchSource(to: .custom(pin)) }
                     } else {
                         Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false, persistPreference: false) }
