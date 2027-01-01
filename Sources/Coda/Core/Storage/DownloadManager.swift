@@ -1740,7 +1740,11 @@ final class DownloadManager: ObservableObject {
         }.joined(separator: "+")
         // Gateway count only, never the addresses: zero gateways on a
         // Wi-Fi path is the local-only AP signature (car dashboard).
-        return "status=\(path.status) interfaces=[\(types)] gateways=\(path.gateways.count) isExpensive=\(path.isExpensive) isConstrained=\(path.isConstrained)"
+        // The uses[...] detail is what availableInterfaces cannot
+        // show: a dual Wi-Fi+cellular path reports both types in
+        // use at once, which is exactly the misjudgement below.
+        return "status=\(path.status) interfaces=[\(types)] gateways=\(path.gateways.count) isExpensive=\(path.isExpensive) isConstrained=\(path.isConstrained) "
+            + "uses[wifi=\(path.usesInterfaceType(.wifi)) cellular=\(path.usesInterfaceType(.cellular)) other=\(path.usesInterfaceType(.other)) wired=\(path.usesInterfaceType(.wiredEthernet))]"
     }
 
     /// The physical interface in use decides, not `isExpensive` alone:
@@ -1753,32 +1757,56 @@ final class DownloadManager: ObservableObject {
     /// Home-Wi-Fi correctness wins; hotspot high-quality playback is
     /// the accepted cost.
     ///
+    /// Order matters: `usesInterfaceType` can report Wi-Fi and
+    /// cellular in use at the same time while a path settles (seen
+    /// in the field: interfaces=[wifi+wifi+cellular], gateways=2,
+    /// isExpensive=true, judged metered, self-correcting ~96 s
+    /// later). Checking cellular first misjudges that dual path as
+    /// metered on home Wi-Fi, so Wi-Fi/wired with a gateway wins
+    /// first; cellular meters only when no such interface is in
+    /// use, or underneath a tunnel (below).
+    ///
     /// Dashboard guard: driving, the phone joins the car dashboard's
-    /// Wi-Fi AP, which has no internet. iOS then normally routes
-    /// traffic over cellular, so the first branch already meters it.
-    /// But a path can still report Wi-Fi in use with no gateway at
-    /// all (local-only AP); that must not read as home Wi-Fi and
+    /// Wi-Fi AP, which has no internet. Either iOS routes traffic
+    /// over cellular with Wi-Fi not in use (the cellular branch
+    /// meters it), or Wi-Fi stays in use with no gateway at all
+    /// (local-only AP); the latter must not read as home Wi-Fi and
     /// unlock the Hi-Res tier on a weak road connection. No gateway
-    /// plus cellular available means the internet leg is cellular.
+    /// plus cellular in use or available means the internet leg is
+    /// cellular.
     nonisolated private static func isCellular(_ path: NWPath) -> Bool {
-        if path.usesInterfaceType(.cellular) { return true }
+        let usesWiFiOrWired = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+        let usesCellular = path.usesInterfaceType(.cellular)
         let cellularAvailable = path.availableInterfaces.contains { $0.type == .cellular }
-        if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) {
-            if !path.gateways.isEmpty { return false }
-            // Local-only AP (dashboard): metered if cellular can
-            // carry the internet leg, else trust the flag.
-            return cellularAvailable || path.isExpensive
+        let hasGateway = !path.gateways.isEmpty
+        // 1. Wi-Fi/wired in use with a gateway: unmetered, even if
+        // cellular also reports in use (dual path) or isExpensive
+        // is set (launch flag / hotspot trade-off above).
+        if usesWiFiOrWired && hasGateway { return false }
+        // 2. Wi-Fi/wired in use but no gateway: local-only AP
+        // (dashboard). Metered if cellular carries the internet
+        // leg; with no cellular at all, trust the flag.
+        if usesWiFiOrWired {
+            return usesCellular || cellularAvailable || path.isExpensive
         }
-        // Tunnel (VPN) path: the interface underneath decides, with
-        // the same no-gateway dashboard guard on top.
+        // 3. Tunnel (VPN) path: the interface underneath decides,
+        // with the same gateway/dashboard guard on top. This runs
+        // before the plain cellular branch so a tunnel over Wi-Fi
+        // is not metered just because cellular also reports in use
+        // on a dual path; a tunnel over cellular still meters via
+        // its underlying interface.
         if path.usesInterfaceType(.other) {
             let physical = path.availableInterfaces.first { $0.type != .other && $0.type != .loopback }
             if let physical {
                 if physical.type == .cellular { return true }
-                if path.gateways.isEmpty && cellularAvailable { return true }
+                if !hasGateway && (usesCellular || cellularAvailable) { return true }
                 return false
             }
         }
+        // 4. Cellular only (no Wi-Fi/wired in use, no tunnel over a
+        // physical interface): metered. Anything else (no usable
+        // interface reported) falls back to the flag.
+        if usesCellular { return true }
         return path.isExpensive
     }
 

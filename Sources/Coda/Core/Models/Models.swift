@@ -956,6 +956,42 @@ struct AudioQualityOption: Identifiable, Equatable {
         return result
     }
 
+    /// Whether two tiers read as the same badge in the quality popover and
+    /// on the capsule (`higher` and `exhigh` both read 高品质). Selection,
+    /// capsule and local-copy marks compare by badge, so a merged row stays
+    /// checked whichever of its tiers is actually playing.
+    static func sameBadge(_ lhs: AudioQuality, _ rhs: AudioQuality) -> Bool {
+        AudioQualityOption(quality: lhs, title: "").badgeText
+            == AudioQualityOption(quality: rhs, title: "").badgeText
+    }
+
+    /// The popover's rows: one per badge. Tiers sharing a badge (`higher`
+    /// 较高 and `exhigh` 极高, both 高品质) collapse into a single row —
+    /// two identical 高品质 rows told apart only by size read as a bug, and
+    /// the check could sit on either. The surviving row is the best playable
+    /// tier of the group (tapping it asks for that tier, and its size is
+    /// that tier's own, never a sibling tier's). Other surfaces keep every
+    /// tier through `unified(_:)`, where titles still tell them apart.
+    static func mergedForPopover(_ options: [AudioQualityOption]) -> [AudioQualityOption] {
+        func rank(_ quality: AudioQuality) -> Int {
+            AudioQuality.allCases.firstIndex(of: quality) ?? 0
+        }
+        var groups: [[AudioQualityOption]] = []
+        for option in unified(options) {
+            if let index = groups.firstIndex(where: { sameBadge($0[0].quality, option.quality) }) {
+                groups[index].append(option)
+            } else {
+                groups.append([option])
+            }
+        }
+        return groups.map { group in
+            group.max { lhs, rhs in
+                if lhs.isPlayable != rhs.isPlayable { return rhs.isPlayable }
+                return rank(lhs.quality) < rank(rhs.quality)
+            } ?? group[0]
+        }
+    }
+
     static func responseTitle(name: String?, format: String? = nil, bitrate: Int? = nil, fallback: String) -> String {
         if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return name }
         var parts: [String] = []

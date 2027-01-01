@@ -51,6 +51,17 @@ final class AutoMixDeckTransitionController {
         let targetTime: TimeInterval
     }
 
+    /// Why a replacement preparation produced nothing. The reason is a
+    /// log-ready token string (standby occupancy, supersession, or the
+    /// standby deck's load snapshot), never a URL: a bare nil here used
+    /// to be indistinguishable between "standby was busy", "the load
+    /// timed out at its seek" and "the stream errored", and the deck
+    /// was cleared before anyone could read its error.
+    enum ReplacementPreparation {
+        case prepared(PreparedReplacement)
+        case failed(reason: String)
+    }
+
     /// A committed replacement's short crossfade, still running. The
     /// incoming deck already owns playback (`activeDeckIndex` flipped at
     /// commit); the outgoing deck only lives until the fade ends.
@@ -115,6 +126,12 @@ final class AutoMixDeckTransitionController {
         ActiveTransition?
     private var preparedReplacement:
         PreparedReplacement?
+    /// A replacement load is in flight on the standby deck.
+    /// `preparedReplacement` is only set once that load succeeds, so
+    /// without this flag an AutoMix `prepare` landing during the load
+    /// would see a free standby deck, clear it, and the replacement
+    /// would come back superseded for no visible reason.
+    private var replacementPreparing = false
     /// The standby replacement item failed after loading; the player
     /// polls this through `replacementIsReady` and abandons the switch,
     /// leaving the playing deck untouched.
@@ -157,11 +174,13 @@ final class AutoMixDeckTransitionController {
             || activeTransition != nil
     }
 
-    /// A same-song replacement is prepared on the standby deck or its
-    /// commit crossfade is still running. Deliberately separate from
-    /// `hasPreparedTransition`: the AutoMix clock must not start for it.
+    /// A same-song replacement is loading or prepared on the standby
+    /// deck, or its commit crossfade is still running. Deliberately
+    /// separate from `hasPreparedTransition`: the AutoMix clock must
+    /// not start for it.
     var hasPreparedReplacement: Bool {
-        preparedReplacement != nil
+        replacementPreparing
+            || preparedReplacement != nil
             || activeReplacementFade != nil
     }
 
@@ -190,10 +209,12 @@ final class AutoMixDeckTransitionController {
     ) async {
         guard plan.duration > 0 else { return }
         // A same-song replacement owns the standby deck until it commits
-        // or is cancelled; an AutoMix preparation must not clear it from
-        // under the switch. The coordinator discards its incoming source
-        // when no transition ends up prepared.
-        guard preparedReplacement == nil,
+        // or is cancelled — including while its load is still in
+        // flight, before `preparedReplacement` exists; an AutoMix
+        // preparation must not clear it from under the switch. The
+        // coordinator discards its incoming source when no transition
+        // ends up prepared.
+        guard !replacementPreparing, preparedReplacement == nil,
               activeReplacementFade == nil else { return }
         preparationGeneration += 1
         let generation = preparationGeneration
@@ -244,6 +265,7 @@ final class AutoMixDeckTransitionController {
             decks[preparedReplacement.deckIndex].clear()
         }
         preparedReplacement = nil
+        replacementPreparing = false
         replacementFailed = false
         latestReplacementBufferSignal = nil
 
@@ -294,10 +316,11 @@ final class AutoMixDeckTransitionController {
     /// Loads `source` muted and paused on the standby deck at `startAt`,
     /// a position the playing deck has not reached yet, so the player can
     /// wait for the live deck to arrive there and then commit. The
-    /// playing deck is not touched. Nil when an AutoMix transition or
-    /// another replacement owns the standby deck, when the load is
+    /// playing deck is not touched. `failed` when an AutoMix transition
+    /// or another replacement owns the standby deck, when the load is
     /// superseded (`cancel` during it), or when the item fails to open —
-    /// in every case the playing deck keeps playing.
+    /// in every case the playing deck keeps playing, and the reason
+    /// says which of those it was.
     func prepareReplacement(
         _ source: PlaybackSource,
         identifier: Int,
@@ -305,12 +328,33 @@ final class AutoMixDeckTransitionController {
         httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
         cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
         sampleSink: ((AVAudioPCMBuffer) -> Void)?
-    ) async -> PreparedReplacement? {
-        guard activeTransition == nil, preparedTransition == nil,
-              preparedReplacement == nil,
-              activeReplacementFade == nil else { return nil }
+    ) async -> ReplacementPreparation {
+        func standbyOccupants(includePreparing: Bool) -> [String] {
+            var occupants: [String] = []
+            if activeTransition != nil { occupants.append("activeTransition") }
+            if preparedTransition != nil { occupants.append("preparedTransition") }
+            if preparedReplacement != nil { occupants.append("preparedReplacement") }
+            if includePreparing, replacementPreparing {
+                occupants.append("replacementPreparing")
+            }
+            if activeReplacementFade != nil { occupants.append("activeReplacementFade") }
+            return occupants
+        }
+        let occupantsAtEntry = standbyOccupants(includePreparing: true)
+        guard occupantsAtEntry.isEmpty else {
+            return .failed(reason: "standby-occupied[\(occupantsAtEntry.joined(separator: ","))]")
+        }
         preparationGeneration += 1
         let generation = preparationGeneration
+        replacementPreparing = true
+        // Only this preparation may clear its own flag: a cancel (or a
+        // newer preparation) bumps the generation and owns the flag
+        // from there.
+        defer {
+            if generation == preparationGeneration {
+                replacementPreparing = false
+            }
+        }
         clearStandbyDeck()
         let deckIndex = standbyDeckIndex
         let deck = decks[deckIndex]
@@ -327,17 +371,36 @@ final class AutoMixDeckTransitionController {
         // Superseded while loading: whoever cancelled (seek, track
         // change, a newer preparation) already owns or cleared the
         // standby deck, so nothing here may clear it again.
+        let occupantsAfterLoad = standbyOccupants(includePreparing: false)
         guard generation == preparationGeneration,
-              !Task.isCancelled, activeTransition == nil,
-              preparedTransition == nil,
-              preparedReplacement == nil,
-              activeReplacementFade == nil else { return nil }
+              !Task.isCancelled, occupantsAfterLoad.isEmpty else {
+            var causes: [String] = []
+            if generation != preparationGeneration { causes.append("generation") }
+            if Task.isCancelled { causes.append("task-cancelled") }
+            if !occupantsAfterLoad.isEmpty {
+                causes.append("standby-occupied[\(occupantsAfterLoad.joined(separator: ","))]")
+            }
+            return .failed(reason: "superseded[\(causes.joined(separator: ","))] ready=\(ready)")
+        }
         guard ready, deck.isReady, deck.error == nil,
               let itemID = deck.itemID else {
+            // Snapshot before `clear()` wipes the deck's error/state:
+            // this snapshot is the only record of why the standby load
+            // produced nothing (timeout at its initial seek, a stream
+            // error, EOF before settling, a rejected container…).
+            let errorText = deck.error.map { error in
+                let value = error as NSError
+                return "\(value.domain):\(value.code) \(PlaybackFailure.describe(error))"
+            } ?? "none"
+            let probeText = deck.lastFormatProbeSucceeded
+                .map { $0 ? "ok" : "failed" } ?? "not-run"
+            let reason = "standby-load ready=\(ready) isReady=\(deck.isReady) "
+                + "state=\(deck.state) itemID=\(deck.itemID == nil ? "nil" : "set") "
+                + "formatProbe=\(probeText) error=\(errorText)"
             deck.clear()
             deckGains[deckIndex] = 0
             applyOutputVolumes()
-            return nil
+            return .failed(reason: reason)
         }
         let prepared = PreparedReplacement(
             token: UUID(), identifier: identifier, deckIndex: deckIndex,
@@ -345,7 +408,7 @@ final class AutoMixDeckTransitionController {
         preparedReplacement = prepared
         replacementFailed = false
         latestReplacementBufferSignal = nil
-        return prepared
+        return .prepared(prepared)
     }
 
     /// Hands playback to the prepared standby deck. `activeDeckIndex`
@@ -485,6 +548,7 @@ final class AutoMixDeckTransitionController {
             clearStandbyDeck()
         }
         preparedReplacement = nil
+        replacementPreparing = false
         replacementFailed = false
         latestReplacementBufferSignal = nil
         applyOutputVolumes()

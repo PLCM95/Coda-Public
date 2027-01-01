@@ -14,11 +14,11 @@ private enum PortraitPageMotion {
     /// sequences them around the cover (see below), which is what keeps
     /// the header from flying across the lyrics.
     static func pageSwitch(reduced: Bool) -> Animation? {
-        reduced ? nil : .smooth(duration: 0.32)
+        reduced ? nil : .spring(response: 0.24, dampingFraction: 1.0)
     }
 
     static func smooth(duration: Double) -> Animation {
-        .smooth(duration: duration)
+        .spring(response: duration, dampingFraction: 1.0)
     }
 
     /// Mini header, Apple timing. Lyrics -> artwork: it rides the
@@ -50,6 +50,22 @@ private enum PortraitPageMotion {
             ? .easeOut(duration: 0.13).delay(0.20)
             : .easeOut(duration: 0.10)
     }
+}
+
+/// Single page-switch presentation state (S4 merge): header, panel,
+/// artwork and upper-controls offset/opacity/mounting in one value, so
+/// a switch invalidates the portrait body once per drive instead of
+/// once per field. Defaults are the lyrics-page resting state.
+private struct PortraitPagePresentation {
+    var headerOffsetY: CGFloat = 0
+    var headerOpacity: Double = 1
+    var panelOffsetY: CGFloat = 0
+    var panelOpacity: Double = 1
+    var artworkOpacity: Double = 0
+    var upperControlsMounted = true
+    var upperControlsOpacity: Double = 1
+    var upperControlsOffsetY: CGFloat = 0
+    var upperControlsInteractive = true
 }
 
 /// Restarts the portrait lyrics entrance whenever any input to its reveal
@@ -114,12 +130,10 @@ struct NowPlayingView: View {
     /// The artwork state before the current update; onChange refreshes it
     /// after the render, so a switch away from the artwork still reads true.
     @State private var portraitArtworkWasShown = false
-    // Explicitly driven page-switch presentation (see PortraitPageMotion).
-    @State private var portraitHeaderOffsetY: CGFloat = 0
-    @State private var portraitHeaderOpacity: Double = 1
-    @State private var portraitPanelOffsetY: CGFloat = 0
-    @State private var portraitPanelOpacity: Double = 1
-    @State private var portraitArtworkOpacity: Double = 0
+    // Explicitly driven page-switch presentation (see PortraitPageMotion),
+    // merged into one state value (S4): a page switch writes the whole
+    // presentation once instead of fanning out across nine @State vars.
+    @State private var portraitPresentation = PortraitPagePresentation()
     /// Presentation of the upper control layers (lyric line / scrubber /
     /// transport / volume) across the unified page switch. The utility
     /// bar is the resident anchor and never fades; only these layers
@@ -127,10 +141,6 @@ struct NowPlayingView: View {
     /// drivePortraitControlsPresentation). Mounted only while visible
     /// or transitioning, so the scrubber does not tick behind the
     /// comments/queue panels.
-    @State private var portraitUpperControlsMounted = true
-    @State private var portraitUpperControlsOpacity: Double = 1
-    @State private var portraitUpperControlsOffsetY: CGFloat = 0
-    @State private var portraitUpperControlsInteractive = true
     @State private var portraitControlsPresentationGeneration = 0
     /// The last presentation target driven or synced. `onAppear` only
     /// syncs when this differs from the current target: re-appearing
@@ -627,8 +637,8 @@ struct NowPlayingView: View {
                 // within 0.10s on exit; snaps back invisible and fades
                 // in place on entry. Offset/opacity animate separately
                 // so the entry snap is not itself animated.
-                .offset(y: portraitHeaderOffsetY)
-                .opacity(portraitHeaderOpacity)
+                .offset(y: portraitPresentation.headerOffsetY)
+                .opacity(portraitPresentation.headerOpacity)
 
                 // Pages fade on the container clock only while the panel
                 // is on screen; a page chosen from the artwork is in
@@ -645,17 +655,21 @@ struct NowPlayingView: View {
                     })
                     .environment(\.nowPlayingLyricsInterface, usesPortraitLyricsInterface ? NowPlayingLyricsInterface(
                         isVisible: !portraitControlsCollapsed,
-                        bottomOverlayHeight: metrics.totalHeight,
+                        // The panel always stops above the utility bar
+                        // (padding below), so the overlay the lyrics
+                        // anchor against is the controls above that bar.
+                        // Anchor position is unchanged: viewport and
+                        // overlay both shrink by utilityHeight.
+                        bottomOverlayHeight: metrics.totalHeight - metrics.utilityHeight,
                         onVisibilityChange: { setPortraitControlsVisible($0) },
                         onInteraction: togglePortraitControlsFromTap
                     ) : nil)
-                    // Geometry follows the displayed page, not the
-                    // instantaneous panel selection: returning to the
-                    // artwork from comments/queue keeps the outgoing
-                    // list above the utility bar while it exits, instead
-                    // of stretching 50pt under the incoming controls.
-                    .padding(.bottom, displayedPage == .lyrics && player.lyrics?.isEmpty == false
-                             ? 0 : metrics.utilityHeight)
+                    // Constant geometry on every page: the panel frame
+                    // never changes height across lyrics/comments/queue
+                    // or artwork switches, so the lyric viewport and its
+                    // 0.57 anchor cannot jump mid-transition (beta3
+                    // keeps lyrics at the expected position throughout).
+                    .padding(.bottom, metrics.utilityHeight)
                     // As on Mac, lyrics, comments, queue and playlist panels
                     // start at the header's leading edge with no own gutter.
                     .environment(\.nowPlayingFlushPanelEdges, true)
@@ -665,8 +679,8 @@ struct NowPlayingView: View {
                     // re-rasterises every row each frame. Apple timing:
                     // exit pushes down fast, entry is a delayed fade in
                     // place (offset snaps back while invisible).
-                    .offset(y: portraitPanelOffsetY)
-                    .opacity(portraitPanelOpacity)
+                    .offset(y: portraitPresentation.panelOffsetY)
+                    .opacity(portraitPresentation.panelOpacity)
             }
             .frame(width: contentWidth)
             .allowsHitTesting(!showsArtwork)
@@ -677,23 +691,23 @@ struct NowPlayingView: View {
                 .animation(PortraitPageMotion.pageSwitch(reduced: reducePlayerMotion), value: showsArtwork)
                 // Opacity outside the offset's animation scope, state-driven
                 // on Apple's fast fade (see PortraitPageMotion).
-                .opacity(portraitArtworkOpacity)
+                .opacity(portraitPresentation.artworkOpacity)
                 .allowsHitTesting(showsArtwork)
                 .accessibilityHidden(!showsArtwork)
 
             // Annotation buttons live outside the moving panel: riding
             // its 300pt exit push carried them down into the control
             // bar while still visible. Anchored here they only fade,
-            // on the panel's own opacity clock (0.045s out, delayed in).
+            // on the panel's own opacity clock (0.2s out, delayed in).
             // Keyed to the displayed page for the same reason: mounting
             // on the instantaneous selection popped the buttons in at
             // full opacity over the outgoing comments/queue list.
-            if displayedPage == .lyrics || portraitUpperControlsMounted {
+            if displayedPage == .lyrics || portraitPresentation.upperControlsMounted {
                 iPadLyricsAnnotationButtons
                     .offset(y: portraitControlsCollapsed ? 64 : -metrics.totalHeight)
                     .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
-                    .opacity(portraitControlsCollapsed ? 0 : min(portraitPanelOpacity, portraitUpperControlsOpacity))
-                    .allowsHitTesting(!portraitControlsCollapsed && !showsArtwork && displayedPage == .lyrics && portraitUpperControlsInteractive)
+                    .opacity(portraitControlsCollapsed ? 0 : min(portraitPresentation.panelOpacity, portraitPresentation.upperControlsOpacity))
+                    .allowsHitTesting(!portraitControlsCollapsed && !showsArtwork && displayedPage == .lyrics && portraitPresentation.upperControlsInteractive)
                     .accessibilityHidden(portraitControlsCollapsed || showsArtwork)
                     .animation(portraitInterfaceAnimation(duration: 0.24,
                         delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
@@ -829,41 +843,41 @@ struct NowPlayingView: View {
     /// snapping mid-fade.
     private func drivePortraitPageMotion(showsArtwork: Bool) {
         if reducePlayerMotion {
-            portraitHeaderOffsetY = 0
-            portraitPanelOffsetY = 0
-            portraitHeaderOpacity = showsArtwork ? 0 : 1
-            portraitArtworkOpacity = showsArtwork ? 1 : 0
+            portraitPresentation.headerOffsetY = 0
+            portraitPresentation.panelOffsetY = 0
+            portraitPresentation.headerOpacity = showsArtwork ? 0 : 1
+            portraitPresentation.artworkOpacity = showsArtwork ? 1 : 0
             return
         }
         if showsArtwork {
             withAnimation(.easeOut(duration: 0.10)) {
-                portraitHeaderOffsetY = 128
-                portraitHeaderOpacity = 0
+                portraitPresentation.headerOffsetY = 128
+                portraitPresentation.headerOpacity = 0
             }
             withAnimation(.easeOut(duration: 0.10)) {
-                portraitPanelOffsetY = 300
+                portraitPresentation.panelOffsetY = 300
             }
         } else {
             withAnimation(.easeOut(duration: 0.10)) {
-                portraitHeaderOffsetY = 0
-                portraitPanelOffsetY = 0
+                portraitPresentation.headerOffsetY = 0
+                portraitPresentation.panelOffsetY = 0
             }
             withAnimation(.easeOut(duration: 0.10).delay(0.24)) {
-                portraitHeaderOpacity = 1
+                portraitPresentation.headerOpacity = 1
             }
         }
         withAnimation(PortraitPageMotion.artworkOpacity(showsArtwork: showsArtwork, reduced: false)) {
-            portraitArtworkOpacity = showsArtwork ? 1 : 0
+            portraitPresentation.artworkOpacity = showsArtwork ? 1 : 0
         }
     }
 
     private func drivePortraitPanelOpacity(visible: Bool) {
         if reducePlayerMotion {
-            portraitPanelOpacity = visible ? 1 : 0
+            portraitPresentation.panelOpacity = visible ? 1 : 0
             return
         }
-        withAnimation(visible ? .easeOut(duration: 0.20).delay(0.14) : .easeOut(duration: 0.045)) {
-            portraitPanelOpacity = visible ? 1 : 0
+        withAnimation(visible ? .easeInOut(duration: 0.24).delay(0.14) : .easeInOut(duration: 0.2)) {
+            portraitPresentation.panelOpacity = visible ? 1 : 0
         }
     }
 
@@ -871,7 +885,7 @@ struct NowPlayingView: View {
     /// one clock for every route, decided by whether the full controls
     /// belong on screen. Lyrics <-> artwork never flips this, so the
     /// Apple-timed cover switch is untouched. Entering, the upper
-    /// layers wait out the panel's 0.045s exit fade, then fade/rise in
+    /// layers wait out the panel's exit fade, then fade/rise in
     /// over 0.14s and land before the cover (0.32s), becoming
     /// interactive only once mostly visible; leaving, they
     /// fade out in 0.10s with the artwork metadata while the incoming
@@ -887,8 +901,8 @@ struct NowPlayingView: View {
             return
         }
         if showsFullControls {
-            portraitUpperControlsMounted = true
-            portraitUpperControlsInteractive = false
+            portraitPresentation.upperControlsMounted = true
+            portraitPresentation.upperControlsInteractive = false
             // A stale full opacity (interrupted exit, cancelled
             // unmount, an onAppear sync) would make the delayed fade
             // a no-op and stack the controls at full brightness over
@@ -896,35 +910,35 @@ struct NowPlayingView: View {
             // Snap back to the entry state first; a genuine mid-exit
             // reversal (partial opacity) keeps animating from where
             // it is, so rapid switches do not flicker.
-            if portraitUpperControlsOpacity > 0.85 {
+            if portraitPresentation.upperControlsOpacity > 0.85 {
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    portraitUpperControlsOpacity = 0
-                    portraitUpperControlsOffsetY = 16
+                    portraitPresentation.upperControlsOpacity = 0
+                    portraitPresentation.upperControlsOffsetY = 16
                 }
             }
             withAnimation(.easeOut(duration: 0.14).delay(0.06)) {
-                portraitUpperControlsOpacity = 1
-                portraitUpperControlsOffsetY = 0
+                portraitPresentation.upperControlsOpacity = 1
+                portraitPresentation.upperControlsOffsetY = 0
             }
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(180))
                 guard generation == portraitControlsPresentationGeneration,
                       iPadPanel == .lyrics, playlistTrack == nil else { return }
-                portraitUpperControlsInteractive = true
+                portraitPresentation.upperControlsInteractive = true
             }
         } else {
-            portraitUpperControlsInteractive = false
+            portraitPresentation.upperControlsInteractive = false
             withAnimation(.easeOut(duration: 0.10)) {
-                portraitUpperControlsOpacity = 0
-                portraitUpperControlsOffsetY = 16
+                portraitPresentation.upperControlsOpacity = 0
+                portraitPresentation.upperControlsOffsetY = 16
             }
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(110))
                 guard generation == portraitControlsPresentationGeneration,
                       !(iPadPanel == .lyrics && playlistTrack == nil) else { return }
-                portraitUpperControlsMounted = false
+                portraitPresentation.upperControlsMounted = false
             }
         }
     }
@@ -932,18 +946,22 @@ struct NowPlayingView: View {
     private func syncPortraitControlsPresentation(showsFullControls: Bool) {
         portraitControlsPresentationGeneration += 1
         portraitControlsPresentationTarget = showsFullControls
-        portraitUpperControlsMounted = showsFullControls
-        portraitUpperControlsOpacity = showsFullControls ? 1 : 0
-        portraitUpperControlsOffsetY = showsFullControls ? 0 : 16
-        portraitUpperControlsInteractive = showsFullControls
+        var presentation = portraitPresentation
+        presentation.upperControlsMounted = showsFullControls
+        presentation.upperControlsOpacity = showsFullControls ? 1 : 0
+        presentation.upperControlsOffsetY = showsFullControls ? 0 : 16
+        presentation.upperControlsInteractive = showsFullControls
+        portraitPresentation = presentation
     }
 
     private func syncPortraitPageMotion(showsArtwork: Bool, lyricsVisible: Bool) {
-        portraitHeaderOffsetY = showsArtwork && !reducePlayerMotion ? 128 : 0
-        portraitHeaderOpacity = showsArtwork ? 0 : 1
-        portraitPanelOffsetY = showsArtwork && !reducePlayerMotion ? 300 : 0
-        portraitPanelOpacity = lyricsVisible ? 1 : 0
-        portraitArtworkOpacity = showsArtwork ? 1 : 0
+        var presentation = portraitPresentation
+        presentation.headerOffsetY = showsArtwork && !reducePlayerMotion ? 128 : 0
+        presentation.headerOpacity = showsArtwork ? 0 : 1
+        presentation.panelOffsetY = showsArtwork && !reducePlayerMotion ? 300 : 0
+        presentation.panelOpacity = lyricsVisible ? 1 : 0
+        presentation.artworkOpacity = showsArtwork ? 1 : 0
+        portraitPresentation = presentation
     }
 
     /// Artwork occupies the space above metadata and the same playback controls.
@@ -1067,22 +1085,22 @@ struct NowPlayingView: View {
         let controlsWidth = portraitControlsWidth(availableWidth: width)
         return playbackControls(width: controlsWidth, animated: true, metrics: metrics,
                                 showsLyricLine: showsLyricLine,
-                                upperMounted: portraitUpperControlsMounted,
-                                upperOpacity: portraitUpperControlsOpacity,
-                                upperOffsetY: portraitUpperControlsOffsetY,
-                                upperInteractive: portraitUpperControlsInteractive,
+                                upperMounted: portraitPresentation.upperControlsMounted,
+                                upperOpacity: portraitPresentation.upperControlsOpacity,
+                                upperOffsetY: portraitPresentation.upperControlsOffsetY,
+                                upperInteractive: portraitPresentation.upperControlsInteractive,
                                 utilityCollapsed: showsFullControls && portraitControlsCollapsed) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
         }
         .background {
             // Only the presented upper layers own this tap shield; while
             // they are away the panel behind must keep its touches.
-            if portraitUpperControlsInteractive && !portraitControlsCollapsed {
+            if portraitPresentation.upperControlsInteractive && !portraitControlsCollapsed {
                 Color.clear.contentShape(Rectangle()).onTapGesture {}
             }
         }
         .background {
-            NowPlayingControlsTouchObserver(isEnabled: portraitUpperControlsInteractive && !portraitControlsCollapsed) { active in
+            NowPlayingControlsTouchObserver(isEnabled: portraitPresentation.upperControlsInteractive && !portraitControlsCollapsed) { active in
                 portraitControlsInteractionActive = active
             }
         }
@@ -1110,7 +1128,7 @@ struct NowPlayingView: View {
 
     private func portraitInterfaceAnimation(duration: Double, delay: Double = 0) -> Animation? {
         guard !reducePlayerMotion else { return nil }
-        return .smooth(duration: duration).delay(delay)
+        return .spring(response: duration, dampingFraction: 1.0).delay(delay)
     }
 
     private func registerPortraitControlsActivity() {
@@ -1220,15 +1238,14 @@ struct NowPlayingView: View {
 
     /// Shows exactly one page. Only the outgoing and incoming pages take part
     /// in a switch; nothing else is mounted underneath.
-    /// One fade clock for every portrait page switch, shared with the
-    /// container drive (drivePortraitPanelOpacity): the outgoing page
-    /// leaves in 0.045s, the incoming one fades in after a 0.14s delay
-    /// over 0.20s. Artwork switches pass animated=false and ride the
+    /// One fade clock for every portrait page switch: the outgoing page
+    /// leaves over 0.2s, the incoming one fades in over 0.24s
+    /// (beta3 panel timing, direct crossfade). Artwork switches pass animated=false and ride the
     /// container clock alone, so no path ever runs two clocks at once.
     private var unifiedPageTransition: AnyTransition {
         .asymmetric(
-            insertion: .opacity.animation(.easeOut(duration: 0.20).delay(0.14)),
-            removal: .opacity.animation(.easeOut(duration: 0.045))
+            insertion: .opacity.animation(.easeInOut(duration: 0.24)),
+            removal: .opacity.animation(.easeInOut(duration: 0.2))
         )
     }
 
@@ -1403,12 +1420,12 @@ struct NowPlayingView: View {
                 .padding(.bottom, usesPortraitLyricsInterface ? 0 : metrics.utilityHeight)
                 .environment(\.nowPlayingFlushPanelEdges, true)
                 .overlay(alignment: .bottomTrailing) {
-                    if (iPadPanel == .lyrics && playlistTrack == nil) || portraitUpperControlsMounted {
+                    if (iPadPanel == .lyrics && playlistTrack == nil) || portraitPresentation.upperControlsMounted {
                         iPadLyricsAnnotationButtons
                             .offset(y: portraitControlsCollapsed ? 64 : -metrics.totalHeight)
                             .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
-                            .opacity(portraitControlsCollapsed ? 0 : portraitUpperControlsOpacity)
-                            .allowsHitTesting(!portraitControlsCollapsed && portraitUpperControlsInteractive && iPadPanel == .lyrics && playlistTrack == nil)
+                            .opacity(portraitControlsCollapsed ? 0 : portraitPresentation.upperControlsOpacity)
+                            .allowsHitTesting(!portraitControlsCollapsed && portraitPresentation.upperControlsInteractive && iPadPanel == .lyrics && playlistTrack == nil)
                             .accessibilityHidden(portraitControlsCollapsed || iPadPanel != .lyrics || playlistTrack != nil)
                             .animation(portraitInterfaceAnimation(duration: 0.24,
                                 delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
@@ -1790,7 +1807,12 @@ struct NowPlayingView: View {
         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
         .animation(.easeIn(duration: 0.25), value: artworkImage != nil)
         .scaleEffect(player.isPlaying ? 1 : 0.95)
-        .animation(AppAnimation.bouncy, value: player.isPlaying)
+        // beta3 two-stage cover bounce: easeOut 0.17 shrinking on pause,
+        // spring(0.42, 0.76) growing back on play (was bouncy damping 0.6).
+        .animation(player.isPlaying
+                   ? .spring(response: 0.42, dampingFraction: 0.76)
+                   : .easeOut(duration: 0.17),
+                   value: player.isPlaying)
     }
 
     // MARK: - Lyrics column

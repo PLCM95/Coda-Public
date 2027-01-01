@@ -1573,6 +1573,8 @@ final class PlayerService: ObservableObject {
             let previousExternalTitle = externalQualityTitle
             let previousExternalBitrate = externalBitrate
             let previousSourceID = currentExternalSourceID
+            let previousStreamOrigin = streamOrigin
+            let previousLocalKind = localAudioPlaybackKind
             // Hold a file lease until the replacement succeeds, so a cache trim
             // cannot remove the rollback file while the new stream is buffering.
             let previousCacheLease = audioCacheLease
@@ -1628,6 +1630,13 @@ final class PlayerService: ObservableObject {
                 externalQualityTitle = previousExternalTitle
                 externalBitrate = previousExternalBitrate
                 currentExternalSourceID = previousSourceID
+                // The cache origin and local-copy kind belong to the
+                // restored source too: leaving the new source's origin
+                // behind would mislabel the old stream's cache entry,
+                // and the rollback install only re-derives the local
+                // kind from leases (a writer-completed cache copy has
+                // none), so restore both verbatim.
+                streamOrigin = previousStreamOrigin
                 transferredPreviousLeases = true
                 let restored = await installResolvedAsset(AVURLAsset(url: previousURL), for: track,
                     generation: generation, durationMS: nil,
@@ -1636,6 +1645,7 @@ final class PlayerService: ObservableObject {
                     resumeAt: position)
                 guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
                 if case .loaded = restored {
+                    localAudioPlaybackKind = previousLocalKind
                     scheduleLyricsResync()
                     ToastCenter.shared.show("音质切换失败，已恢复原音源")
                 } else {
@@ -1645,6 +1655,23 @@ final class PlayerService: ObservableObject {
                 // Nothing played before: look for a source again from here.
                 ToastCenter.shared.show(String(localized: "该音源暂时无法播放，正在查找其他音源"))
                 await resolveAndLoad(track, generation: generation, resumeAt: position)
+            } else {
+                // No previous address to roll back to: at least put the
+                // displayed source/quality back, so the badge and the
+                // source checkmark do not claim the new source is
+                // playing when its load just failed.
+                servedQuality = previousQuality
+                servedQishuiQualityOption = previousQishuiQualityOption
+                reportingBitrate = previousBitrate
+                duration = previousDuration
+                isTrial = previousTrial
+                externalSource = previousExternal
+                externalQualityTitle = previousExternalTitle
+                externalBitrate = previousExternalBitrate
+                currentExternalSourceID = previousSourceID
+                streamOrigin = previousStreamOrigin
+                localAudioPlaybackKind = previousLocalKind
+                ToastCenter.shared.show("音质切换失败，请重试播放")
             }
         } catch is CancellationError { return }
         catch {
@@ -2706,11 +2733,17 @@ final class PlayerService: ObservableObject {
     /// timing differs would land off by that difference, which the
     /// short fade only softens.
     ///
-    /// `fallback` is returned only for conditions decided before the
+    /// `fallback` is returned for conditions decided before the
     /// standby deck is touched (AutoMix hand-over running, too little
-    /// song left, trial, a load still in flight, …) and sends the
-    /// caller down the old `loadResolvedURL` path. Once preparation
-    /// starts, failure is `failedKeepCurrent`.
+    /// song left, trial, a load still in flight, …) and when the
+    /// standby preparation itself produces nothing: the old deck is
+    /// still playing untouched at that point, so the caller cold-opens
+    /// the new source the old way (and rolls back to the old source if
+    /// that fails too) instead of reporting a failed switch for a
+    /// source that was never actually tried on the active deck. Once
+    /// a replacement is prepared, an alignment / buffer-proof / commit
+    /// failure is `failedKeepCurrent`: the standby deck proved it
+    /// cannot carry the song, so the current source keeps playing.
     private func installResolvedAssetSeamless(
         _ track: Track,
         url: URL,
@@ -2846,7 +2879,30 @@ final class PlayerService: ObservableObject {
               duration - (liveBeforePrepare + lead) >= 0.5 else {
             return abort(.fallback)
         }
-        prepared = await engine.prepareReplacement(
+        // Log-ready description of what the standby deck is being asked
+        // to open, for the failure line below. Host and extension only:
+        // never the full address, whose query/fragment can carry a
+        // signed token or a decryption key.
+        let prepareContext: String = {
+            let ext = playURL.pathExtension.isEmpty
+                ? "none" : playURL.pathExtension.lowercased()
+            let encrypted = ContentDecryption.scheme(of: playURL)?.rawValue ?? "none"
+            let location: String
+            if playURL.isFileURL {
+                let size = (try? FileManager.default
+                    .attributesOfItem(atPath: playURL.path)[.size] as? NSNumber)?
+                    .int64Value
+                location = "file size=\(size.map { String($0) } ?? "missing")"
+            } else {
+                location = "remote host=\(playURL.host ?? "?")"
+            }
+            return "\(location) ext=\(ext) encrypted=\(encrypted) "
+                + "source=\(state.externalSourceID?.rawValue ?? "official") "
+                + "writer=\(writer != nil) startAt=\(Int(liveBeforePrepare + lead)) "
+                + "lead=\(lead) playing=\(playingMode)"
+        }()
+        let prepareStartedAt = Date()
+        switch await engine.prepareReplacement(
             PlaybackSource(
                 url: playURL,
                 format: playURL.pathExtension.isEmpty
@@ -2862,15 +2918,25 @@ final class PlayerService: ObservableObject {
                     writer.readCached(from: offset, maxLength: maxLength)
                 }
             },
-            sampleSink: sampleSink)
-        guard let prepared else {
+            sampleSink: sampleSink) {
+        case .prepared(let replacement):
+            prepared = replacement
+        case .failed(let reason):
             if !isCurrent() { return abort(.superseded) }
-            // The old deck died while the new one was loading: there is
-            // no current source left to keep, so cold-open the new one
-            // the old way. A mere preload failure keeps the old source.
-            if engine.error != nil { return abort(.fallback) }
-            return fail("prepareReplacement nil")
+            // The standby preparation produced nothing and the old
+            // deck is untouched (or died meanwhile): cold-open the new
+            // source the old way rather than declaring the switch
+            // failed. The caller's fallback path owns the state sync
+            // and toast for whichever way that lands — success shows
+            // the new source/quality, failure rolls back to the old
+            // one — so no failure toast is shown here.
+            RunLog.warning(.playback, "切音质无缝预载失败，转冷切换 track=\(track.id) "
+                + "servedQuality=\(state.servedQuality ?? "nil") "
+                + "elapsed=\(String(format: "%.1f", Date().timeIntervalSince(prepareStartedAt)))s "
+                + "\(prepareContext) reason=\(reason)")
+            return abort(.fallback)
         }
+        guard let prepared else { return abort(.superseded) }
         guard isCurrent() else { return abort(.superseded) }
         if engine.error != nil { return abort(.fallback) }
 

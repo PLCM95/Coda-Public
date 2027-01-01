@@ -20,6 +20,13 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private(set) var itemIdentifier: Int?
     private(set) var itemID: UUID?
     private(set) var error: Error?
+    /// Whether the latest load's format probe found a format; nil when
+    /// it never ran (rejected container, cleared before probing). A
+    /// failed probe alone never fails a load — the player falls back
+    /// to its default stereo format — so this only distinguishes
+    /// "probe failed and the stream also failed" from a stream that
+    /// failed with its format known, in replacement diagnostics.
+    private(set) var lastFormatProbeSucceeded: Bool?
     private(set) var channelCount: AVAudioChannelCount = 2
     private var player: AudioPlayer?
     private var loadContinuation: CheckedContinuation<Bool, Never>?
@@ -123,6 +130,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         isSeeking = startAt > 0
         transition(to: .loading)
         let format = await AudioPlaybackFormat.load(from: source, identifier: identifier)
+        if itemID == id { lastFormatProbeSucceeded = format != nil }
         // The start deadline may have passed while the format was read.
         guard itemID == id, error == nil, !Task.isCancelled else { return false }
         let player = AudioPlayer(
@@ -278,6 +286,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         wantsPlayback = false
         playbackRate = 1
         error = nil
+        lastFormatProbeSucceeded = nil
         startingID = nil
         resetAutoMixEqualizer()
         resetAutoMixEcho()

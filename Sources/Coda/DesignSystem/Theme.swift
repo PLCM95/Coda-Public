@@ -225,6 +225,21 @@ enum AppAnimation {
         #endif
     }
 
+    /// beta3 presentation clock (timingCurve 0.16,1,0.3,1 / 0.52s),
+    /// layered over its CoverZoomMotion spring when opening the player.
+    static let presentation = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.52)
+    /// beta3 CoverZoomMotion springs. The system zoom transition still
+    /// drives the actual presentation (see IOSMainWindow); these are the
+    /// parameter-equivalent clocks for the surrounding SwiftUI motion
+    /// until a custom UIKit transition can inherit gesture velocity.
+    enum CoverZoom {
+        static let open = Animation.spring(response: 0.50, dampingFraction: 0.94)
+        static let close = Animation.spring(response: 0.42, dampingFraction: 1.0)
+        static let springBack = Animation.spring(response: 0.38, dampingFraction: 0.86)
+        /// Revert switch for the beta3-aligned player presentation clock.
+        static let alignedEnabled = true
+    }
+
     static let staggerDelay = 0.04
     static let maxStaggerDelay = 0.4
 

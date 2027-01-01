@@ -35,33 +35,31 @@ struct NowPlayingQualityControl: View {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
     }
 
+    /// The one tier every quality surface reads: the stream actually
+    /// playing (`servedQuality`), falling back to the badge's last resolved
+    /// tier only while no served tier is known. Capsule, popover check and
+    /// the white selected badge all derive from this, so they cannot point
+    /// at different tiers when one of the player's fields lags the switch.
+    private var displayedQuality: AudioQuality? {
+        if let currentQuality { return currentQuality }
+        if case .quality(let level)? = player.audioQualityBadgeState {
+            return AudioQuality(rawValue: level)
+        }
+        return nil
+    }
+
     private var title: String {
         // KuGou can resolve a playable stream without reporting its encoding.
         // Keep the menu available without presenting the preference as fact.
-        if player.audioQualityBadgeState == nil, player.currentTrack != nil {
-            return String(localized: "音质")
-        }
-        switch player.audioQualityBadgeState {
-        case .quality(let level):
-            return AudioQuality(rawValue: level).map(qualityTitle) ?? String(localized: "音质")
-        case .externalSource:
-            return currentQuality.map(qualityTitle) ?? String(localized: "音质")
-        case nil:
-            return ""
-        }
+        if let displayedQuality { return qualityTitle(displayedQuality) }
+        return player.currentTrack != nil ? String(localized: "音质") : ""
     }
 
     private func qualityTitle(_ quality: AudioQuality) -> String {
         AudioQualityOption(quality: quality, title: "").badgeText
     }
 
-    private var badgeQuality: AudioQuality? {
-        switch player.audioQualityBadgeState {
-        case .quality(let level): return AudioQuality(rawValue: level)
-        case .externalSource: return currentQuality
-        case nil: return nil
-        }
-    }
+    private var badgeQuality: AudioQuality? { displayedQuality }
 
     /// The track plays from another source, so the platform's tiers do not apply.
     private var playsExternalSource: Bool { player.externalSource != nil }
@@ -148,7 +146,17 @@ struct NowPlayingQualityControl: View {
         if !missingCached.isEmpty {
             base = AudioQualityOption.unified(base + missingCached)
         }
-        return base
+        // The playing tier always has a row to carry the check, even when
+        // the source's list (or a stale cache list) does not name it.
+        if let displayedQuality,
+           !base.contains(where: { AudioQualityOption.sameBadge($0.quality, displayedQuality) }) {
+            base.append(AudioQualityOption(
+                quality: displayedQuality,
+                title: AudioQualityOption.unifiedTitle(quality: displayedQuality)))
+        }
+        // One row per badge: higher/exhigh both read 高品质 and must not
+        // show as two rows distinguished only by size.
+        return AudioQualityOption.mergedForPopover(base)
     }
 
     var body: some View {
@@ -173,7 +181,8 @@ struct NowPlayingQualityControl: View {
 
     private var isCurrentTrackDownloaded: Bool {
         if player.localAudioPlaybackKind == .downloaded { return true }
-        if let currentQuality, downloadedQualities.contains(currentQuality) { return true }
+        if let displayedQuality,
+           downloadedQualities.contains(where: { AudioQualityOption.sameBadge($0, displayedQuality) }) { return true }
         if let trackID = player.currentTrack?.id, downloads.isDownloaded(trackID: trackID) { return true }
         return false
     }
@@ -257,11 +266,18 @@ struct NowPlayingQualityControl: View {
         }
     }
 
+    /// Checked only for the tier actually playing, by badge so a merged
+    /// 高品质 row stays checked whether `higher` or `exhigh` is serving.
+    /// The playback preference is not a selection: with no known served
+    /// tier nothing is checked, matching the capsule's plain 音质.
     private func isOptionSelected(_ option: AudioQualityOption) -> Bool {
-        if let currentQuality {
-            return currentQuality == option.quality
-        }
-        return settings.preferredPlaybackQuality == option.quality
+        guard let displayedQuality else { return false }
+        return AudioQualityOption.sameBadge(displayedQuality, option.quality)
+    }
+
+    /// A local copy of any tier sharing this row's badge counts for the row.
+    private func hasLocalCopy(_ qualities: Set<AudioQuality>, for option: AudioQualityOption) -> Bool {
+        qualities.contains { AudioQualityOption.sameBadge($0, option.quality) }
     }
 
     private var currentSourceHeader: (icon: String?, text: String)? {
@@ -309,15 +325,16 @@ struct NowPlayingQualityControl: View {
             }
             ForEach(options) { option in
                 let selected = isOptionSelected(option)
-                let isDownloaded = downloadedQualities.contains(option.quality)
-                let isLocallyAvailable = cachedQualities.contains(option.quality) || isDownloaded
+                let isDownloaded = hasLocalCopy(downloadedQualities, for: option)
+                let isLocallyAvailable = hasLocalCopy(cachedQualities, for: option) || isDownloaded
                 let qualityCap: AudioQuality? = {
                     guard let trackID = player.currentTrack?.id,
                           activeCustomSourceID == nil,
                           player.currentExternalSourceID != .custom else { return nil }
                     return player.officialQualityCap(for: trackID, sourceID: activeExternalPlatformSourceID)
                 }()
-                let isUnpermitted = !isLocallyAvailable && qualityCap.map {
+                // The playing tier is never locked, whatever a stale cap says.
+                let isUnpermitted = !selected && !isLocallyAvailable && qualityCap.map {
                     DownloadSourceSearch.rank(option.quality) > DownloadSourceSearch.rank($0)
                 } == true
                 Button {
@@ -325,29 +342,45 @@ struct NowPlayingQualityControl: View {
                     if isLocallyAvailable {
                         Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false, persistPreference: false) }
                     } else if let sourceID = activeCustomSourceID,
-                              let pin = sourceProbe.optionsAndPins(for: sourceID).pins[option.quality] {
+                              // A merged 高品质 row may stand for the sibling
+                              // tier the source actually pinned.
+                              let pins = sourceProbe.optionsAndPins(for: sourceID).pins,
+                              let pin = pins[option.quality]
+                                ?? pins.first(where: { AudioQualityOption.sameBadge($0.key, option.quality) })?.value {
                         Task { await player.switchSource(to: .custom(pin)) }
                     } else {
                         Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false, persistPreference: false) }
                     }
                 } label: {
                     HStack(spacing: 0) {
+                        // White fill means selected — the same state as the
+                        // checkmark and the capsule. A local copy is only
+                        // the small dot on the badge's corner, so a cached
+                        // tier never reads as the playing one.
                         Text(option.badgeText)
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(isLocallyAvailable ? Color.black.opacity(0.85) : Color.white.opacity(0.9))
+                            .foregroundStyle(selected ? Color.black.opacity(0.85) : Color.white.opacity(0.9))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .frame(minWidth: 64)
                             .background {
-                                if isLocallyAvailable {
+                                if selected {
                                     Capsule()
                                         .fill(Color.white)
                                 }
                             }
                             .overlay {
-                                if !isLocallyAvailable {
+                                if !selected {
                                     Capsule()
                                         .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
+                                }
+                            }
+                            .overlay(alignment: .topTrailing) {
+                                if isLocallyAvailable {
+                                    Circle()
+                                        .fill(selected ? Color.black.opacity(0.85) : Color.white)
+                                        .frame(width: 5, height: 5)
+                                        .offset(x: 1, y: -1)
                                 }
                             }
                         Spacer(minLength: 10)
@@ -364,16 +397,23 @@ struct NowPlayingQualityControl: View {
                                 Image(systemName: "lock.fill")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(Color.white.opacity(0.45))
+                            } else if selected {
+                                // The check always marks the playing tier,
+                                // even when that tier is also downloaded
+                                // (the badge dot carries the local copy).
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(Color.white)
                             } else if isDownloaded {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.system(size: 14.5, weight: .semibold))
                                     .foregroundStyle(Color.white)
-                                    .opacity(selected ? 1 : 0.55)
+                                    .opacity(0.55)
                             } else {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(Color.white)
-                                    .opacity(selected ? 1 : 0)
+                                    .opacity(0)
                             }
                         }
                         .frame(width: 18)
@@ -386,6 +426,13 @@ struct NowPlayingQualityControl: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isUnpermitted)
+                .accessibilityLabel(option.badgeText)
+                .accessibilityValue(
+                    [selected ? String(localized: "当前音质") : nil,
+                     isDownloaded ? String(localized: "已下载")
+                        : isLocallyAvailable ? String(localized: "已缓存") : nil]
+                        .compactMap { $0 }.joined(separator: "，"))
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
             if isLoadingQualities {
                 HStack(spacing: 8) {

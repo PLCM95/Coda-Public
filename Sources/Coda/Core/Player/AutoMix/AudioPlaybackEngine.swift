@@ -185,7 +185,7 @@ final class AudioPlaybackEngine {
                             httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
                             cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
                             sampleSink: ((AVAudioPCMBuffer) -> Void)?)
-        async -> AutoMixDeckTransitionController.PreparedReplacement? {
+        async -> AutoMixDeckTransitionController.ReplacementPreparation {
         await controller.prepareReplacement(
             source, identifier: identifier, startAt: startAt,
             httpDataSink: httpDataSink,

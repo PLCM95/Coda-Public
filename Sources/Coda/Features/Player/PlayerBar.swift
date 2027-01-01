@@ -356,7 +356,11 @@ struct AdaptiveCapsulePlayerBar: View {
     private func showNowPlaying() {
         guard player.hasCurrentTrack else { return }
         #if os(iOS)
-        player.showNowPlaying = true
+        if AppAnimation.CoverZoom.alignedEnabled {
+            withAnimation(AppAnimation.presentation) { player.showNowPlaying = true }
+        } else {
+            player.showNowPlaying = true
+        }
         #else
         withAnimation(AppAnimation.smooth) { player.showNowPlaying = true }
         #endif
@@ -557,7 +561,11 @@ private struct DockedPlayerBar: View {
         Button {
             guard player.hasCurrentTrack else { return }
             #if os(iOS)
-            player.showNowPlaying = true
+            if AppAnimation.CoverZoom.alignedEnabled {
+                withAnimation(AppAnimation.presentation) { player.showNowPlaying = true }
+            } else {
+                player.showNowPlaying = true
+            }
             #else
             withAnimation(AppAnimation.smooth) { player.showNowPlaying = true }
             #endif

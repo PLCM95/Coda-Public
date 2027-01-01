@@ -77,4 +77,23 @@ struct UnifiedAudioQualityTests {
         let master = AudioQualityOption(quality: .jymaster, title: "母带")
         #expect(AudioQualityOption.unified([master, higher, lower, higher]) == [lower, higher, master])
     }
+
+    /// The popover badges higher/exhigh both as 高品质, so they share one
+    /// row there (the best playable tier, with its own size) while other
+    /// surfaces keep both tiers.
+    @Test func popoverMergesTiersSharingABadge() {
+        let higher = AudioQualityOption(quality: .higher, title: "较高 · 约885 kbps")
+        let exhigh = AudioQualityOption(quality: .exhigh, title: "极高 · 320 kbps")
+        let lossless = AudioQualityOption(quality: .lossless, title: "无损 · 约885 kbps")
+        let rows = AudioQualityOption.mergedForPopover([lossless, higher, exhigh])
+        #expect(rows == [exhigh, lossless])
+        #expect(Set(rows.map(\.badgeText)).count == rows.count)
+        // A restricted best tier yields the row to its playable sibling.
+        let restricted = exhigh.restricted("无权限")
+        #expect(AudioQualityOption.mergedForPopover([higher, restricted]) == [higher])
+        // Selection compares by badge, so either serving tier checks the row.
+        #expect(AudioQualityOption.sameBadge(.higher, .exhigh))
+        #expect(!AudioQualityOption.sameBadge(.exhigh, .lossless))
+        #expect(!AudioQualityOption.sameBadge(.hires, .jymaster))
+    }
 }
