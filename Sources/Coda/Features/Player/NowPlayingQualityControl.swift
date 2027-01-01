@@ -356,9 +356,8 @@ struct NowPlayingQualityControl: View {
                 } label: {
                     HStack(spacing: 0) {
                         // White fill means selected — the same state as the
-                        // checkmark and the capsule. A local copy is only
-                        // the small dot on the badge's corner, so a cached
-                        // tier never reads as the playing one.
+                        // checkmark and the capsule, so a cached tier never
+                        // reads as the playing one.
                         Text(option.badgeText)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(selected ? Color.black.opacity(0.85) : Color.white.opacity(0.9))
@@ -377,14 +376,6 @@ struct NowPlayingQualityControl: View {
                                         .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
                                 }
                             }
-                            .overlay(alignment: .topTrailing) {
-                                if isLocallyAvailable {
-                                    Circle()
-                                        .fill(selected ? Color.black.opacity(0.85) : Color.white)
-                                        .frame(width: 5, height: 5)
-                                        .offset(x: 1, y: -1)
-                                }
-                            }
                         Spacer(minLength: 10)
                         if let sizeText = option.fileSizeText(duration: player.duration) {
                             Text(sizeText)
@@ -401,8 +392,7 @@ struct NowPlayingQualityControl: View {
                                     .foregroundStyle(Color.white.opacity(0.45))
                             } else if selected {
                                 // The check always marks the playing tier,
-                                // even when that tier is also downloaded
-                                // (the badge dot carries the local copy).
+                                // even when that tier is also downloaded.
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(Color.white)

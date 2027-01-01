@@ -432,11 +432,7 @@ struct IOSMiniPlayerBar: View {
         // The bar stays visible while idle; there is no player page to open yet.
         guard player.hasCurrentTrack else { return }
         #if os(iOS)
-        if AppAnimation.CoverZoom.alignedEnabled {
-            withAnimation(AppAnimation.presentation) { player.showNowPlaying = true }
-        } else {
-            player.showNowPlaying = true
-        }
+        player.showNowPlaying = true
         #else
         withAnimation(AppAnimation.smooth) { player.showNowPlaying = true }
         #endif
