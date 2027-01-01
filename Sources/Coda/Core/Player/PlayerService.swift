@@ -3785,6 +3785,8 @@ final class PlayerService: ObservableObject {
             externalQualityTitle: external?.title,
             externalBitrate: external?.bitrate)
         if !remote.isFileURL, settings.enableAudioCache, !ContentDecryption.isEncrypted(remote) {
+            let generation = resolveGeneration
+            let installationID = engineInstallationID
             incoming.streamCache = await StreamingAudioCacheWriter.make(
                 url: remote, track: track,
                 requestedQuality: settings.alwaysHighestAudioQuality ? (served ?? wanted) : wanted,

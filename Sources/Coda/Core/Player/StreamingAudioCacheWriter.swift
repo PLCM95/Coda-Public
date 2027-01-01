@@ -211,7 +211,7 @@ final class StreamingAudioCacheWriter {
                     // chunks already filled stay in the cache file.
                     guard PlayerService.shared.isPlaying,
                           !PlayerService.shared.isBuffering else { return }
-                    if self?.cancelled == true || self?.retainedLeaseID != nil { return }
+                    if self.cancelled || self.retainedLeaseID != nil { return }
                     let segmented = Self.segmentedFillEnabled
                         && snapshot.totalLength > Self.segmentedFillMinimumTotalLength
                     let chunkSize = segmented ? Self.segmentedChunkSize : Self.sequentialChunkSize

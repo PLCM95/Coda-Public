@@ -343,6 +343,11 @@ struct AppleMusicLyricsColumn: View {
 
     var body: some View {
         GeometryReader { viewport in
+            content(viewport: viewport)
+        }
+    }
+
+    private func content(viewport: GeometryProxy) -> some View {
             let fontSize = primaryFontSize(width: viewport.size.width)
             // Precomputed rows (line + interlude window above it + focus
             // time), rebuilt only when the lyrics change; the body just
@@ -365,7 +370,7 @@ struct AppleMusicLyricsColumn: View {
                     .map { LyricInterlude.lineEnd(lyrics.lines[$0]) }
                     .max() ?? 0
             } ?? 0
-            ScrollViewReader { proxy in
+            return ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 25 * fontSize / 36) {
                         Color.clear.frame(height: anchorY(height: viewport.size.height) + overscan)
@@ -671,7 +676,6 @@ struct AppleMusicLyricsColumn: View {
                     }
                 }
             }
-        }
     }
 
     private func lyricsViewportMask(height: CGFloat) -> some View {

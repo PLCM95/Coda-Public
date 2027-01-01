@@ -509,7 +509,7 @@ enum PlaybackSourceResolver {
     /// costs one small header already cached for a later play, and a
     /// winner no longer waits for the header after the race. Failure
     /// is silent; prepare-for-playback retries on the winning path.
-    private static func prewarmQishuiHeaderIfNeeded(_ url: URL) {
+    private nonisolated static func prewarmQishuiHeaderIfNeeded(_ url: URL) {
         guard ContentDecryption.scheme(of: url) == .qishui else { return }
         Task.detached(priority: .utility) {
             _ = await EncryptedAudio.resolveQishuiStream(for: url)
