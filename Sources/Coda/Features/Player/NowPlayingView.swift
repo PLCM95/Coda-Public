@@ -788,7 +788,8 @@ struct NowPlayingView: View {
             }
         }
         .onChange(of: showsFullControls) { showsFull in
-            drivePortraitControlsPresentation(showsFullControls: showsFull)
+            drivePortraitControlsPresentation(showsFullControls: showsFull,
+                                              returningToArtwork: portraitShowsArtwork)
         }
         .onChange(of: lyricsVisible) { visible in
             drivePortraitPanelOpacity(visible: visible)
@@ -882,7 +883,8 @@ struct NowPlayingView: View {
     /// panel fades in after its 0.14s delay — a crossfade around the
     /// resident utility bar, never controls stacked on a list and
     /// never a hole. State-driven, so rapid reversals retarget.
-    private func drivePortraitControlsPresentation(showsFullControls: Bool) {
+    private func drivePortraitControlsPresentation(showsFullControls: Bool,
+                                                   returningToArtwork: Bool = false) {
         portraitControlsPresentationGeneration += 1
         let generation = portraitControlsPresentationGeneration
         portraitControlsPresentationTarget = showsFullControls
@@ -908,12 +910,18 @@ struct NowPlayingView: View {
                     portraitUpperControlsOffsetY = 16
                 }
             }
-            withAnimation(.easeOut(duration: 0.14).delay(0.06)) {
+            // Returning from a panel to the artwork, the outgoing list
+            // now exits on the slower easeInOut 0.2 clock; hold the
+            // controls (lyric line, scrubber, transport) back 0.14s so
+            // they fade in over a mostly-gone panel instead of stacking
+            // on it. Panel -> lyrics page and first entry keep 0.06s.
+            let entryDelay = returningToArtwork ? 0.14 : 0.06
+            withAnimation(.easeOut(duration: 0.14).delay(entryDelay)) {
                 portraitUpperControlsOpacity = 1
                 portraitUpperControlsOffsetY = 0
             }
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(180))
+                try? await Task.sleep(for: .milliseconds(returningToArtwork ? 260 : 180))
                 guard generation == portraitControlsPresentationGeneration,
                       iPadPanel == .lyrics, playlistTrack == nil else { return }
                 portraitUpperControlsInteractive = true
