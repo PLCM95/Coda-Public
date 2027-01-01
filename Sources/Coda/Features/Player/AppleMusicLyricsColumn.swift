@@ -48,9 +48,9 @@ extension EnvironmentValues {
 /// the three lyric renderers (this column, `LyricsPanel`, desktop lyrics).
 ///
 /// The stored lyrics are never touched: each renderer asks for a converted
-/// copy of the line it is about to draw, so the lyrics cache, the
-/// lock-screen line (`NowPlayingManager` reads `player.lyrics` directly)
-/// and the island keep the original text. Results are memoised by source
+/// copy of the line it is about to draw, so the lyrics cache keeps the
+/// original text. The lock-screen line converts through `text(_:enabled:)`
+/// with the same toggle; the island carries no lyrics. Results are memoised by source
 /// string — rows re-render on every line change and must not re-run the
 /// ICU transform each time — with the same lock-plus-cap shape as
 /// `AudioPlaybackFormat`'s cache.

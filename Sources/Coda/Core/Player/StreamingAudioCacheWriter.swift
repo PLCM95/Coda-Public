@@ -243,16 +243,16 @@ final class StreamingAudioCacheWriter {
                     case .parked:
                         return
                     case .latchUnsupported:
-                        self?.rangeRequestsUnsupported = true
+                        self.rangeRequestsUnsupported = true
                         return
                     case .filled(let range, let data, let validator):
                         guard Self.accept(range: range, data: data, validator: validator,
                                           provenValidator: &provenValidator,
                                           snapshot: snapshot, file: file) else {
-                            self?.rangeRequestsUnsupported = true
+                            self.rangeRequestsUnsupported = true
                             return
                         }
-                        self?.fillRetryCount = 0
+                        self.fillRetryCount = 0
                     }
                     let remaining = chunks
                     if remaining.isEmpty { continue }
@@ -268,20 +268,20 @@ final class StreamingAudioCacheWriter {
                         provenValidator: provenValidator, file: file,
                         allowConcurrency: allowConcurrency) {
                     case .completed(let madeProgress):
-                        if madeProgress { self?.fillRetryCount = 0 }
+                        if madeProgress { self.fillRetryCount = 0 }
                         // A chunk may have been served short; re-snapshot
                         // and plan whatever is still missing. Every round
                         // fills at least the probe, so this terminates.
                         continue
                     case .latchUnsupported(let madeProgress):
-                        if madeProgress { self?.fillRetryCount = 0 }
-                        self?.rangeRequestsUnsupported = true
+                        if madeProgress { self.fillRetryCount = 0 }
+                        self.rangeRequestsUnsupported = true
                         return
                     case .gateClosed(let madeProgress):
-                        if madeProgress { self?.fillRetryCount = 0 }
+                        if madeProgress { self.fillRetryCount = 0 }
                         return
                     case .parked(let madeProgress):
-                        if madeProgress { self?.fillRetryCount = 0 }
+                        if madeProgress { self.fillRetryCount = 0 }
                         return
                     }
                 }

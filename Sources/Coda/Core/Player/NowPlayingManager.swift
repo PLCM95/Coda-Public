@@ -158,14 +158,16 @@ final class NowPlayingManager {
         // cursor: @Published notifies in willSet, so a re-read inside
         // the callback still sees the previous line and the flip is
         // lost until the next one.
-        Publishers.CombineLatest3(
+        Publishers.CombineLatest4(
             player.surfaceLyricsCursor.$activeIndex.removeDuplicates(),
             player.$lyrics,
-            SettingsManager.shared.$lockScreenLyrics
+            SettingsManager.shared.$lockScreenLyrics,
+            SettingsManager.shared.$lyricsToSimplified
         )
-        .sink { [weak self] activeIndex, lyrics, enabled in
+        .sink { [weak self] activeIndex, lyrics, enabled, simplified in
             MainActor.assumeIsolated {
-                self?.refreshLockScreenLyric(activeIndex: activeIndex, lyrics: lyrics, enabled: enabled)
+                self?.refreshLockScreenLyric(activeIndex: activeIndex, lyrics: lyrics,
+                                             enabled: enabled, simplified: simplified)
             }
         }
         .store(in: &playbackStateCancellables)
@@ -207,7 +209,8 @@ final class NowPlayingManager {
         appliedLyricTrackID = nil
         refreshLockScreenLyric(activeIndex: player?.surfaceLyricsCursor.activeIndex,
                                lyrics: player?.lyrics,
-                               enabled: SettingsManager.shared.lockScreenLyrics)
+                               enabled: SettingsManager.shared.lockScreenLyrics,
+                               simplified: SettingsManager.shared.lyricsToSimplified)
         #endif
 
         artworkTask?.cancel()
@@ -262,9 +265,9 @@ final class NowPlayingManager {
     /// the throttled elapsed updates. Line flips are driven by the
     /// cursor's own transition task and the engine sampler; each flip
     /// arrives here with its index, so no boundary timer is needed.
-    private func refreshLockScreenLyric(activeIndex: Int?, lyrics: ParsedLyrics?, enabled: Bool) {
+    private func refreshLockScreenLyric(activeIndex: Int?, lyrics: ParsedLyrics?, enabled: Bool, simplified: Bool) {
         guard let player, let track = player.currentTrack, !info.isEmpty else { return }
-        let line = enabled ? Self.lyricLineText(activeIndex: activeIndex, lyrics: lyrics) : nil
+        let line = enabled ? Self.lyricLineText(activeIndex: activeIndex, lyrics: lyrics, simplified: simplified) : nil
         if appliedLyricTrackID == track.id, appliedLyricLine == line { return }
         appliedLyricTrackID = track.id
         appliedLyricLine = line
@@ -289,12 +292,16 @@ final class NowPlayingManager {
     /// payload values. Mirrors `PlayerService.currentLyricLineText`:
     /// nil when there are no lyrics, the track is instrumental, the
     /// playhead is before the first line, or the line's text is blank.
-    private static func lyricLineText(activeIndex: Int?, lyrics: ParsedLyrics?) -> String? {
+    private static func lyricLineText(activeIndex: Int?, lyrics: ParsedLyrics?,
+                                      simplified: Bool) -> String? {
         guard let lyrics, !lyrics.isEmpty, !lyrics.isInstrumental,
               let index = activeIndex,
               lyrics.lines.indices.contains(index) else { return nil }
         let text = lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
+        guard !text.isEmpty else { return nil }
+        // Display-only conversion, same toggle and kana guard as the
+        // in-app renderers; stored lyrics keep the original text.
+        return LyricSimplifiedDisplay.text(text, enabled: simplified)
     }
     #endif
 

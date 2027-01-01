@@ -324,7 +324,9 @@ final class PlayerService: ObservableObject {
               let index = surfaceLyricsCursor.activeIndex,
               lyrics.lines.indices.contains(index) else { return nil }
         let text = lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
+        guard !text.isEmpty else { return nil }
+        return LyricSimplifiedDisplay.text(
+            text, enabled: SettingsManager.shared.lyricsToSimplified)
     }
 
     /// Lets the lyric clock, sampled many times a second, skip comparing the whole lyrics.

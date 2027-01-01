@@ -137,12 +137,14 @@ final class YadaFlowPusher {
         // Same payload discipline as the lock-screen lyric: values
         // come from the subscription, never re-read from the cursor
         // inside the callback (@Published notifies in willSet).
-        Publishers.CombineLatest(player.surfaceLyricsCursor.$activeIndex.removeDuplicates(),
-                                 player.$lyrics)
-            .sink { [weak self] activeIndex, lyrics in
+        Publishers.CombineLatest3(player.surfaceLyricsCursor.$activeIndex.removeDuplicates(),
+                                  player.$lyrics,
+                                  SettingsManager.shared.$lyricsToSimplified)
+            .sink { [weak self] activeIndex, lyrics, simplified in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    let line = Self.lyricLineText(activeIndex: activeIndex, lyrics: lyrics)
+                    let line = Self.lyricLineText(activeIndex: activeIndex, lyrics: lyrics,
+                                                  simplified: simplified)
                     guard line != self.currentLyricLine else { return }
                     self.currentLyricLine = line
                     self.sendState()
@@ -543,12 +545,14 @@ final class YadaFlowPusher {
         return "\(trackID)-\(data.count)-\(String(hash, radix: 16))"
     }
 
-    private static func lyricLineText(activeIndex: Int?, lyrics: ParsedLyrics?) -> String? {
+    private static func lyricLineText(activeIndex: Int?, lyrics: ParsedLyrics?,
+                                      simplified: Bool) -> String? {
         guard let lyrics, !lyrics.isEmpty, !lyrics.isInstrumental,
               let index = activeIndex,
               lyrics.lines.indices.contains(index) else { return nil }
         let text = lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
+        guard !text.isEmpty else { return nil }
+        return LyricSimplifiedDisplay.text(text, enabled: simplified)
     }
 }
 
