@@ -117,6 +117,43 @@ final class AutoMixTransitionStatus: ObservableObject {
 final class PlayerService: ObservableObject {
     static let shared = PlayerService()
 
+    /// Seamless same-song source switch: preload the replacement on the
+    /// standby deck and crossfade at an aligned position instead of
+    /// stopping the playing deck to cold-open the new source. Set to
+    /// false to send every switch back down the old `loadResolvedURL`
+    /// path; nothing else changes.
+    static let seamlessSwitchEnabled = true
+
+    /// Buffered seconds the incoming deck must prove ahead of the
+    /// commit position before a playing seamless switch may commit.
+    /// There is no `loadedTimeRanges` here: playback runs on the
+    /// custom streaming player, whose decoded ring buffer reports
+    /// through buffer-health events instead. The threshold matches
+    /// that player's low-water close level (2 s of ring, re-reported
+    /// every 0.25 s of rendering while below it, recovering at 4 s),
+    /// so "no low-water report while rendering muted" is exactly
+    /// "at least this much continuous audio buffered ahead". Item
+    /// readiness alone proves far less: a standby deck settles paused
+    /// after the post-seek grace frames (~1024 frames) with its
+    /// source suspended, however slow the network behind it is.
+    static let seamlessBufferThresholdSeconds: TimeInterval = 2
+    /// How long the incoming deck must render muted, in sync with
+    /// the still-playing old deck, without a low-water / waiting /
+    /// rebuffer signal before the buffer counts as proven. One
+    /// second spans several low-water re-report intervals, so a
+    /// ring below the threshold cannot stay silent through it, and
+    /// a ring that merely starts above the threshold but is draining
+    /// (arrival below realtime) crosses it and reports inside the
+    /// window. The old source plays throughout, so the proof is
+    /// inaudible; it only delays the switch confirmation.
+    static let seamlessBufferProofSeconds: TimeInterval = 1
+    /// Longest the proof may stretch while a low-water incoming deck
+    /// refills toward the recovery level (4 s) before the switch is
+    /// abandoned and the old source simply keeps playing. Bounded
+    /// also by the transaction deadline and the song's remaining
+    /// time, whichever comes first.
+    static let seamlessBufferProofMaxSeconds: TimeInterval = 6
+
     // MARK: - Observable state
 
     @Published private(set) var queue: [Track] = []
@@ -365,6 +402,11 @@ final class PlayerService: ObservableObject {
     private var lyricsResync: Task<Void, Never>?
     private var streamCache: StreamingAudioCacheWriter?
     private var audioCacheLease: UUID?
+    /// The seamless source switch in flight, if any. A seek, a track
+    /// change or an engine clear nils it; the switch transaction polls
+    /// it after every suspension and abandons its standby deck instead
+    /// of committing under the user's newer action.
+    private var pendingReplacementToken: UUID?
     private var engineInstallationID = UUID()
     private var resolveGeneration = 0
     private var lyricsLoad: (trackID: Int, generation: Int, requestID: UUID, task: Task<Void, Never>)?
@@ -400,6 +442,35 @@ final class PlayerService: ObservableObject {
         return MusicProvider.allCases.compactMap { reportersByProvider[$0] }
     }
     private let cloudHistoryReporter = CloudHistoryReporter()
+    /// Durable outbox wrapping platform playback reports: events persist
+    /// before hand-off and queue while offline instead of being dropped
+    /// by the plugin reporter's fire-and-forget send. See
+    /// `PlaybackReportOutbox`; its switch restores the direct path.
+    private lazy var reportOutbox: PlaybackReportOutbox = {
+        let outbox = PlaybackReportOutbox()
+        outbox.makeFreshReporters = { [weak self] in self?.freshPlatformReporters() ?? [] }
+        outbox.currentAccountID = { AccountStore.shared.profile?.userId }
+        outbox.activate()
+        return outbox
+    }()
+    /// The playback session currently being reported, if any. Repeated
+    /// start announcements for the same track (resume, seamless switch)
+    /// reuse it instead of reporting duplicate starts.
+    private struct ReportSession {
+        let id: UUID
+        let report: PlaybackReport
+        let accountID: Int?
+        let wasLive: Bool
+    }
+    private var reportSession: ReportSession?
+
+    /// Brand-new reporter instances for outbox replay, so replayed
+    /// begin/finish pairs never disturb the live reporters' state.
+    private func freshPlatformReporters() -> [any PlatformPlayReporter] {
+        MusicProvider.allCases.compactMap {
+            ($0.platform as? any PlatformPlaybackReporting)?.makePlayReporter()
+        }
+    }
     private let localHistory = LocalHistoryRecorder()
 
     // MARK: - Offline playback (downloads)
@@ -459,6 +530,44 @@ final class PlayerService: ObservableObject {
         case superseded
     }
 
+    /// How a seamless source-switch attempt ended. Only `fallback`
+    /// (decided before the standby deck is touched) continues into the
+    /// old cold-open path; a failure after preparation keeps the old
+    /// source playing rather than cold-opening anything.
+    private enum SeamlessSwitchOutcome {
+        case committed
+        case fallback
+        case failedKeepCurrent
+        case superseded
+    }
+
+    /// The UI/source state a switch applies only when its replacement
+    /// actually commits, so a failed preload never relabels the song
+    /// that is still playing from the old source.
+    private struct SeamlessSwitchState {
+        let servedQuality: String?
+        let qishuiQualityOption: AudioQualityOption?
+        let reportingBitrate: Int?
+        let externalSourceName: String?
+        let externalQualityTitle: String?
+        let externalBitrate: Int?
+        let externalSourceID: AudioSourceID?
+        let streamOrigin: AudioCacheOrigin
+        let pinnedSource: PinnedPlaybackSource?
+    }
+
+    /// Shared with the replacement cache writer's callbacks, which can
+    /// fire before the commit (the writer may finish caching while the
+    /// standby deck is still aligning): until `committed`, they must
+    /// not touch the playing deck's sink or cache-progress UI.
+    @MainActor
+    private final class SeamlessCommitFlag {
+        var committed = false
+        var writerCompletedBeforeCommit = false
+        var fadeCompleted = false
+        var fadeContinuation: CheckedContinuation<Void, Never>?
+    }
+
     private init() {
         sleepTimer.onDeadlineReached = { [weak self] in
             PlaybackDiagnostics.note("sleep timer pause")
@@ -515,7 +624,7 @@ final class PlayerService: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let position = self.engine.currentPlaybackTime ?? self.progress
-                for reporter in self.platformReporters { reporter.flush(position: position) }
+                self.flushPlaybackReporting(position: position)
             }
         }
         NotificationCenter.default.addObserver(
@@ -545,6 +654,12 @@ final class PlayerService: ObservableObject {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    // An uncommitted switch prepared in the foreground
+                    // must not commit unseen in the background; it is
+                    // abandoned and can be re-requested on return. A
+                    // committed fade is unaffected (token already spent
+                    // by the takeover turn).
+                    if label == "background" { self.pendingReplacementToken = nil }
                     ForegroundDiagnostics.trace("playerService \(label)") {
                         PlaybackDiagnostics.note("app \(label) playing=\(self.isPlaying) engine=\(self.engine.state) "
                             + "resolving=\(self.trackResolution != nil) at=\(Int(self.progress))")
@@ -590,7 +705,11 @@ final class PlayerService: ObservableObject {
     }
 
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
-    var isScrubbing = false
+    /// Starting a drag invalidates an uncommitted seamless switch: its
+    /// alignment target no longer matches where the user is heading.
+    var isScrubbing = false {
+        didSet { if isScrubbing { pendingReplacementToken = nil } }
+    }
 
     private static var appStateName: String {
         #if os(iOS)
@@ -670,6 +789,7 @@ final class PlayerService: ObservableObject {
                 engine.play()
             }
         case .began:
+            pendingReplacementToken = nil
             wasPlayingBeforeInterruption = isPlaying
             // A batch landing mid-interruption must not start playing.
             qishuiLoader.notePaused()
@@ -899,6 +1019,9 @@ final class PlayerService: ObservableObject {
     }
 
     func pause() {
+        // An uncommitted seamless switch does not survive a pause; the
+        // transaction sees the nil token and drops its standby deck.
+        pendingReplacementToken = nil
         if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
         fmLoadID = nil
         // Pausing abandons a scene start / waiting autoplay, but an
@@ -987,6 +1110,11 @@ final class PlayerService: ObservableObject {
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         RunLog.info(.playback, "跳转 \(currentTrack?.id ?? 0) \(Int(progress))s → \(Int(seconds))s")
         guard seconds.isFinite else { return }
+        // A seek invalidates a seamless switch still aligning its
+        // standby deck (its target position is meaningless now); the
+        // transaction notices the token and drops the standby deck.
+        // `cancelAutoMix` below clears that deck either way.
+        pendingReplacementToken = nil
         scheduleLyricsResync()
         // A seek cancels the skip/scene intent, never the in-flight batch;
         // the prefetch is re-checked below so seeking inside the last song
@@ -1380,6 +1508,58 @@ final class PlayerService: ObservableObject {
                 resolveGeneration &+= 1
                 generation = resolveGeneration
             }
+            // Seamless first: preload the replacement on the standby
+            // deck while this source keeps playing, then crossfade at
+            // an aligned position. Only a `fallback` verdict (decided
+            // before anything is touched) continues into the cold-open
+            // path below; a preload/alignment failure keeps the current
+            // source playing and says so, instead of stopping it to
+            // cold-open either source.
+            var seamlessPinned: PinnedPlaybackSource?
+            if case .custom(let pin)? = choice {
+                seamlessPinned = PinnedPlaybackSource(trackID: track.id, pin: pin)
+            } else {
+                seamlessPinned = external?.pin.map {
+                    PinnedPlaybackSource(trackID: track.id, pin: $0)
+                }
+            }
+            let seamlessState = SeamlessSwitchState(
+                servedQuality: served,
+                qishuiQualityOption: qishuiOption,
+                reportingBitrate: external?.bitrate.map { $0 / 1000 } ?? bitrate,
+                externalSourceName: external?.displayName,
+                externalQualityTitle: external?.title,
+                externalBitrate: external?.bitrate,
+                externalSourceID: external?.id,
+                streamOrigin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin),
+                pinnedSource: seamlessPinned)
+            switch await installResolvedAssetSeamless(
+                track, url: url, durationMS: durationMS,
+                generation: generation, scope: scope,
+                replacesLoading: replacesLoading, trial: trial,
+                state: seamlessState) {
+            case .committed:
+                guard generation == resolveGeneration,
+                      currentTrack?.id == track.id else { return }
+                if choice != nil {
+                    ToastCenter.shared.show(
+                        PlaybackSourceChoice.switchedMessage(
+                            external: external, served: actual))
+                }
+                if let actual, !alwaysHighest, actual != quality {
+                    ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
+                }
+                return
+            case .failedKeepCurrent:
+                guard generation == resolveGeneration,
+                      currentTrack?.id == track.id else { return }
+                ToastCenter.shared.show("音质切换失败，继续原音源")
+                return
+            case .superseded:
+                return
+            case .fallback:
+                break
+            }
             let position = livePlaybackTime
             let previousURL = engine.sourceURL
             let previousQuality = servedQuality
@@ -1487,6 +1667,7 @@ final class PlayerService: ObservableObject {
     }
 
     private func clearEngine() {
+        pendingReplacementToken = nil
         cancelAutoMix()
         currentTrackCacheProgress = nil
         localAudioPlaybackKind = nil
@@ -1986,6 +2167,7 @@ final class PlayerService: ObservableObject {
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
         PlaybackDiagnostics.note("play \(PlaybackDiagnostics.name(track)) platform=\(track.provider.rawValue) "
             + "auto=\(pendingAutoAdvance) resumeAt=\(Int(resumeAt)) local=\(localLease != nil)")
+        pendingReplacementToken = nil
         fmLoadID = nil
         // A track change drops any waiting/scene intent but never cancels
         // an in-flight batch; its retries continue across songs.
@@ -2111,6 +2293,11 @@ final class PlayerService: ObservableObject {
             if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
             guard generation == resolveGeneration else { return }
         }
+        // Playback-state commit point: a superseded resolution must not
+        // relabel the new track, toast, or start a load under it. (Cache
+        // resources the old task completed stay registered to their own
+        // track id in AudioCache; they are never adopted here.)
+        guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
         guard let url = resolution.url else {
             handleUnplayable(track)
             return
@@ -2211,11 +2398,14 @@ final class PlayerService: ObservableObject {
                     recordOfficialQualityCap(externalServed, for: track.id, sourceID: external.id)
                 }
             }
+            guard generation == resolveGeneration, !requiresActivePlayback || isPlaying else { return nil }
             guard let external = resolution.external else { return resolution }
             if pass == 1, prefersLocalCopy,
                await playBetterLocalCopy(track, than: external.quality?.rawValue, generation: generation, resumeAt: resumeAt) {
                 return nil
             }
+            guard generation == resolveGeneration, currentTrack?.id == track.id,
+                  !requiresActivePlayback || isPlaying else { return nil }
 
             currentExternalSourceID = external.id
             pinnedSource = external.pin.map { PinnedPlaybackSource(trackID: track.id, pin: $0) }
@@ -2437,11 +2627,15 @@ final class PlayerService: ObservableObject {
                 servedBitrate: externalSource == nil ? nil : externalBitrate,
                 origin: streamOrigin,
                 onProgress: { [weak self] progress in
-                    guard let self, self.currentTrack?.id == track.id else { return }
+                    guard let self, generation == self.resolveGeneration,
+                          installationID == self.engineInstallationID,
+                          self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = progress
                 },
                 onCompleted: { [weak self] in
-                    guard let self, self.currentTrack?.id == track.id else { return }
+                    guard let self, generation == self.resolveGeneration,
+                          installationID == self.engineInstallationID,
+                          self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = nil
                     self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
@@ -2495,6 +2689,558 @@ final class PlayerService: ObservableObject {
             zzTrace("install loaded t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
         }
         return loaded ? .loaded : .failed
+    }
+
+    /// The seamless half of a same-song source switch: preload the
+    /// replacement on the standby deck at a position ahead of the live
+    /// deck, wait for the live deck to reach it, prove the incoming
+    /// deck's real buffered audio by rendering it muted in sync
+    /// (playing switches only; see `seamlessBufferThresholdSeconds`),
+    /// then crossfade (60 ms) and take the new source over in the
+    /// same turn. The old deck is never stopped before the commit, so
+    /// every failure before it leaves the current source playing
+    /// untouched — no cold-open rollback. Both sources are the same
+    /// recording, so the alignment offset is zero; a source whose
+    /// timing differs would land off by that difference, which the
+    /// short fade only softens.
+    ///
+    /// `fallback` is returned only for conditions decided before the
+    /// standby deck is touched (AutoMix hand-over running, too little
+    /// song left, trial, a load still in flight, …) and sends the
+    /// caller down the old `loadResolvedURL` path. Once preparation
+    /// starts, failure is `failedKeepCurrent`.
+    private func installResolvedAssetSeamless(
+        _ track: Track,
+        url: URL,
+        durationMS: Int?,
+        generation: Int,
+        scope: String?,
+        replacesLoading: Bool,
+        trial: Bool,
+        state: SeamlessSwitchState
+    ) async -> SeamlessSwitchOutcome {
+        let playingMode = isPlaying
+        let lead: TimeInterval = playingMode
+            ? (url.isFileURL ? 0.3 : 2.5) : 0
+        guard Self.seamlessSwitchEnabled, !replacesLoading,
+              !trial, !isTrial, engine.hasCurrentItem, !isBuffering,
+              engine.error == nil,
+              pendingSeek == nil, !isScrubbing,
+              !autoMixStatus.isActive,
+              pendingReplacementToken == nil,
+              outgoingResources == nil,
+              playingMode ? engine.state == .playing
+                          : engine.state == .paused,
+              duration > 0,
+              let liveStart = engine.currentPlaybackTime,
+              liveStart.isFinite,
+              duration - liveStart >= lead + 2 else {
+            return .fallback
+        }
+        // Free the standby deck from any AutoMix preparation that has
+        // not begun its hand-over; a begun hand-over was excluded
+        // above, and anything still prepared after this is not ours to
+        // clear.
+        cancelAutoMixPreparation()
+        guard !engine.hasPreparedAutoMix else { return .fallback }
+        guard generation == resolveGeneration,
+              currentTrack?.id == track.id,
+              scope == offlineAccountScope else { return .superseded }
+
+        let token = UUID()
+        pendingReplacementToken = token
+        let flag = SeamlessCommitFlag()
+        var writer: StreamingAudioCacheWriter?
+        var prepared: AutoMixDeckTransitionController.PreparedReplacement?
+        // Owns the old deck's failure while the switch is in flight:
+        // the bound callbacks must not start their own reload under us.
+        // The poll below spots a dead old deck and falls back instead.
+        isReplacingQualityStream = true
+        defer {
+            isReplacingQualityStream = false
+            if pendingReplacementToken == token {
+                pendingReplacementToken = nil
+            }
+        }
+        func isCurrent() -> Bool {
+            pendingReplacementToken == token
+                && generation == resolveGeneration
+                && currentTrack?.id == track.id
+                && scope == offlineAccountScope
+                && isPlaying == playingMode
+                && !Task.isCancelled
+        }
+        func abort(_ outcome: SeamlessSwitchOutcome)
+            -> SeamlessSwitchOutcome {
+            if let prepared { engine.cancelReplacement(prepared) }
+            writer?.cancel()
+            return outcome
+        }
+        let deadline = ContinuousClock.now + .seconds(25)
+
+        // The replacement's cache writer and spectrum channel are built
+        // detached, like an AutoMix incoming source: nothing the
+        // playing deck reads or displays changes before the commit.
+        let remoteURL = url.isFileURL
+            ? nil : NeteaseCDNHost.preferred(for: url)
+        let playURL = remoteURL ?? url
+        if let remoteURL, SettingsManager.shared.enableAudioCache,
+           !ContentDecryption.isEncrypted(remoteURL) {
+            writer = await StreamingAudioCacheWriter.make(
+                url: remoteURL, track: track,
+                requestedQuality: SettingsManager.shared
+                    .alwaysHighestAudioQuality
+                    ? (state.servedQuality
+                        ?? SettingsManager.shared
+                            .preferredPlaybackQuality.rawValue)
+                    : SettingsManager.shared
+                        .preferredPlaybackQuality.rawValue,
+                servedQuality: state.servedQuality,
+                source: state.externalSourceName
+                    .map(AudioCacheSource.external) ?? .netease,
+                servedBitrate: state.externalSourceName == nil
+                    ? nil : state.externalBitrate,
+                origin: state.streamOrigin,
+                onProgress: { [weak self] progress in
+                    guard let self, flag.committed,
+                          self.currentTrack?.id == track.id else {
+                        return
+                    }
+                    self.currentTrackCacheProgress = progress
+                },
+                onCompleted: { [weak self] in
+                    guard let self else { return }
+                    guard flag.committed else {
+                        flag.writerCompletedBeforeCommit = true
+                        return
+                    }
+                    guard self.currentTrack?.id == track.id else {
+                        return
+                    }
+                    self.currentTrackCacheProgress = nil
+                    self.engine.httpDataSink = nil
+                    if self.localAudioPlaybackKind == nil {
+                        self.localAudioPlaybackKind = .cached
+                    }
+                })
+            guard isCurrent() else { return abort(.superseded) }
+            if engine.error != nil { return abort(.fallback) }
+        }
+        let spectrumChannel = AudioSpectrum.shared.makeDetachedChannel()
+        // Wrapped now, not at commit: a deck's tap captures its sink at
+        // load. Loudness measurement simply continues for this track —
+        // `beginTrack` is not called again — and the standby deck is
+        // paused until the fade, so it contributes no duplicate frames.
+        let sampleSink = LoudnessNormalizer.shared
+            .wrapping(spectrumChannel.sink)
+        let extendedBuffer = !playURL.isFileURL
+            && ["lossless", "hires", "jyeffect", "sky", "jymaster"]
+                .contains(state.servedQuality ?? "")
+        guard let liveBeforePrepare = engine.currentPlaybackTime,
+              duration - (liveBeforePrepare + lead) >= 0.5 else {
+            return abort(.fallback)
+        }
+        prepared = await engine.prepareReplacement(
+            PlaybackSource(
+                url: playURL,
+                format: playURL.pathExtension.isEmpty
+                    ? nil : playURL.pathExtension,
+                bufferDuration: extendedBuffer ? 16 : 8),
+            identifier: track.id,
+            startAt: liveBeforePrepare + lead,
+            httpDataSink: writer.map { writer in
+                { chunk in writer.receive(chunk) }
+            },
+            cachedChunkReader: writer.map { writer in
+                { offset, maxLength in
+                    writer.readCached(from: offset, maxLength: maxLength)
+                }
+            },
+            sampleSink: sampleSink)
+        guard let prepared else {
+            if !isCurrent() { return abort(.superseded) }
+            // The old deck died while the new one was loading: there is
+            // no current source left to keep, so cold-open the new one
+            // the old way. A mere preload failure keeps the old source.
+            if engine.error != nil { return abort(.fallback) }
+            return abort(.failedKeepCurrent)
+        }
+        guard isCurrent() else { return abort(.superseded) }
+        if engine.error != nil { return abort(.fallback) }
+
+        // Wait for the live deck to reach the position the standby deck
+        // actually settled at. Overshoot (a slow preload or seek) is
+        // re-aligned to a fresh target, twice at most; the old source
+        // plays throughout either way.
+        var realignments = 0
+        var seekSettleDeadline: ContinuousClock.Instant? =
+            ContinuousClock.now + .seconds(playURL.isFileURL ? 2 : 6)
+        alignment: while true {
+            guard isCurrent() else { return abort(.superseded) }
+            if engine.error != nil { return abort(.fallback) }
+            guard engine.replacementIsReady(prepared) else {
+                return abort(.failedKeepCurrent)
+            }
+            guard ContinuousClock.now < deadline else {
+                return abort(.failedKeepCurrent)
+            }
+            let live = engine.currentPlaybackTime ?? progress
+            guard duration - live >= 1 else {
+                return abort(.failedKeepCurrent)
+            }
+            if let standby = engine.standbyPlaybackTime(prepared) {
+                seekSettleDeadline = nil
+                if playingMode {
+                    if live >= standby - 0.01, live <= standby + 0.12 {
+                        break alignment
+                    }
+                    if live < standby - 0.01,
+                       standby - live <= max(lead + 1, 2) {
+                        try? await Task.sleep(for: .milliseconds(15))
+                        continue alignment
+                    }
+                } else if abs(standby - live) <= 0.5 {
+                    break alignment
+                }
+            } else {
+                // A re-alignment seek is still settling; give it a
+                // bounded wait, then spend another re-alignment on it.
+                if let seekSettleDeadline,
+                   ContinuousClock.now >= seekSettleDeadline {
+                    // Fall through to the re-alignment below.
+                } else {
+                    try? await Task.sleep(for: .milliseconds(15))
+                    continue alignment
+                }
+            }
+            guard realignments < 2 else {
+                return abort(.failedKeepCurrent)
+            }
+            realignments += 1
+            let target = playingMode ? live + lead : live
+            guard duration - target >= 0.5,
+                  engine.seekStandby(prepared, to: target) else {
+                return abort(.failedKeepCurrent)
+            }
+            seekSettleDeadline = ContinuousClock.now
+                + .seconds(playURL.isFileURL ? 2 : 6)
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+
+        // Buffer proof (playing switches): item readiness above does
+        // not prove buffered audio — the standby deck settled paused
+        // with its source suspended after as little as the post-seek
+        // grace frames. Render it muted in sync with the old deck,
+        // which keeps playing at full gain, and commit only once the
+        // incoming ring is proven at or above
+        // `seamlessBufferThresholdSeconds` ahead of the position:
+        // either a full proof window with no low-water / waiting /
+        // rebuffer signal, or a low-water start that refills to the
+        // recovery level and then sustains. Waiting, a rebuffer, or
+        // the proof deadline abandons the switch with the old source
+        // still playing; the usual invalidation (pause / seek /
+        // scrub / interruption / background nils the token, and
+        // `isCurrent` also pins the play state) abandons it the same
+        // way, and `abort` clears the muted proof deck. A paused
+        // switch skips the proof: rendering would move the paused
+        // position and break the paused state, and resuming into
+        // ordinary buffering is not an audible gap in playing audio.
+        if playingMode {
+            guard duration - (engine.currentPlaybackTime ?? progress)
+                    >= Self.seamlessBufferProofSeconds + 1 else {
+                return abort(.failedKeepCurrent)
+            }
+            guard engine.beginReplacementBufferProof(prepared) else {
+                return abort(isCurrent() ? .failedKeepCurrent : .superseded)
+            }
+            let proofStart = ContinuousClock.now
+            let proofDeadline = min(
+                deadline,
+                proofStart + .seconds(Self.seamlessBufferProofMaxSeconds))
+            var proofStartStandby = engine.standbyPlaybackTime(prepared)
+            var lastSignalSequence = 0
+            var sawLowWater = false
+            var recoveredAt: ContinuousClock.Instant?
+            var bufferProven = false
+            proof: while !bufferProven {
+                guard isCurrent() else { return abort(.superseded) }
+                if engine.error != nil { return abort(.fallback) }
+                // Not ready here means waiting for data (`.loading`)
+                // or failed: either way the incoming buffer cannot
+                // sustain playback, so the old source keeps playing.
+                guard engine.replacementIsReady(prepared),
+                      engine.replacementStandbyState(prepared) != .loading
+                else {
+                    PlaybackDiagnostics.note(
+                        "seamless switch \(track.id) buffer proof waiting")
+                    return abort(.failedKeepCurrent)
+                }
+                let now = ContinuousClock.now
+                guard now < proofDeadline else {
+                    PlaybackDiagnostics.note(
+                        "seamless switch \(track.id) buffer proof timeout")
+                    return abort(.failedKeepCurrent)
+                }
+                let live = engine.currentPlaybackTime ?? progress
+                guard duration - live >= 1 else {
+                    return abort(.failedKeepCurrent)
+                }
+                if let report = engine.replacementBufferSignal(prepared),
+                   report.sequence != lastSignalSequence {
+                    lastSignalSequence = report.sequence
+                    switch report.signal {
+                    case .rebufferBegan, .rebufferEnded:
+                        // It actually stalled while muted; the old
+                        // deck is still primary, so simply abandon.
+                        PlaybackDiagnostics.note(
+                            "seamless switch \(track.id) buffer proof rebuffer")
+                        return abort(.failedKeepCurrent)
+                    case let .lowWater(bufferedSeconds):
+                        if !sawLowWater {
+                            PlaybackDiagnostics.note(
+                                "seamless switch \(track.id) buffer proof "
+                                    + "low water buffered="
+                                    + "\(String(format: "%.2f", bufferedSeconds))s")
+                        }
+                        sawLowWater = true
+                        recoveredAt = nil
+                    case let .recovered(bufferedSeconds):
+                        if sawLowWater {
+                            recoveredAt = now
+                            PlaybackDiagnostics.note(
+                                "seamless switch \(track.id) buffer proof "
+                                    + "recovered buffered="
+                                    + "\(String(format: "%.2f", bufferedSeconds))s")
+                        }
+                    }
+                }
+                let standby = engine.standbyPlaybackTime(prepared)
+                if proofStartStandby == nil { proofStartStandby = standby }
+                let elapsed = proofStart.duration(to: now)
+                // Both decks advance at rate 1 from the aligned
+                // position; a standby that cannot keep up (resume
+                // latency, stalls the state poll has not surfaced)
+                // would land the fade audibly off the old deck.
+                if elapsed >= .milliseconds(300), let standby,
+                   abs(standby - live) > 0.3 {
+                    PlaybackDiagnostics.note(
+                        "seamless switch \(track.id) buffer proof drift")
+                    return abort(.failedKeepCurrent)
+                }
+                if !sawLowWater {
+                    if elapsed >= .seconds(Self.seamlessBufferProofSeconds),
+                       let start = proofStartStandby, let standby,
+                       standby - start
+                           >= Self.seamlessBufferProofSeconds - 0.2 {
+                        bufferProven = true
+                        break proof
+                    }
+                } else if let recoveredAt,
+                          now >= recoveredAt + .milliseconds(300),
+                          engine.replacementStandbyState(prepared)
+                              == .playing {
+                    bufferProven = true
+                    break proof
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            PlaybackDiagnostics.note(
+                "seamless switch \(track.id) buffer proof passed "
+                    + "lowWater=\(sawLowWater)")
+        }
+
+        // Final re-check in the commit turn itself: latest live
+        // position, standby still aligned with it, and enough song
+        // left. Item readiness and (playing) buffer readiness are
+        // judged separately: `replacementIsReady` is the item, the
+        // proof above plus a still-playing standby state is the
+        // buffer — a standby that fell behind or into waiting during
+        // alignment/proof is abandoned, old source kept.
+        let liveAtCommit = engine.currentPlaybackTime ?? progress
+        let standbyAtCommit = engine.standbyPlaybackTime(prepared)
+        guard isCurrent(), engine.replacementIsReady(prepared),
+              engine.error == nil,
+              duration - liveAtCommit >= 1,
+              let standbyAtCommit,
+              playingMode
+                ? (engine.replacementStandbyState(prepared) == .playing
+                    && liveAtCommit >= standbyAtCommit - 0.25
+                    && liveAtCommit <= standbyAtCommit + 0.25)
+                : abs(standbyAtCommit - liveAtCommit) <= 0.5 else {
+            return abort(isCurrent() ? .failedKeepCurrent : .superseded)
+        }
+        let committed = engine.commitReplacement(
+            prepared, crossfade: playingMode ? 0.06 : 0,
+            wantsPlayback: playingMode,
+            onCompleted: { [weak self] in
+                // Outgoing resources are released by the transaction
+                // after it decides commit vs rollback, not here: a
+                // fade failure rolls back onto them.
+                flag.fadeCompleted = true
+                flag.fadeContinuation?.resume()
+                flag.fadeContinuation = nil
+                _ = self
+            })
+        guard committed else { return abort(.failedKeepCurrent) }
+        flag.committed = true
+
+        // Takeover, same turn as the deck flip: the old leases/writer
+        // move to `outgoingResources` and are released when the fade
+        // completes (already fired, for a paused switch — released
+        // just below); the new writer takes their place. UI state
+        // changes only now, never during preparation.
+        // Snapshot of the old source's state, restored verbatim if the
+        // incoming deck fails inside the fade and we roll back.
+        let previous = (
+            audioURL: currentAudioURL, reportingBitrate: reportingBitrate,
+            isTrial: isTrial, externalSource: externalSource,
+            externalQualityTitle: externalQualityTitle,
+            externalBitrate: externalBitrate,
+            externalSourceID: currentExternalSourceID,
+            servedQuality: servedQuality,
+            qishuiOption: servedQishuiQualityOption,
+            streamOrigin: streamOrigin, pinnedSource: pinnedSource,
+            localKind: localAudioPlaybackKind, duration: duration)
+        releaseOutgoingResources()
+        outgoingResources = (audioCacheLease, offlinePlaybackLease,
+                             streamCache)
+        audioCacheLease = nil
+        offlinePlaybackLease = nil
+        streamCache = writer
+        writer = nil
+        localAudioPlaybackKind = flag.writerCompletedBeforeCommit
+            ? .cached : nil
+        currentTrackCacheProgress = nil
+        if flag.writerCompletedBeforeCommit {
+            engine.httpDataSink = nil
+        }
+        AudioSpectrum.shared.activate(spectrumChannel)
+        engineInstallationID = UUID()
+        bindEngineCallbacks(track: track, generation: generation,
+                            installationID: engineInstallationID,
+                            sourceID: state.externalSourceID,
+                            remoteURL: remoteURL,
+                            durationMS: durationMS)
+        currentAudioURL = playURL
+        reportingBitrate = state.reportingBitrate
+        isTrial = false
+        externalSource = state.externalSourceName
+        externalQualityTitle = state.externalQualityTitle
+        externalBitrate = state.externalBitrate
+        currentExternalSourceID = state.externalSourceID
+        servedQuality = state.servedQuality
+        servedQishuiQualityOption = state.qishuiQualityOption
+        if track.platformSong?.source == .qishui, playURL.isFileURL,
+           let option = AudioQualityOption.qishuiLocal(
+               url: playURL, level: servedQuality, duration: duration) {
+            servedQishuiQualityOption = option
+        }
+        streamOrigin = state.streamOrigin
+        pinnedSource = state.pinnedSource
+        if let durationMS, durationMS > 0 {
+            duration = TimeInterval(durationMS) / 1000
+            NowPlayingManager.shared.updateMetadata(
+                for: track, duration: duration)
+        }
+        isBuffering = engine.state == .loading
+        progress = livePlaybackTime
+        updateLyricsCursor(at: progress)
+        NowPlayingManager.shared.updateElapsed(
+            progress, rate: Double(engine.rate))
+        itemBecameReady(generation: generation)
+        PlaybackDiagnostics.note(
+            "seamless switch \(track.id) "
+                + "source=\(state.externalSourceID?.rawValue ?? "official") "
+                + "quality=\(state.servedQuality ?? "?") "
+                + "playing=\(playingMode) realign=\(realignments) "
+                + "at=\(Int(progress))")
+        scheduleLyricsResync()
+        persistState()
+        // Hold the switch until the fade lands, polling for an
+        // incoming-deck failure or waiting-for-data inside it: while
+        // the fade still runs the old deck is alive and can take
+        // playback back at full gain with its state restored. The
+        // incoming deck was proven rendering at commit, so entering
+        // `.loading` (the custom player's waiting/rebuffering state)
+        // inside the 60 ms fade means its buffer gave out under it;
+        // rolling back beats landing on a stalled source. A pause
+        // lands the deck in `.paused`, not `.loading`, and a
+        // seek/track change cutting the fade short still fires the
+        // completion (and makes the rollback call itself fail), so
+        // neither is mistaken for a stall. The deadline is a
+        // belt-and-braces bound.
+        let fadeDeadline = ContinuousClock.now + .seconds(2)
+        while !flag.fadeCompleted, ContinuousClock.now < fadeDeadline {
+            let fadeFailure = engine.error != nil
+                ? "error"
+                : (playingMode && engine.state == .loading
+                    ? "waiting" : nil)
+            if let fadeFailure, engine.rollbackReplacementFade() {
+                // Rollback: old deck active again (controller restored
+                // gains and muted/cleared the failed deck first).
+                streamCache?.cancel()
+                if let resources = outgoingResources {
+                    outgoingResources = nil
+                    audioCacheLease = resources.cacheLease
+                    offlinePlaybackLease = resources.offlineLease
+                    streamCache = resources.streamCache
+                }
+                currentAudioURL = previous.audioURL
+                reportingBitrate = previous.reportingBitrate
+                isTrial = previous.isTrial
+                externalSource = previous.externalSource
+                externalQualityTitle = previous.externalQualityTitle
+                externalBitrate = previous.externalBitrate
+                currentExternalSourceID = previous.externalSourceID
+                servedQuality = previous.servedQuality
+                servedQishuiQualityOption = previous.qishuiOption
+                streamOrigin = previous.streamOrigin
+                pinnedSource = previous.pinnedSource
+                localAudioPlaybackKind = previous.localKind
+                duration = previous.duration
+                engineInstallationID = UUID()
+                bindEngineCallbacks(
+                    track: track, generation: generation,
+                    installationID: engineInstallationID,
+                    sourceID: previous.externalSourceID,
+                    remoteURL: previous.audioURL.flatMap {
+                        $0.isFileURL ? nil : $0
+                    },
+                    durationMS: nil)
+                isBuffering = engine.state == .loading
+                progress = livePlaybackTime
+                updateLyricsCursor(at: progress)
+                NowPlayingManager.shared.updateElapsed(
+                    progress, rate: Double(engine.rate))
+                PlaybackDiagnostics.note(
+                    "seamless switch rolled back \(track.id) fade \(fadeFailure)")
+                ToastCenter.shared.show(
+                    String(localized: "切换失败，继续原音源"))
+                return .failedKeepCurrent
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        releaseOutgoingResources()
+        guard generation == resolveGeneration,
+              currentTrack?.id == track.id,
+              engine.hasCurrentItem else { return .superseded }
+        if let error = engine.error {
+            // The new deck failed inside the fade, while its failure
+            // callback was still owned by this switch: hand it to the
+            // ordinary failure path now instead of leaving it silent.
+            if let sourceID = state.externalSourceID {
+                handleExternalItemFailure(
+                    track: track, generation: generation,
+                    sourceID: sourceID, error: error)
+            } else {
+                handleItemFailure(
+                    track: track, generation: generation,
+                    remoteURL: remoteURL, durationMS: durationMS,
+                    error: error)
+            }
+            return .superseded
+        }
+        return .committed
     }
 
     /// Routes the active deck's events to the song it plays. Called for every
@@ -3047,11 +3793,15 @@ final class PlayerService: ObservableObject {
                 servedBitrate: external?.bitrate,
                 origin: AudioCacheOrigin(sourceID: external?.id, pin: external?.pin, bestFor: .current),
                 onProgress: { [weak self] progress in
-                    guard let self, self.currentTrack?.id == track.id else { return }
+                    guard let self, generation == self.resolveGeneration,
+                          installationID == self.engineInstallationID,
+                          self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = progress
                 },
                 onCompleted: { [weak self] in
-                    guard let self, self.currentTrack?.id == track.id else { return }
+                    guard let self, generation == self.resolveGeneration,
+                          installationID == self.engineInstallationID,
+                          self.currentTrack?.id == track.id else { return }
                     self.currentTrackCacheProgress = nil
                     self.engine.httpDataSink = nil
                     if self.localAudioPlaybackKind == nil {
@@ -3669,10 +4419,24 @@ final class PlayerService: ObservableObject {
         guard let track = currentTrack else { return }
         localHistory.begin(track)
         if !isTrial { cloudHistoryReporter.begin(track) }
+        // Same track, session still open (resume / seamless switch):
+        // the start was already reported or queued; do not repeat it.
+        if PlaybackReportOutbox.enabled, let session = reportSession, session.report.track.id == track.id { return }
         let report = PlaybackReport(track: track, position: engine.currentPlaybackTime ?? progress,
                                     sourceID: source.sourceID > 0 ? source.sourceID : track.album.id,
                                     quality: servedQuality, bitrate: reportingBitrate)
-        for reporter in platformReporters { reporter.begin(report) }
+        let sessionID = UUID()
+        let accountID = playbackAccountID
+        switch reportOutbox.begin(sessionID: sessionID, report: report, accountID: accountID) {
+        case .live:
+            for reporter in platformReporters { reporter.begin(report) }
+            reportOutbox.markDelivered(sessionID: sessionID, isStart: true)
+            reportSession = ReportSession(id: sessionID, report: report,
+                                          accountID: accountID, wasLive: true)
+        case .queued:
+            reportSession = ReportSession(id: sessionID, report: report,
+                                          accountID: accountID, wasLive: false)
+        }
     }
 
     private func scrobbleIfNeeded(completed: Bool) {
@@ -3681,7 +4445,20 @@ final class PlayerService: ObservableObject {
         if source.qishuiFeed != nil { qishuiLoader.record(currentTrack, position: progress) }
         let end = PlaybackEnd(position: engine.currentPlaybackTime ?? progress, progress: progress,
                               duration: duration, completed: completed)
-        for reporter in platformReporters { reporter.finish(end) }
+        guard let session = reportSession else {
+            for reporter in platformReporters { reporter.finish(end) }
+            return
+        }
+        reportSession = nil
+        switch reportOutbox.finish(sessionID: session.id, end: end, start: session.report,
+                                   accountID: session.accountID,
+                                   sessionWasLive: session.wasLive) {
+        case .live:
+            for reporter in platformReporters { reporter.finish(end) }
+            reportOutbox.markDelivered(sessionID: session.id, isStart: false)
+        case .queued:
+            break
+        }
     }
 
     // MARK: - Shuffle helpers
@@ -3814,15 +4591,41 @@ final class PlayerService: ObservableObject {
         fmUpcoming = []
         progress = session.progress
         duration = session.currentTrack.duration
+        reportOutbox.skip(sessionID: reportSession?.id)
+        reportSession = nil
         for reporter in platformReporters { reporter.skipCurrent() }
     }
 
-    func checkpointPlayback() { samplePlaybackReporting(); localHistory.checkpoint(); persistState() }
+    func checkpointPlayback() {
+        samplePlaybackReporting(); localHistory.checkpoint(); persistState()
+        reportOutbox.checkpoint()
+    }
+
+    /// Flushes the current session's report through the outbox: handed
+    /// to the live reporters when online, persisted for replay when not.
+    private func flushPlaybackReporting(position: TimeInterval) {
+        guard let session = reportSession else {
+            for reporter in platformReporters { reporter.flush(position: position) }
+            return
+        }
+        reportSession = nil
+        let end = PlaybackEnd(position: position, progress: 0, duration: 0, completed: false)
+        switch reportOutbox.finish(sessionID: session.id, end: end, start: session.report,
+                                   accountID: session.accountID,
+                                   sessionWasLive: session.wasLive) {
+        case .live:
+            for reporter in platformReporters { reporter.flush(position: position) }
+            reportOutbox.markDelivered(sessionID: session.id, isStart: false)
+        case .queued:
+            break
+        }
+    }
 
     func finishPlaybackReporting() async {
         pause()
-        for reporter in platformReporters { reporter.flush(position: engine.currentPlaybackTime ?? progress) }
+        flushPlaybackReporting(position: engine.currentPlaybackTime ?? progress)
         for reporter in platformReporters { await reporter.waitForPendingSubmissions(timeout: 3) }
+        await reportOutbox.waitForDrain(timeout: 3)
     }
 
     func suspendForAccountChange() {
@@ -3831,7 +4634,10 @@ final class PlayerService: ObservableObject {
         resolveGeneration += 1
         trackResolution?.task.cancel()
         trackResolution = nil
+        reportOutbox.skip(sessionID: reportSession?.id)
+        reportSession = nil
         for reporter in platformReporters { reporter.skipCurrent() }
+        reportOutbox.accountDidChange()
         pause()
         clearEngine()
         releaseCurrentPlaybackResources()

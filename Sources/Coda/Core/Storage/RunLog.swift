@@ -106,6 +106,7 @@ public enum RunLog {
         line += " · \(device) \(os) · \(Locale.current.identifier)"
         RunLog.info(.app, line)
         queue.async { removeLegacyPlaybackLog() }
+        DispatchQueue.global(qos: .utility).async { TemporaryFiles.cleanupStale() }
     }
 
     private static func append(_ line: String) {

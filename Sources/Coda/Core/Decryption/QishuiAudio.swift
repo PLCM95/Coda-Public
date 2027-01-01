@@ -354,6 +354,9 @@ enum QishuiAudio {
         let mdatPayloadStart: Int
         /// File byte offset where the `mdat` box ends, or nil when `mdat` has size 0 (until EOF).
         let mdatEnd: Int?
+        /// Whole-file length from the header response's Content-Range,
+        /// when the server said. Lets playback skip its own length probe.
+        var totalLength: Int? = nil
     }
 
     /// Parses `ftyp` + `moov` and locates the following `mdat` box header inside `data`.
@@ -387,35 +390,88 @@ enum QishuiAudio {
         return nil
     }
 
+    /// Parses a `Content-Range: bytes <start>-<end>/<total>` header; the
+    /// total is nil when the server answers `*`. Anything else is nil.
+    nonisolated private static func contentRange(_ http: HTTPURLResponse) -> (start: Int, end: Int, total: Int?)? {
+        guard let value = http.value(forHTTPHeaderField: "Content-Range") else { return nil }
+        let parts = value.trimmingCharacters(in: .whitespaces).split(separator: "/")
+        guard parts.count == 2, parts[0].lowercased().hasPrefix("bytes ") else { return nil }
+        let bounds = parts[0].dropFirst("bytes ".count).split(separator: "-")
+        guard bounds.count == 2,
+              let start = Int(bounds[0].trimmingCharacters(in: .whitespaces)),
+              let end = Int(bounds[1].trimmingCharacters(in: .whitespaces)),
+              start >= 0, end >= start else { return nil }
+        let totalText = parts[1].trimmingCharacters(in: .whitespaces)
+        if totalText == "*" { return (start, end, nil) }
+        guard let total = Int(totalText), total > end else { return nil }
+        return (start, end, total)
+    }
+
     /// Fetches the unencrypted `ftyp` + `moov` prefix and locates `mdat` with Range requests
     /// so Qishui MP4 streams can be decrypted on the fly without downloading the whole file.
     nonisolated static func fetchStreamHeader(_ url: URL, session: URLSession, agent: String) async -> StreamHeader? {
-        func fetchRange(_ lower: Int, _ upper: Int) async -> Data? {
+        // The whole-file length every answer must agree on, once one says.
+        var knownTotal: Int?
+        func fetchRange(_ lower: Int, _ upper: Int) async -> (data: Data, totalLength: Int?)? {
             var request = URLRequest(url: url, timeoutInterval: 8)
             request.setValue(agent, forHTTPHeaderField: "User-Agent")
             request.setValue("bytes=\(lower)-\(upper)", forHTTPHeaderField: "Range")
             guard let (data, response) = try? await session.data(for: request),
-                  let status = (response as? HTTPURLResponse)?.statusCode,
-                  status == 206 || (lower == 0 && status == 200),
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 206 || (lower == 0 && http.statusCode == 200),
                   !data.isEmpty else { return nil }
-            return data
+            let total: Int?
+            if http.statusCode == 206 {
+                // The bytes are appended at `lower` and later fed to the
+                // decryptor by offset, so the answer must be exactly the
+                // range asked for: starting at `lower`, holding as many
+                // bytes as its Content-Range spans, and ending where the
+                // request ended or at the end of the file. Anything else
+                // (a shifted, truncated or padded answer) fails here and
+                // the caller falls back instead of decrypting misaligned
+                // bytes.
+                guard let range = contentRange(http), range.start == lower,
+                      range.end <= upper, data.count == range.end - range.start + 1,
+                      range.end == upper || range.total == range.end + 1 else { return nil }
+                total = range.total
+            } else {
+                // A 200 to the first request is the whole file from byte 0.
+                guard http.expectedContentLength <= 0
+                        || Int(http.expectedContentLength) == data.count else { return nil }
+                total = http.expectedContentLength > 0 ? Int(http.expectedContentLength) : nil
+            }
+            if let total {
+                if let knownTotal, knownTotal != total { return nil }
+                knownTotal = total
+            }
+            return (data, total)
         }
 
-        guard var data = await fetchRange(0, 64 * 1024 - 1) else { return nil }
-        if let parsed = parseStreamHeader(from: data) { return parsed }
+        guard let first = await fetchRange(0, 64 * 1024 - 1) else { return nil }
+        var data = first.data
+        let totalLength = first.totalLength
+        if var parsed = parseStreamHeader(from: data) {
+            parsed.totalLength = totalLength
+            return parsed
+        }
         // Reject non-fast-start files where `mdat` precedes `moov`.
         if mdatBeforeMoov(in: data) { return nil }
 
         if let moovEnd = headerLength(data) ?? moovEnd(in: data) {
             if moovEnd + 16 > data.count, moovEnd <= 4 * 1024 * 1024 {
                 guard let more = await fetchRange(data.count, moovEnd + 63) else { return nil }
-                data.append(more)
-                if let parsed = parseStreamHeader(from: data) { return parsed }
+                data.append(more.data)
+                if var parsed = parseStreamHeader(from: data) {
+                    parsed.totalLength = totalLength ?? more.totalLength
+                    return parsed
+                }
             }
             // If a large non-mdat box (e.g. `free`) sits between `moov` and `mdat`, skip up to 4 boxes.
             var cursor = moovEnd
             for _ in 0..<4 {
-                guard let boxHeader = await fetchRange(cursor, cursor + 15), boxHeader.count >= 8 else { return nil }
+                guard let fetched = await fetchRange(cursor, cursor + 15) else { return nil }
+                let boxHeader = fetched.data
+                guard boxHeader.count >= 8 else { return nil }
                 let rawSize = read(boxHeader, boxHeader.startIndex)
                 let headerLen = rawSize == 1 ? 16 : 8
                 let size: UInt64
@@ -429,7 +485,8 @@ enum QishuiAudio {
                 if type == "mdat" {
                     if rawSize != 0, size < UInt64(headerLen) { return nil }
                     let end: Int? = rawSize == 0 ? nil : cursor + Int(size)
-                    return StreamHeader(data: data, mdatPayloadStart: cursor + headerLen, mdatEnd: end)
+                    return StreamHeader(data: data, mdatPayloadStart: cursor + headerLen, mdatEnd: end,
+                                        totalLength: totalLength ?? fetched.totalLength)
                 }
                 guard rawSize != 0, size >= UInt64(headerLen) else { return nil }
                 cursor += Int(size)
@@ -466,7 +523,21 @@ enum QishuiAudio {
             request.setValue(agent, forHTTPHeaderField: "User-Agent")
             request.setValue("bytes=0-\(upper - 1)", forHTTPHeaderField: "Range")
             guard let (data, response) = try? await session.data(for: request, delegate: QishuiAudioNoRedirect()),
-                  let status = (response as? HTTPURLResponse)?.statusCode, status == 206 || status == 200 else { return nil }
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 206 || http.statusCode == 200, !data.isEmpty else { return nil }
+            if http.statusCode == 206 {
+                // Same range consistency as `fetchStreamHeader`: the
+                // header is parsed from byte 0, so a shifted or padded
+                // answer must fail rather than be read as the header.
+                guard let served = contentRange(http), served.start == 0,
+                      served.end <= upper - 1,
+                      data.count == served.end + 1,
+                      served.end == upper - 1 || served.total == served.end + 1
+                else { return nil }
+            } else {
+                guard http.expectedContentLength <= 0
+                        || Int(http.expectedContentLength) == data.count else { return nil }
+            }
             return data
         }
         guard var data = await range(64 * 1024) else { return nil }
@@ -511,8 +582,14 @@ enum QishuiAudio {
                     let (file, response) = try await session.download(for: request, delegate: followsRedirects ? nil : QishuiAudioNoRedirect())
                     let http = response as? HTTPURLResponse
                     let count = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
-                    let total = http?.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { Int($0) }
-                    guard http?.statusCode == 206, count == range.count, total == nil || total == size else {
+                    let servedRange = http.flatMap { contentRange($0) }
+                    // The parts are joined in order and decrypted by
+                    // offset: each part must be exactly its own range of
+                    // the same whole file, not merely the right length.
+                    guard http?.statusCode == 206, count == range.count,
+                          servedRange?.start == range.lowerBound,
+                          servedRange?.end == range.upperBound - 1,
+                          servedRange?.total == nil || servedRange?.total == size else {
                         try? FileManager.default.removeItem(at: file)
                         throw QishuiAudioError.unavailable
                     }
@@ -542,7 +619,7 @@ enum QishuiAudio {
             return nil
         }
         defer { pieces.values.forEach { try? FileManager.default.removeItem(at: $0) } }
-        let joined = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let joined = TemporaryFiles.scratchFileURL()
         guard FileManager.default.createFile(atPath: joined.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { return nil }
         do {
             let output = try FileHandle(forWritingTo: joined)

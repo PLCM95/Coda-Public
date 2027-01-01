@@ -35,10 +35,37 @@ public class RemoteAudioSource: AudioStreamSource {
     private let qishuiSourceURL: URL?
     private var qishuiDecryptor: QishuiAudio.StreamDecryptor?
     private var qishuiInitialData: Data?
+    /// Whole-file length from the Qishui header fetch; known length
+    /// skips the 2-byte initial probe (one round trip saved).
+    private var qishuiTotalLength: Int?
     private let httpMethod: String?
     private let httpBody: Data?
     private let networkingClient: NetworkingClient
     private var streamRequest: NetworkDataStream?
+    private var segmentedStream: SegmentedPlaybackStream?
+    /// Set when a segmented probe definitively proves Range is not
+    /// honoured; transient probe failures do not latch this.
+    private var segmentedUnsupported = false
+    /// Serializes segmented-stream state (segmentedStream,
+    /// segmentedUnsupported, boundedFillReceived, consecutiveFailures
+    /// writes from segmented callbacks) against close/suspend/resume,
+    /// which arrive on arbitrary threads while segmented callbacks run
+    /// on the stream's private queue.
+    private let segmentedStateQueue = DispatchQueue(label: "coda.segmented-state")
+    private let segmentedStateKey = DispatchSpecificKey<Void>()
+    /// Player-level suspend state, so a late onProven cannot unsuspend
+    /// the operation queue while playback is paused.
+    private var segmentedSuspended = false
+
+    /// Runs `work` on the segmented state queue, inline when already
+    /// there (callbacks re-enter via doPerfomOpen/handleFailed).
+    private func onSegmentedStateQueueSync(_ work: () -> Void) {
+        if DispatchQueue.getSpecific(key: segmentedStateKey) != nil {
+            work()
+        } else {
+            segmentedStateQueue.sync(execute: work)
+        }
+    }
     /// Advanced by every `close()` (and so every seek). A request keeps the
     /// value it was opened under; its events and the bytes it already queued
     /// are dropped once it no longer matches. Cancelling a request does not
@@ -113,6 +140,7 @@ public class RemoteAudioSource: AudioStreamSource {
             qishuiSourceURL = nil
             qishuiDecryptor = nil
             qishuiInitialData = nil
+            qishuiTotalLength = nil
             let cleanURL = ContentDecryption.remote(url)
             self.url = cleanURL
             var mergedHeaders = EncryptedAudio.downloadHeaders(for: cleanURL)
@@ -125,9 +153,11 @@ public class RemoteAudioSource: AudioStreamSource {
             if let cached = EncryptedAudio.cachedQishuiStream(for: url) {
                 qishuiDecryptor = cached.decryptor
                 qishuiInitialData = cached.initialData
+                qishuiTotalLength = cached.totalLength
             } else {
                 qishuiDecryptor = nil
                 qishuiInitialData = nil
+                qishuiTotalLength = nil
             }
             let cleanURL = ContentDecryption.remote(url)
             self.url = cleanURL
@@ -139,6 +169,7 @@ public class RemoteAudioSource: AudioStreamSource {
             qishuiSourceURL = nil
             qishuiDecryptor = nil
             qishuiInitialData = nil
+            qishuiTotalLength = nil
             self.url = url
             additionalRequestHeaders = httpHeaders
         }
@@ -155,6 +186,7 @@ public class RemoteAudioSource: AudioStreamSource {
         streamOperationQueue.maxConcurrentOperationCount = 1
         streamOperationQueue.isSuspended = true
         streamOperationQueue.name = "remote.audio.source.data.stream.queue"
+        segmentedStateQueue.setSpecific(key: segmentedStateKey, value: ())
         retrierTimeout = retrier
         mp4Restructure = RemoteMp4Restructure(url: self.url, networking: networkingClient)
         startNetworkService()
@@ -210,6 +242,11 @@ public class RemoteAudioSource: AudioStreamSource {
     public func close() {
         requestGeneration.write { $0 &+= 1 }
         retrierTimeout.cancel()
+        onSegmentedStateQueueSync {
+            segmentedStream?.cancel()
+            segmentedStream = nil
+            segmentedSuspended = false
+        }
         streamOperationQueue.isSuspended = false
         streamOperationQueue.cancelAllOperations()
         if let streamTask = streamRequest {
@@ -239,11 +276,19 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public func suspend() {
-        streamOperationQueue.isSuspended = true
+        onSegmentedStateQueueSync {
+            segmentedSuspended = true
+            streamOperationQueue.isSuspended = true
+            segmentedStream?.setPaused(true)
+        }
     }
 
     public func resume() {
-        streamOperationQueue.isSuspended = false
+        onSegmentedStateQueueSync {
+            segmentedSuspended = false
+            streamOperationQueue.isSuspended = false
+            segmentedStream?.setPaused(false)
+        }
     }
 
     // MARK: Private
@@ -279,6 +324,7 @@ public class RemoteAudioSource: AudioStreamSource {
                         }
                         strongSelf.qishuiDecryptor = context.decryptor
                         strongSelf.qishuiInitialData = context.initialData
+                        strongSelf.qishuiTotalLength = context.totalLength
                         strongSelf.openFromStart(generation: generation)
                     }
                 }
@@ -398,29 +444,37 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private func openFromStart(generation: Int) {
+        // OpeningStream shape: segmented from byte 0 with unknown
+        // total, learning it from the first 206, instead of a separate
+        // header probe. MP4-shaped URLs keep the probe first, because
+        // restructure detection needs the header before bytes flow
+        // (local deviation; beta3's canOpen internals are unverified).
+        let mp4Shaped = ["mp4", "m4a", "m4b"].contains(url.pathExtension.lowercased())
+        if opensInParts, qishuiDecryptor == nil, !mp4Shaped,
+           parsedHeaderOutput == nil {
+            openSegmented(seek: 0, generation: generation)
+            return
+        }
+        // Qishui with a known total (from the header fetch's
+        // Content-Range) needs no length probe: the header fetch
+        // already proved Range support, so feed the initial bytes
+        // and continue the stream directly, saving one round trip.
+        if qishuiDecryptor != nil, let total = qishuiTotalLength, total > 0,
+           let initial = qishuiInitialData, !initial.isEmpty {
+            parsedHeaderOutput = HTTPHeaderParserOutput(
+                fileLength: total, typeId: kAudioFileM4AType,
+                metadataStep: 0, seekable: true)
+            supportsSeek = true
+            startFromInitialData(initial, total: total, generation: generation)
+            return
+        }
         initialRequest(generation: generation) { [weak self] in
             guard let self else { return }
             if self.qishuiDecryptor != nil {
                 if self.supportsSeek, let initial = self.qishuiInitialData, !initial.isEmpty {
-                    let total = self.parsedHeaderOutput?.fileLength ?? 0
-                    if total > 0, initial.count >= total {
-                        let full = Data(initial.prefix(total))
-                        self.addStreamOperation(generation: generation) {
-                            let audioCount = self.processAudio(data: full)
-                            self.relativePosition += audioCount
-                        }
-                        self.addCompletionOperation { [weak self] in
-                            guard let self, self.isCurrent(generation) else { return }
-                            self.delegate?.endOfFileOccurred(source: self)
-                        }
-                        self.streamOperationQueue.isSuspended = false
-                    } else {
-                        self.addStreamOperation(generation: generation) {
-                            let audioCount = self.processAudio(data: initial)
-                            self.relativePosition += audioCount
-                        }
-                        self.doPerfomOpen(seek: initial.count, generation: generation)
-                    }
+                    self.startFromInitialData(initial,
+                                              total: self.parsedHeaderOutput?.fileLength ?? 0,
+                                              generation: generation)
                 } else {
                     self.doPerfomOpen(seek: 0, generation: generation)
                 }
@@ -432,8 +486,199 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func doPerfomOpen(seek seekOffset: Int, generation: Int, boundedRange: Range<Int64>? = nil) {
+    /// Feeds the Qishui header bytes, then continues the stream from
+    /// where they end (or finishes when they already hold the file).
+    private func startFromInitialData(_ initial: Data, total: Int, generation: Int) {
+        if total > 0, initial.count >= total {
+            let full = Data(initial.prefix(total))
+            addStreamOperation(generation: generation) {
+                let audioCount = self.processAudio(data: full)
+                self.relativePosition += audioCount
+            }
+            addCompletionOperation { [weak self] in
+                guard let self, self.isCurrent(generation) else { return }
+                self.delegate?.endOfFileOccurred(source: self)
+            }
+            streamOperationQueue.isSuspended = false
+        } else {
+            addStreamOperation(generation: generation) {
+                let audioCount = self.processAudio(data: initial)
+                self.relativePosition += audioCount
+            }
+            doPerfomOpen(seek: initial.count, generation: generation)
+        }
+    }
+
+    /// beta3 `opensInParts` gate: switch on, no earlier segmented
+    /// failure (segmentsUnsupported breaker; its exact set condition
+    /// is unverified, we set it on probe fallback), no body, GET, no
+    /// qishui URL, and (a QMC decryptor or an openable http(s) URL).
+    /// QMC decryption is offset-based (`decrypt(slice, offset:)`
+    /// keyed by stream position), so strictly ordered segmented
+    /// delivery is compatible. Two local exclusions remain, with
+    /// code evidence: an active MP4 restructure serves restructured
+    /// offsets, not raw file ranges; and icy metadata interleaving
+    /// assumes sequential metadata steps in `processAudio`.
+    private var opensInParts: Bool {
+        var unsupported = false
+        onSegmentedStateQueueSync { unsupported = segmentedUnsupported }
+        return SegmentedPlaybackStream.segmentedPlaybackEnabled
+            && !unsupported
+            && httpBody == nil
+            && (httpMethod == nil || httpMethod == "GET")
+            && qishuiSourceURL == nil
+            && (qmcDecryptor != nil || url.scheme == "http" || url.scheme == "https")
+            && !mp4Restructure.dataOptimized
+            && (parsedHeaderOutput?.metadataStep ?? 0) == 0
+            && !shouldTryParsingIcycastHeaders
+    }
+
+    /// Segmented open, beta3 `openSegmented(from:total:)` shape: total
+    /// may be nil (learned from the first 206). A bounded range is the
+    /// StreamGapFetcher shape (connections value unverified in beta3;
+    /// 3 at high priority, matching the playback stream).
+    private func openSegmented(seek seekOffset: Int, generation: Int,
+                               boundedRange: Range<Int64>? = nil) {
+        onSegmentedStateQueueSync {
+            openSegmentedLocked(seek: seekOffset, generation: generation,
+                                boundedRange: boundedRange)
+        }
+    }
+
+    /// Runs on segmentedStateQueue. Callbacks re-dispatch onto the same
+    /// queue and re-check generation + stream identity there, so a
+    /// callback racing close()/a newer stream cannot clear or mutate
+    /// the new stream's state.
+    private func openSegmentedLocked(seek seekOffset: Int, generation: Int,
+                                     boundedRange: Range<Int64>? = nil) {
+        var request = buildUrlRequest(with: url, seekIfNeeded: 0)
+        // Plain byte ranges only: no icy metadata interleaving, and the
+        // stream sets its own Range header per segment.
+        request.setValue(nil, forHTTPHeaderField: "Icy-MetaData")
+        request.setValue(nil, forHTTPHeaderField: "Range")
+        request.timeoutInterval = 10
+        boundedFillReceived = 0
+        // Raw file length, not `length`: for QMC that is clipped to
+        // the audio size before the QTag tail, which would fail the
+        // stream's total-length check.
+        let knownTotal = parsedHeaderOutput.flatMap {
+            $0.fileLength > 0 ? Int64($0.fileLength) : nil
+        }
+        var streamRef: SegmentedPlaybackStream?
+        let stream = SegmentedPlaybackStream(
+            request: request,
+            from: boundedRange?.lowerBound ?? Int64(seekOffset),
+            to: boundedRange?.upperBound,
+            total: knownTotal,
+            sink: networkingClient.segmentedSink,
+            onProven: { [weak self] in
+                guard let self else { return }
+                self.segmentedStateQueue.async { [weak self] in
+                    guard let self, self.isCurrent(generation),
+                          self.segmentedStream === streamRef else { return }
+                    if !self.segmentedSuspended {
+                        self.streamOperationQueue.isSuspended = false
+                    }
+                }
+            },
+            onResponse: { [weak self] response in
+                guard let self else { return }
+                nonisolated(unsafe) let response = response
+                self.segmentedStateQueue.async { [weak self] in
+                    guard let self, self.isCurrent(generation),
+                          self.segmentedStream === streamRef else { return }
+                    // Learn length / seek support / metadata step exactly
+                    // like the single-connection header parse. A 206 here
+                    // never trips checkHTTP's error paths.
+                    self.parseResponseHeader(response: response)
+                }
+            },
+            onData: { [weak self] data, receipt in
+                // Every path out of here completes the receipt exactly
+                // once (it is idempotent): owner gone, stale generation
+                // or replaced stream below, and otherwise after
+                // processAudio returns — which is when the delegate has
+                // synchronously fed the bytes to the parser — or when
+                // the queued operation is discarded without running
+                // (cancelled by close()/seek, or stale generation).
+                // Missing any of these would leak the stream's
+                // pending-delivery count and wedge its backpressure.
+                guard let self else {
+                    receipt.complete()
+                    return
+                }
+                self.segmentedStateQueue.async { [weak self] in
+                    guard let self, self.isCurrent(generation),
+                          self.segmentedStream === streamRef else {
+                        receipt.complete()
+                        return
+                    }
+                    if boundedRange != nil { self.boundedFillReceived += Int64(data.count) }
+                    if !data.isEmpty { self.consecutiveFailures = 0 }
+                    self.addStreamOperation(generation: generation,
+                                            completion: { receipt.complete() }) { [weak self] in
+                        guard let self else {
+                            receipt.complete()
+                            return
+                        }
+                        let audioCount = self.processAudio(data: data)
+                        self.relativePosition += audioCount
+                        receipt.complete()
+                    }
+                }
+            },
+            onComplete: { [weak self] error in
+                guard let self else { return }
+                nonisolated(unsafe) let error = error
+                self.segmentedStateQueue.async { [weak self] in
+                guard let self, self.isCurrent(generation),
+                      self.segmentedStream === streamRef else { return }
+                self.segmentedStream = nil
+                if let error {
+                    self.handleFailedStreamEvent(error: error)
+                } else if let boundedRange {
+                    let received = self.boundedFillReceived
+                    self.addCompletionOperation { [weak self] in
+                        guard let self, self.isCurrent(generation) else { return }
+                        self.continueAfterBoundedFill(range: boundedRange,
+                                                      received: received,
+                                                      generation: generation)
+                    }
+                } else {
+                    self.addCompletionOperation { [weak self] in
+                        guard let self, self.isCurrent(generation) else { return }
+                        self.delegate?.endOfFileOccurred(source: self)
+                    }
+                }
+                }
+            },
+            onFallback: { [weak self] rangeUnsupported in
+                guard let self else { return }
+                self.segmentedStateQueue.async { [weak self] in
+                    guard let self, self.isCurrent(generation),
+                          self.segmentedStream === streamRef else { return }
+                    self.segmentedStream = nil
+                    if rangeUnsupported { self.segmentedUnsupported = true }
+                    self.doPerfomOpen(seek: seekOffset, generation: generation,
+                                      boundedRange: boundedRange,
+                                      allowSegmented: false)
+                }
+            })
+        streamRef = stream
+        segmentedStream = stream
+        metadataStreamProcessor.delegate = self
+        if segmentedSuspended { stream.setPaused(true) }
+        stream.start()
+    }
+
+    private func doPerfomOpen(seek seekOffset: Int, generation: Int, boundedRange: Range<Int64>? = nil,
+                              allowSegmented: Bool = true) {
         guard isCurrent(generation) else { return }
+        if allowSegmented, opensInParts {
+            openSegmented(seek: seekOffset, generation: generation,
+                          boundedRange: boundedRange)
+            return
+        }
         boundedFillReceived = 0
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset, boundedRange: boundedRange)
         streamRequest = networkingClient.stream(request: urlRequest)
@@ -549,6 +794,20 @@ public class RemoteAudioSource: AudioStreamSource {
                 }
             }
         }
+    }
+
+    /// Total length from a 416's `Content-Range: bytes */total`, or
+    /// nil when absent/`*`/malformed or too large for `length`.
+    private static func unsatisfiableRangeTotal(_ response: HTTPURLResponse) -> Int? {
+        guard let header = response.value(forHTTPHeaderField: HeaderField.contentRange)
+        else { return nil }
+        let parts = header.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let range = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+        guard range == "bytes *" else { return nil }
+        let total = parts[1].trimmingCharacters(in: .whitespaces)
+        guard !total.isEmpty, total.allSatisfy({ $0.isNumber }) else { return nil }
+        return Int(total)
     }
 
     /// A bounded fill is only usable when the server answered 206 with
@@ -679,6 +938,28 @@ public class RemoteAudioSource: AudioStreamSource {
         guard let response = response else { return }
         let httpStatusCode = response.statusCode
         let parser = HTTPHeaderParser()
+        // A 416 carrying `Content-Range: bytes */total` (segmented
+        // stream learning the length from an unsatisfiable segment)
+        // teaches the file length and seek support, but is not itself
+        // EOF: clipped segments may still have bytes to deliver, and
+        // the stream reports real EOF through its completion. Only a
+        // 416 without a usable total keeps checkHTTP's EOF behaviour.
+        if httpStatusCode == 416, let total = Self.unsatisfiableRangeTotal(response) {
+            let parsed = parser.parse(input: response)
+            parsedHeaderOutput = HTTPHeaderParserOutput(
+                fileLength: total,
+                typeId: parsed?.typeId ?? parsedHeaderOutput?.typeId ?? 0,
+                // Keep any metadata step learned earlier; a segmented
+                // stream only opens when it is 0, so this never enables
+                // icy processing mid-stream.
+                metadataStep: parsedHeaderOutput?.metadataStep ?? 0,
+                seekable: true)
+            supportsSeek = true
+            if total > 1024 {
+                probeQMCTailIfNeeded(fileLength: total)
+            }
+            return
+        }
         parsedHeaderOutput = parser.parse(input: response)
 
         if parsedHeaderOutput == nil {
@@ -774,11 +1055,19 @@ public class RemoteAudioSource: AudioStreamSource {
     /// - Parameter block: A closure to be executed
     /// Runs on the source's queue, after any `close()` issued before it, so
     /// the generation check there is the one that keeps stale bytes out.
-    private func addStreamOperation(generation: Int, _ block: @escaping () -> Void) {
+    /// `completion` runs when the operation finishes for any reason —
+    /// executed, skipped as stale-generation, or cancelled before it
+    /// started (close()/seek cancels the queue) — via the operation's
+    /// completionBlock, which fires in all three cases. Callers use it
+    /// to release per-delivery accounting that must not leak.
+    private func addStreamOperation(generation: Int,
+                                    completion: (() -> Void)? = nil,
+                                    _ block: @escaping () -> Void) {
         let operation = BlockOperation { [weak self] in
             guard let self, self.isCurrent(generation) else { return }
             block()
         }
+        operation.completionBlock = completion
         operation.qualityOfService = .userInitiated
         streamOperationQueue.addOperation(operation)
     }

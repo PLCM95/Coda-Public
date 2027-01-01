@@ -143,8 +143,18 @@ open class AudioPlayer {
         frameFilterProcessor
     }
 
-    /// An `AVAudioFormat` object for the canonical audio stream
-    private var outputAudioFormat: AVAudioFormat = .init(commonFormat: .pcmFormatFloat32, sampleRate: 44100.0, channels: 2, interleaved: true)!
+    /// An `AVAudioFormat` object for the canonical audio stream.
+    /// When the format probe fails this default decides the whole track's
+    /// rate, so on iOS it follows the hardware rate (usually 48 kHz)
+    /// instead of pinning playback to 44.1 kHz.
+    private var outputAudioFormat: AVAudioFormat = {
+        #if os(iOS)
+        let sampleRate = max(44100.0, AVAudioSession.sharedInstance().sampleRate)
+        #else
+        let sampleRate = 44100.0
+        #endif
+        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: true)!
+    }()
 
     /// Keeps track of the player's state before being paused.
     private var stateBeforePaused: InternalState = .initial

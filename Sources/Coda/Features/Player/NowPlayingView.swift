@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 #if os(iOS)
@@ -97,7 +98,9 @@ struct NowPlayingView: View {
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @StateObject private var motionCover = MotionCoverModel()
-    @ObservedObject private var blurGate = LyricBlurGate.shared
+    /// Only `held` is read here (motion-cover pause); subscribing to
+    /// that one publisher stops every gate flip re-running this body.
+    @State private var blurGateHeld = LyricBlurGate.shared.held
     @State private var portraitLyricsEntrancePresented = true
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
     @State private var portraitPreparedLyricsTrackID: Int?
@@ -299,7 +302,7 @@ struct NowPlayingView: View {
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
                     // Mounted but paused behind the lyrics, so returning to the
                     // artwork shows a frame at once.
-                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying && !blurGate.held,
+                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying && !blurGateHeld,
                                           onReady: { motionCover.markReady(cover) })
                         .opacity(immersive ? 1 : 0)
                         .animation(.easeOut(duration: 0.32), value: immersive)
@@ -308,6 +311,9 @@ struct NowPlayingView: View {
                 }
             }
             .animation(.easeOut(duration: 0.32), value: motionCover.cover)
+            .onReceive(LyricBlurGate.shared.$held.removeDuplicates()) { held in
+                blurGateHeld = held
+            }
             #endif
     }
 
@@ -1503,6 +1509,15 @@ struct NowPlayingView: View {
             .accessibilityHint("切换歌词翻译的显示")
             .accessibilityIdentifier("iPadLyricsTranslationButton")
         }
+        if hasTraditionalLyrics {
+            iPadPanelButton("textformat", label: "歌词转简体",
+                            selected: settings.lyricsToSimplified) {
+                settings.lyricsToSimplified.toggle()
+            }
+            .accessibilityValue(settings.lyricsToSimplified ? "已开启" : "已关闭")
+            .accessibilityHint("切换歌词繁体转简体的显示")
+            .accessibilityIdentifier("iPadLyricsSimplifiedButton")
+        }
     }
 
     private var hasLyricsRomaji: Bool {
@@ -1511,6 +1526,14 @@ struct NowPlayingView: View {
 
     private var hasLyricsTranslation: Bool {
         player.lyrics?.hasTranslation == true
+    }
+
+    /// Like the translation button, the simplified-conversion button only
+    /// appears when it would change something: the current lyrics carry
+    /// traditional text. Shown regardless of the setting's value, so it
+    /// can always be switched back on from the lyrics page.
+    private var hasTraditionalLyrics: Bool {
+        LyricSimplifiedDisplay.hasTraditionalText(player.lyrics)
     }
 
     private func iPadPanelButton(_ icon: String, label: String, selected: Bool,
@@ -1875,7 +1898,7 @@ private struct ActiveKaraokeLyricText: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
-    @ObservedObject private var blurGate = LyricBlurGate.shared
+    @State private var blurGateSuppressed = LyricBlurGate.shared.suppressed
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.nowPlayingLyricsPresented) private var lyricsPresented
 
@@ -1899,9 +1922,12 @@ private struct ActiveKaraokeLyricText: View {
             line: line, words: words, size: size, weight: weight,
             alignment: alignment,
             revision: cursor.seekRevision,
-            playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation && !blurGate.suppressed
+            playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation && !blurGateSuppressed
         )
         .padding(-24) // Native drawing reserves room for glow and lifted ascenders.
+        .onReceive(LyricBlurGate.shared.$suppressed.removeDuplicates()) { suppressed in
+            blurGateSuppressed = suppressed
+        }
     }
 }
 
@@ -2415,7 +2441,7 @@ struct NowPlayingScrubber: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var clock = PlayerService.shared.clock
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
-    @ObservedObject private var blurGate = LyricBlurGate.shared
+    @State private var blurGateSuppressed = LyricBlurGate.shared.suppressed
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var isDragging = false
@@ -2428,7 +2454,7 @@ struct NowPlayingScrubber: View {
     @State private var scrubTickBucket: Int?
 
     private var updatesContinuously: Bool {
-        player.isPlaying && !player.isBuffering && !isDragging && !blurGate.suppressed
+        player.isPlaying && !player.isBuffering && !isDragging && !blurGateSuppressed
             && windowVisibility.isVisible && scenePhase != .background
     }
 
@@ -2474,6 +2500,9 @@ struct NowPlayingScrubber: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nowPlayingProgress")
+        .onReceive(LyricBlurGate.shared.$suppressed.removeDuplicates()) { suppressed in
+            blurGateSuppressed = suppressed
+        }
         .onChange(of: player.currentTrack?.id) { _ in
             if isDragging {
                 cancelledDuringGesture = true

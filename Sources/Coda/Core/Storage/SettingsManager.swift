@@ -250,6 +250,7 @@ final class SettingsManager: ObservableObject {
         static let downloadQuality = "settings.downloadQuality"
         static let appearance = "settings.appearance"
         static let showTranslation = "settings.showLyricsTranslation"
+        static let lyricsToSimplified = "settings.lyricsToSimplified"
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
         static let annotation = "settings.lyricsAnnotation"
         static let verbatimLyrics = "settings.verbatimLyrics"
@@ -476,6 +477,12 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("歌词翻译", oldValue, showLyricsTranslation); UserDefaults.standard.set(showLyricsTranslation, forKey: Keys.showTranslation) }
     }
 
+    /// Show lyrics converted to Simplified Chinese. Display only: the
+    /// stored lyrics and the lock-screen line keep their original text.
+    @Published var lyricsToSimplified: Bool {
+        didSet { RunLog.setting("歌词转简体", oldValue, lyricsToSimplified); UserDefaults.standard.set(lyricsToSimplified, forKey: Keys.lyricsToSimplified) }
+    }
+
     /// Check for updates on launch. When off, no update sheet appears
     /// automatically; the user can still check manually (#42).
     @Published var autoCheckUpdates: Bool {
@@ -643,6 +650,7 @@ final class SettingsManager: ObservableObject {
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
         defaults.removeObject(forKey: "settings.nowPlayingMode")
         showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true
+        lyricsToSimplified = defaults.object(forKey: Keys.lyricsToSimplified) as? Bool ?? true
         // Carry over the old on/off romaji toggle for anyone who had it on.
         let storedAnnotation = defaults.string(forKey: Keys.annotation).flatMap(LyricsAnnotation.init)
             ?? (defaults.bool(forKey: Keys.showRomaji) ? .romaji : .off)

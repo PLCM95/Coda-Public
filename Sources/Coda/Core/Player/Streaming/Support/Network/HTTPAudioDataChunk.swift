@@ -29,6 +29,13 @@ struct HTTPAudioDataRange {
     private let contentType: String?
     private let validator: String?
 
+    /// Current resume offset (advances as data is consumed), the total
+    /// file length, and the strong-ETag validator, for callers that must
+    /// verify a response before feeding it data.
+    var startOffset: Int64 { offset }
+    var totalLengthValue: Int64 { totalLength }
+    var validatorValue: String? { validator }
+
     init?(response: HTTPURLResponse) {
         let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
         guard encoding == nil || encoding == "identity" else { return nil }
@@ -57,8 +64,18 @@ struct HTTPAudioDataRange {
             return nil
         }
         contentType = type
-        validator = response.value(forHTTPHeaderField: "ETag")
-            ?? response.value(forHTTPHeaderField: "Last-Modified")
+        // Only a strong ETag may vouch for byte identity across
+        // requests. Weak ETags (W/…) and Last-Modified (one-second
+        // granularity) do not, so they are stored as no validator and
+        // cross-request fill refuses to splice against them.
+        validator = Self.strongETag(response.value(forHTTPHeaderField: "ETag"))
+    }
+
+    static func strongETag(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("\""), trimmed.hasSuffix("\""), trimmed.count > 2 else { return nil }
+        return trimmed
     }
 
     mutating func consume(_ data: Data) -> HTTPAudioDataChunk? {

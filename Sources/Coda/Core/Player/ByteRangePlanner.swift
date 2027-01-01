@@ -1,6 +1,22 @@
 import Foundation
 
 struct ByteRangePlanner {
+    /// Splits ranges into chunks of at most `chunkSize` bytes, preserving
+    /// order. Pure: the segmented cache fill plans its requests with it.
+    static func split(_ ranges: [Range<Int64>], chunkSize: Int64) -> [Range<Int64>] {
+        guard chunkSize > 0 else { return ranges.filter { !$0.isEmpty } }
+        var chunks: [Range<Int64>] = []
+        for range in ranges where !range.isEmpty {
+            var cursor = range.lowerBound
+            while cursor < range.upperBound {
+                let end = min(cursor + chunkSize, range.upperBound)
+                chunks.append(cursor..<end)
+                cursor = end
+            }
+        }
+        return chunks
+    }
+
     struct ScheduledRange: Equatable {
         let id: UUID
         let range: Range<Int64>

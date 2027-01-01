@@ -144,7 +144,12 @@ private struct DesktopLyricsBox: View {
 
     var body: some View {
         Group {
-            if let line = currentLine, !line.text.isEmpty {
+            if let rawLine = currentLine, !rawLine.text.isEmpty {
+                // Display copy only; the stored line keeps its original
+                // text. The box observes `settings`, so flipping the
+                // toggle redraws the current line converted (or back).
+                let line = LyricSimplifiedDisplay.line(
+                    rawLine, enabled: settings.lyricsToSimplified)
                 // The box itself stays put; only the text crossfades and the
                 // capsule width eases to the new line's size.
                 VStack(spacing: 5) {

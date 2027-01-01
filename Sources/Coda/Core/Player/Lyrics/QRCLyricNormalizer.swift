@@ -22,22 +22,30 @@ enum QRCLyricNormalizer {
             return nil
         }
         let content = String(line[contentRange])
-        let matches = wordExpression.matches(
+        // Scan for `(start,duration)` timing groups directly: the text
+        // before each group is that word's text, parentheses included.
+        // A `[^()]*` text pattern dropped parenthesised backing vocals
+        // such as `(和声)(1000,500)` entirely.
+        let timingMatches = timingExpression.matches(
             in: content,
             range: NSRange(content.startIndex..., in: content)
         )
-        guard !matches.isEmpty else { return line }
+        guard !timingMatches.isEmpty else { return line }
 
-        let words = matches.compactMap { match -> String? in
-            guard let textRange = Range(match.range(at: 1), in: content),
-                  let startRange = Range(match.range(at: 2), in: content),
-                  let durationRange = Range(match.range(at: 3), in: content) else {
-                return nil
+        var words = ""
+        var textStart = content.startIndex
+        for match in timingMatches {
+            guard let timingRange = Range(match.range, in: content),
+                  let startRange = Range(match.range(at: 1), in: content),
+                  let durationRange = Range(match.range(at: 2), in: content) else {
+                continue
             }
-            let text = String(content[textRange])
-            guard !text.isEmpty else { return nil }
-            return "(\(content[startRange]),\(content[durationRange]),0)\(text)"
-        }.joined()
+            let text = String(content[textStart..<timingRange.lowerBound])
+            if !text.isEmpty {
+                words += "(\(content[startRange]),\(content[durationRange]),0)\(text)"
+            }
+            textStart = timingRange.upperBound
+        }
         guard !words.isEmpty else { return nil }
         return "[\(line[startRange]),\(line[durationRange])]\(words)"
     }
@@ -45,7 +53,7 @@ enum QRCLyricNormalizer {
     private static let lineExpression = try! NSRegularExpression(
         pattern: #"^\[(\d+),(\d+)\](.*)$"#
     )
-    private static let wordExpression = try! NSRegularExpression(
-        pattern: #"([^()]*)\((\d+),(\d+)\)"#
+    private static let timingExpression = try! NSRegularExpression(
+        pattern: #"\((\d+),(\d+)\)"#
     )
 }

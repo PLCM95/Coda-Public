@@ -606,7 +606,7 @@ actor AutoMixAudioAnalyzer {
 
     init() {
         stagingDirectory =
-            FileManager.default.temporaryDirectory
+            TemporaryFiles.scratchDirectory
                 .appending(
                     path:
                         "coda-beat-analysis-\(UUID().uuidString)",

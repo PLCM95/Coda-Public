@@ -3,22 +3,56 @@
 @preconcurrency import AVFoundation
 
 enum AudioPlaybackFormat {
-    /// Probed formats by URL, so replaying a track does not re-open its
-    /// stream just to learn the sample rate again. `AVAudioFormat` is
-    /// immutable once created; the lock only guards the dictionary.
-    private static let cacheLock = NSLock()
-    private nonisolated(unsafe) static var cache: [URL: AVAudioFormat] = [:]
+    /// Probed formats, so replaying a track does not re-open its stream
+    /// just to learn the sample rate again. `AVAudioFormat` is immutable
+    /// once created; the lock only guards the dictionary.
+    ///
+    /// The preferred key is the track identifier plus the URL's scheme,
+    /// host and path: signed stream URLs change their query on every
+    /// play, so a full-URL key missed on every replay and the probe
+    /// re-downloaded the head of the stream each time. The identifier
+    /// alone is not safe — the same track at a different quality can
+    /// carry a different sample rate (44.1 kHz lossless vs 96 kHz
+    /// hi-res), and identifiers are only unique within a provider — so
+    /// host and path, which name the actual file (including its
+    /// container extension), are part of the key; a quality switch
+    /// lands on a different path and probes again. The full URL remains
+    /// the fallback key for loads without a usable identifier, and a
+    /// probe result is stored under both keys. A miss still probes:
+    /// this only avoids repeating a probe, never skips the first one.
+    private enum CacheKey: Hashable {
+        case identified(identifier: Int, scheme: String, host: String, path: String)
+        case url(URL)
+    }
 
-    static func load(from url: URL) async -> AVAudioFormat? {
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cache: [CacheKey: AVAudioFormat] = [:]
+
+    private static func identifiedKey(identifier: Int?, url: URL) -> CacheKey? {
+        // Identifier 0 and a generic short path (where quality may be
+        // carried only by the query, e.g. `/stream?quality=…`) cannot
+        // tell qualities apart; those keep the URL key. Real CDN file
+        // paths end in a long hashed file name.
+        guard let identifier, identifier != 0, url.lastPathComponent.count >= 8 else { return nil }
+        return .identified(
+            identifier: identifier,
+            scheme: url.scheme ?? "",
+            host: url.host ?? "",
+            path: url.path)
+    }
+
+    static func load(from url: URL, identifier: Int? = nil) async -> AVAudioFormat? {
+        let identified = identifiedKey(identifier: identifier, url: url)
         cacheLock.lock()
-        let cached = cache[url]
+        let cached = identified.flatMap { cache[$0] } ?? cache[.url(url)]
         cacheLock.unlock()
         if let cached { return cached }
         let format = await probe(from: url)
         if let format {
             cacheLock.lock()
             if cache.count >= 64 { cache.removeAll() }
-            cache[url] = format
+            if let identified { cache[identified] = format }
+            cache[.url(url)] = format
             cacheLock.unlock()
         }
         return format
@@ -57,8 +91,9 @@ enum AudioPlaybackFormat {
         } else {
             // The probe opens its own connection ahead of the player's
             // stream; a slow CDN must not hold the start hostage. On
-            // timeout the player falls back to its default stereo format.
-            let probed: ProbedFormat? = try? await AudioSourceResolver.withTimeout(1.2) {
+            // timeout the player falls back to its default stereo format,
+            // so the window is generous enough for a slow first byte.
+            let probed: ProbedFormat? = try? await AudioSourceResolver.withTimeout(2.0) {
                 let asset = AVURLAsset(url: url)
                 guard let track = try await asset.loadTracks(withMediaType: .audio).first,
                       let description = try await track.load(.formatDescriptions).first else { return nil }

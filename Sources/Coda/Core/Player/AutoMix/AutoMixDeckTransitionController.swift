@@ -36,6 +36,39 @@ final class AutoMixDeckTransitionController {
         let plan: AutoMixTransitionPlan
     }
 
+    /// The same song's replacement source, loaded muted and paused on the
+    /// standby deck at a future position of the playing deck. Unlike a
+    /// `PreparedTransition` it carries no AutoMix plan: the player polls
+    /// for alignment with the live deck and commits explicitly, so a
+    /// quality/source switch can hand over without stopping the old deck.
+    /// The token ties every later call to this one preparation; a stale
+    /// token (seek, track change, a newer preparation) matches nothing.
+    struct PreparedReplacement {
+        let token: UUID
+        let identifier: Int
+        let deckIndex: Int
+        let itemID: UUID
+        let targetTime: TimeInterval
+    }
+
+    /// A committed replacement's short crossfade, still running. The
+    /// incoming deck already owns playback (`activeDeckIndex` flipped at
+    /// commit); the outgoing deck only lives until the fade ends.
+    private final class ActiveReplacementFade {
+        let token: UUID
+        let outgoingDeckIndex: Int
+        let incomingDeckIndex: Int
+        let onCompleted: (@MainActor () -> Void)?
+
+        init(token: UUID, outgoingDeckIndex: Int, incomingDeckIndex: Int,
+             onCompleted: (@MainActor () -> Void)?) {
+            self.token = token
+            self.outgoingDeckIndex = outgoingDeckIndex
+            self.incomingDeckIndex = incomingDeckIndex
+            self.onCompleted = onCompleted
+        }
+    }
+
     private final class ActiveTransition {
         let identifier: Int
         let outgoingDeckIndex: Int
@@ -80,6 +113,37 @@ final class AutoMixDeckTransitionController {
         PreparedTransition?
     private var activeTransition:
         ActiveTransition?
+    private var preparedReplacement:
+        PreparedReplacement?
+    /// The standby replacement item failed after loading; the player
+    /// polls this through `replacementIsReady` and abandons the switch,
+    /// leaving the playing deck untouched.
+    private var replacementFailed = false
+    /// The latest buffer-health signal from the prepared replacement
+    /// deck, stamped with a sequence number so the player can tell a
+    /// fresh report from the one it already acted on. The render
+    /// processor only reports while a deck is actually rendering, so
+    /// these arrive during the muted buffer proof (see
+    /// `beginReplacementBufferProof`), never while the standby deck
+    /// sits paused: a paused deck's item being ready says nothing
+    /// about how much audio is buffered ahead of its position.
+    private var latestReplacementBufferSignal:
+        (sequence: Int, signal: ReplacementBufferSignal)?
+    private var replacementBufferSignalSequence = 0
+
+    /// What the prepared replacement's render processor last reported
+    /// about its decoded ring buffer. `lowWater`/`recovered` carry the
+    /// buffered seconds ahead of the playhead at report time.
+    enum ReplacementBufferSignal: Equatable {
+        case lowWater(bufferedSeconds: Double)
+        case recovered(bufferedSeconds: Double)
+        case rebufferBegan
+        case rebufferEnded
+    }
+    private var activeReplacementFade:
+        ActiveReplacementFade?
+    private var replacementFadeTask:
+        Task<Void, Never>?
     private var envelopeTask:
         Task<Void, Never>?
     private var wantsPlayback = false
@@ -91,6 +155,14 @@ final class AutoMixDeckTransitionController {
     var hasPreparedTransition: Bool {
         preparedTransition != nil
             || activeTransition != nil
+    }
+
+    /// A same-song replacement is prepared on the standby deck or its
+    /// commit crossfade is still running. Deliberately separate from
+    /// `hasPreparedTransition`: the AutoMix clock must not start for it.
+    var hasPreparedReplacement: Bool {
+        preparedReplacement != nil
+            || activeReplacementFade != nil
     }
 
     private var standbyDeckIndex: Int {
@@ -105,6 +177,7 @@ final class AutoMixDeckTransitionController {
     deinit {
         envelopeTask?.cancel()
         volumeRampTask?.cancel()
+        replacementFadeTask?.cancel()
     }
 
     func prepare(
@@ -116,6 +189,12 @@ final class AutoMixDeckTransitionController {
         sampleSink: ((AVAudioPCMBuffer) -> Void)?
     ) async {
         guard plan.duration > 0 else { return }
+        // A same-song replacement owns the standby deck until it commits
+        // or is cancelled; an AutoMix preparation must not clear it from
+        // under the switch. The coordinator discards its incoming source
+        // when no transition ends up prepared.
+        guard preparedReplacement == nil,
+              activeReplacementFade == nil else { return }
         preparationGeneration += 1
         let generation = preparationGeneration
         clearStandbyDeck()
@@ -149,6 +228,25 @@ final class AutoMixDeckTransitionController {
         envelopeTask?.cancel()
         envelopeTask = nil
 
+        // A replacement that already committed keeps its deck, exactly
+        // like a handed-off AutoMix transition: only the fading outgoing
+        // deck is dropped, and the fade's completion still fires (once)
+        // so the player can release the outgoing resources. A merely
+        // prepared replacement loses only its standby deck.
+        var replacementCompletion: (@MainActor () -> Void)?
+        replacementFadeTask?.cancel()
+        replacementFadeTask = nil
+        if let fade = activeReplacementFade {
+            activeReplacementFade = nil
+            decks[fade.outgoingDeckIndex].clear()
+            replacementCompletion = fade.onCompleted
+        } else if let preparedReplacement {
+            decks[preparedReplacement.deckIndex].clear()
+        }
+        preparedReplacement = nil
+        replacementFailed = false
+        latestReplacementBufferSignal = nil
+
         if let activeTransition {
             // Once the incoming deck owns playback, cancelling a fade must
             // retain it rather than returning to the previous song.
@@ -178,6 +276,7 @@ final class AutoMixDeckTransitionController {
             wantsPlayback ? 1 : 0
         applyOutputVolumes()
         onTransitionProgress?(0)
+        replacementCompletion?()
     }
 
     func reset() {
@@ -188,6 +287,333 @@ final class AutoMixDeckTransitionController {
         activeDeckIndex = 0
         deckGains = [1, 0]
         applyOutputVolumes()
+    }
+
+    // MARK: Same-song replacement (seamless source switch)
+
+    /// Loads `source` muted and paused on the standby deck at `startAt`,
+    /// a position the playing deck has not reached yet, so the player can
+    /// wait for the live deck to arrive there and then commit. The
+    /// playing deck is not touched. Nil when an AutoMix transition or
+    /// another replacement owns the standby deck, when the load is
+    /// superseded (`cancel` during it), or when the item fails to open —
+    /// in every case the playing deck keeps playing.
+    func prepareReplacement(
+        _ source: PlaybackSource,
+        identifier: Int,
+        startAt: TimeInterval,
+        httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
+        cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
+        sampleSink: ((AVAudioPCMBuffer) -> Void)?
+    ) async -> PreparedReplacement? {
+        guard activeTransition == nil, preparedTransition == nil,
+              preparedReplacement == nil,
+              activeReplacementFade == nil else { return nil }
+        preparationGeneration += 1
+        let generation = preparationGeneration
+        clearStandbyDeck()
+        let deckIndex = standbyDeckIndex
+        let deck = decks[deckIndex]
+        deckGains[deckIndex] = 0
+        applyOutputVolumes()
+        deck.httpDataSink = httpDataSink
+        deck.cachedChunkReader = cachedChunkReader
+        deck.sampleSink = sampleSink
+        let ready = await deck.load(
+            source.url, identifier: identifier, startAt: startAt,
+            bufferDuration: source.bufferDuration,
+            startTimeout: source.url.isFileURL ? nil : StreamAttempts.noDataTimeout
+        )
+        // Superseded while loading: whoever cancelled (seek, track
+        // change, a newer preparation) already owns or cleared the
+        // standby deck, so nothing here may clear it again.
+        guard generation == preparationGeneration,
+              !Task.isCancelled, activeTransition == nil,
+              preparedTransition == nil,
+              preparedReplacement == nil,
+              activeReplacementFade == nil else { return nil }
+        guard ready, deck.isReady, deck.error == nil,
+              let itemID = deck.itemID else {
+            deck.clear()
+            deckGains[deckIndex] = 0
+            applyOutputVolumes()
+            return nil
+        }
+        let prepared = PreparedReplacement(
+            token: UUID(), identifier: identifier, deckIndex: deckIndex,
+            itemID: itemID, targetTime: startAt)
+        preparedReplacement = prepared
+        replacementFailed = false
+        latestReplacementBufferSignal = nil
+        return prepared
+    }
+
+    /// Hands playback to the prepared standby deck. `activeDeckIndex`
+    /// flips in this same turn, so the engine clock and deck callbacks
+    /// read the new deck from here on; the old deck then fades out over
+    /// `crossfade` seconds (linear gains: both decks carry the same
+    /// recording, so a constant-sum fade keeps the level) and is
+    /// cleared, firing `onCompleted` exactly once — also when a later
+    /// `cancel` cuts the fade short. With no crossfade, or while
+    /// paused, the old deck is cleared at once and the new deck keeps
+    /// the paused state. False when the preparation is stale or no
+    /// longer ready; nothing changes then.
+    @discardableResult
+    func commitReplacement(
+        _ prepared: PreparedReplacement,
+        crossfade: TimeInterval = 0.06,
+        wantsPlayback: Bool,
+        onCompleted: (@MainActor () -> Void)? = nil
+    ) -> Bool {
+        guard preparedReplacement?.token == prepared.token,
+              prepared.deckIndex == standbyDeckIndex,
+              activeTransition == nil, preparedTransition == nil,
+              activeReplacementFade == nil, !replacementFailed,
+              decks[prepared.deckIndex].itemID == prepared.itemID,
+              decks[prepared.deckIndex].isReady,
+              decks[prepared.deckIndex].error == nil,
+              decks[prepared.deckIndex].currentPlaybackTime != nil
+        else { return false }
+        let outgoingIndex = activeDeckIndex
+        let incomingIndex = prepared.deckIndex
+        preparedReplacement = nil
+        replacementFailed = false
+        latestReplacementBufferSignal = nil
+        self.wantsPlayback = wantsPlayback
+        activeDeckIndex = incomingIndex
+        if wantsPlayback {
+            decks[incomingIndex].play()
+        } else {
+            decks[incomingIndex].pause()
+        }
+        onActiveDeckChanged?()
+        guard wantsPlayback, crossfade > 0 else {
+            deckGains[outgoingIndex] = 0
+            deckGains[incomingIndex] = 1
+            applyOutputVolumes()
+            decks[outgoingIndex].clear()
+            onCompleted?()
+            return true
+        }
+        deckGains[outgoingIndex] = 1
+        deckGains[incomingIndex] = 0
+        applyOutputVolumes()
+        activeReplacementFade = ActiveReplacementFade(
+            token: prepared.token, outgoingDeckIndex: outgoingIndex,
+            incomingDeckIndex: incomingIndex, onCompleted: onCompleted)
+        let steps = max(Int((crossfade / 0.01).rounded()), 1)
+        let stepMilliseconds = max(
+            Int((crossfade * 1000 / Double(steps)).rounded()), 1)
+        replacementFadeTask = Task { @MainActor [weak self] in
+            for step in 1...steps {
+                try? await Task.sleep(
+                    for: .milliseconds(stepMilliseconds))
+                guard let self, !Task.isCancelled,
+                      self.activeReplacementFade?.token
+                        == prepared.token else { return }
+                let progress = Float(step) / Float(steps)
+                self.deckGains[outgoingIndex] = 1 - progress
+                self.deckGains[incomingIndex] = progress
+                self.applyOutputVolumes()
+            }
+            self?.finishReplacementFade(token: prepared.token)
+        }
+        return true
+    }
+
+    /// Rolls a running commit fade back to the outgoing deck when the
+    /// incoming deck fails inside the fade: the old deck becomes active
+    /// again at full gain (user volume is `baseVolume`, untouched by
+    /// the fade gains), the failed incoming deck is cleared and muted
+    /// before release so no fade tail of it can sound, and the fade
+    /// completion still fires exactly once. False when no fade is
+    /// running (already finished — the old deck is gone).
+    @discardableResult
+    func rollbackReplacementFade() -> Bool {
+        guard let fade = activeReplacementFade else { return false }
+        replacementFadeTask?.cancel()
+        replacementFadeTask = nil
+        activeReplacementFade = nil
+        deckGains[fade.incomingDeckIndex] = 0
+        deckGains[fade.outgoingDeckIndex] = 1
+        applyOutputVolumes()
+        decks[fade.incomingDeckIndex].pause()
+        decks[fade.incomingDeckIndex].clear()
+        activeDeckIndex = fade.outgoingDeckIndex
+        if wantsPlayback { decks[fade.outgoingDeckIndex].play() }
+        onActiveDeckChanged?()
+        fade.onCompleted?()
+        return true
+    }
+
+    private func finishReplacementFade(token: UUID) {
+        guard let fade = activeReplacementFade,
+              fade.token == token else { return }
+        activeReplacementFade = nil
+        replacementFadeTask = nil
+        decks[fade.outgoingDeckIndex].clear()
+        deckGains[fade.outgoingDeckIndex] = 0
+        deckGains[fade.incomingDeckIndex] = 1
+        applyOutputVolumes()
+        fade.onCompleted?()
+    }
+
+    /// Drops a prepared replacement, clearing only its standby deck; the
+    /// playing deck is untouched. With no argument, also invalidates a
+    /// preparation still loading. A committed replacement (fade running)
+    /// is not cancellable here — `cancel` owns that path and retains the
+    /// new deck.
+    func cancelReplacement(_ prepared: PreparedReplacement? = nil) {
+        if let prepared {
+            guard preparedReplacement?.token == prepared.token else {
+                return
+            }
+        } else {
+            guard activeTransition == nil, preparedTransition == nil,
+                  activeReplacementFade == nil else { return }
+        }
+        preparationGeneration += 1
+        if let current = preparedReplacement {
+            // Mute and pause before clearing: the deck's fade-out tail
+            // must not sound after release, and gains are only restored
+            // for the deck that remains active.
+            deckGains[current.deckIndex] = 0
+            applyOutputVolumes()
+            decks[current.deckIndex].pause()
+            decks[current.deckIndex].clear()
+        } else if prepared == nil {
+            clearStandbyDeck()
+        }
+        preparedReplacement = nil
+        replacementFailed = false
+        latestReplacementBufferSignal = nil
+        applyOutputVolumes()
+    }
+
+    /// Repositions the standby deck to a later alignment target. It
+    /// settles muted and paused there (its load never wanted playback);
+    /// `standbyPlaybackTime` stays nil while the seek settles.
+    @discardableResult
+    func seekStandby(
+        _ prepared: PreparedReplacement, to seconds: TimeInterval
+    ) -> Bool {
+        guard preparedReplacement?.token == prepared.token,
+              !replacementFailed,
+              decks[prepared.deckIndex].itemID == prepared.itemID,
+              decks[prepared.deckIndex].isReady else { return false }
+        deckGains[prepared.deckIndex] = 0
+        applyOutputVolumes()
+        // A seek flushes the decoded ring, so any buffer signal from
+        // the old position no longer describes this one.
+        latestReplacementBufferSignal = nil
+        decks[prepared.deckIndex].seek(to: max(seconds, 0))
+        return true
+    }
+
+    /// Where the standby deck actually settled; nil while its load/seek
+    /// is still settling, or when the preparation is stale.
+    func standbyPlaybackTime(
+        _ prepared: PreparedReplacement
+    ) -> TimeInterval? {
+        guard preparedReplacement?.token == prepared.token,
+              decks[prepared.deckIndex].itemID == prepared.itemID
+        else { return nil }
+        return decks[prepared.deckIndex].currentPlaybackTime
+    }
+
+    /// The prepared standby item is open and has not failed since.
+    /// This is item readiness only: a standby deck settles paused
+    /// after decoding as little as the post-seek grace frames, with
+    /// its source suspended, so readiness alone does not prove any
+    /// particular amount of audio is buffered ahead of its position.
+    /// Buffer readiness is proven separately, by rendering muted
+    /// (`beginReplacementBufferProof`) and watching the signals.
+    func replacementIsReady(_ prepared: PreparedReplacement) -> Bool {
+        preparedReplacement?.token == prepared.token
+            && !replacementFailed
+            && decks[prepared.deckIndex].itemID == prepared.itemID
+            && decks[prepared.deckIndex].isReady
+            && decks[prepared.deckIndex].error == nil
+    }
+
+    /// Starts the prepared standby deck rendering muted (its gain is
+    /// already 0) at the aligned position, so the player can verify
+    /// real buffered audio before committing: while it renders, its
+    /// source resumes downloading/decoding and its render processor
+    /// reports low water / rebuffering with the actual buffered
+    /// seconds. The active deck is untouched and keeps playing at
+    /// full gain throughout; both decks advance at rate 1 from the
+    /// aligned position, so alignment is preserved for the commit.
+    /// False when the preparation is stale or no longer ready.
+    @discardableResult
+    func beginReplacementBufferProof(
+        _ prepared: PreparedReplacement
+    ) -> Bool {
+        guard preparedReplacement?.token == prepared.token,
+              prepared.deckIndex == standbyDeckIndex,
+              activeTransition == nil, preparedTransition == nil,
+              activeReplacementFade == nil, !replacementFailed,
+              decks[prepared.deckIndex].itemID == prepared.itemID,
+              decks[prepared.deckIndex].isReady,
+              decks[prepared.deckIndex].error == nil,
+              decks[prepared.deckIndex].currentPlaybackTime != nil
+        else { return false }
+        deckGains[prepared.deckIndex] = 0
+        applyOutputVolumes()
+        latestReplacementBufferSignal = nil
+        decks[prepared.deckIndex].play()
+        return true
+    }
+
+    /// The prepared standby deck's playback state; `.loading` while it
+    /// is waiting for data (initial fill or a rebuffer), which is how
+    /// a muted proof deck that cannot sustain playback shows up.
+    /// Nil when the preparation is stale.
+    func replacementStandbyState(
+        _ prepared: PreparedReplacement
+    ) -> AudioPlaybackState? {
+        guard preparedReplacement?.token == prepared.token,
+              decks[prepared.deckIndex].itemID == prepared.itemID
+        else { return nil }
+        return decks[prepared.deckIndex].state
+    }
+
+    /// The latest buffer signal from the prepared standby deck, with
+    /// its sequence number; nil when none has arrived since the proof
+    /// began (or the preparation is stale). No low-water report over
+    /// a sustained rendering window is itself the signal that the
+    /// ring stayed at or above the render processor's low-water
+    /// level for that whole window.
+    func replacementBufferSignal(
+        _ prepared: PreparedReplacement
+    ) -> (sequence: Int, signal: ReplacementBufferSignal)? {
+        guard preparedReplacement?.token == prepared.token,
+              decks[prepared.deckIndex].itemID == prepared.itemID
+        else { return nil }
+        return latestReplacementBufferSignal
+    }
+
+    /// Records a buffer-health event from a non-active deck. Only the
+    /// prepared replacement's own load counts: events are stamped with
+    /// the load that produced them, so a late report from a previous
+    /// preparation (or an AutoMix standby) is dropped here.
+    func noteBufferEvent(_ event: AudioBufferEvent, fromDeck deckIndex: Int) {
+        guard let preparedReplacement,
+              preparedReplacement.deckIndex == deckIndex,
+              event.loadID == preparedReplacement.itemID else { return }
+        let signal: ReplacementBufferSignal
+        switch event.kind {
+        case let .lowWater(bufferedSeconds):
+            signal = .lowWater(bufferedSeconds: bufferedSeconds)
+        case let .waterRecovered(bufferedSeconds):
+            signal = .recovered(bufferedSeconds: bufferedSeconds)
+        case .rebufferBegan(_, _, _, _):
+            signal = .rebufferBegan
+        case .rebufferEnded(_, _):
+            signal = .rebufferEnded
+        }
+        replacementBufferSignalSequence += 1
+        latestReplacementBufferSignal = (replacementBufferSignalSequence, signal)
     }
 
     /// - Parameter rampDuration: glides `baseVolume` to the new level
@@ -600,6 +1026,21 @@ final class AutoMixDeckTransitionController {
         on deckIndex: Int,
         error: Error?
     ) {
+        // The fading outgoing deck of a committed replacement failing
+        // changes nothing: the new deck already owns playback.
+        if activeReplacementFade?.outgoingDeckIndex == deckIndex {
+            return
+        }
+        if let preparedReplacement,
+           preparedReplacement.deckIndex == deckIndex {
+            // Keep the deck for the player's poll to observe; it cancels
+            // the replacement and clears the standby deck itself. The
+            // playing deck must not hear about this failure.
+            replacementFailed = true
+            deckGains[deckIndex] = 0
+            applyOutputVolumes()
+            return
+        }
         guard let preparedTransition,
               preparedTransition.deckIndex
                 == deckIndex else {
@@ -619,13 +1060,19 @@ final class AutoMixDeckTransitionController {
     }
 
     private func clearStandbyDeck() {
-        guard activeTransition == nil else {
+        guard activeTransition == nil,
+              activeReplacementFade == nil else {
             return
         }
         let index = standbyDeckIndex
         decks[index].clear()
         deckGains[index] = 0
         preparedTransition = nil
+        if preparedReplacement?.deckIndex == index {
+            preparedReplacement = nil
+            replacementFailed = false
+            latestReplacementBufferSignal = nil
+        }
     }
 
     private func applyOutputVolumes() {

@@ -9,8 +9,9 @@ import os.log
 enum AudioSourceResolver {
     enum Purpose {
         case playback
-        /// Prefetch skips the platforms that fetch a whole file per request
-        /// (Qishui): it would download every song twice.
+        /// Prefetch asks Qishui too, but only to warm its 64 KB header
+        /// into the stream cache; the whole file is never downloaded
+        /// for prefetch (see PlaybackSourceResolver/QueuePrefetcher).
         case prefetch
     }
 
@@ -61,7 +62,8 @@ enum AudioSourceResolver {
 
     /// The other enabled platforms, asked at once for a track; never the
     /// track's own platform (asked as the official answer) or the custom
-    /// sources. Prefetch leaves out the platforms that fetch whole files.
+    /// sources. Prefetch includes whole-file platforms (Qishui) for
+    /// header warming only; their files are not downloaded whole.
     static func platformCandidates(_ query: AudioSourceQuery, excluding excluded: Set<AudioSourceID>,
                                    purpose: Purpose = .playback) async -> [any AudioSource] {
         let origin = AudioSourceID(platform: query.origin)
@@ -69,7 +71,6 @@ enum AudioSourceResolver {
         var usable: [any AudioSource] = []
         let plugins = await MainActor.run { PluginManager.shared.foreignAudioSources }
         for source in plugins + platformSources where source.id != origin && !excluded.contains(source.id) {
-            if purpose == .prefetch, wholeFileSources.contains(source.id) { continue }
             if let platform = source.id.platform, !enabled.contains(platform) { continue }
             if await source.isAvailable() { usable.append(source) }
         }
@@ -308,6 +309,15 @@ actor AudioSourceFailureMemory {
 /// A slow answer (`isSlow`: an encrypted file that has to be downloaded whole
 /// before it plays) does not win at once even at the expected tier: for
 /// `slowGrace` seconds the race looks on for one that plays straight away.
+///
+/// Stepped relaxation (`steppedRelaxationEnabled`): when no answer meets the
+/// expected tier, the acceptable floor drops one tier `relaxFirstStep`
+/// seconds into the race and one more every `relaxStepInterval` seconds, and
+/// the best answer so far wins as soon as it reaches the floor, instead of
+/// waiting out the whole window. An answer meeting the expected tier still
+/// wins at once (a slow one after `slowGrace`, as before), and a relaxed
+/// winner is not upgraded afterwards. The spatial goal does not relax: it
+/// keeps waiting `spatialWindow` for the spatial mix.
 enum QualityRace {
     /// How long a ready answer below the expected tier waits for a better one.
     static let window: TimeInterval = 6
@@ -320,6 +330,13 @@ enum QualityRace {
     static let nestedLead: TimeInterval = 0.2
     /// How often a waiting race looks at its deadline, which may be pulled in.
     static let deadlinePoll: Duration = .milliseconds(100)
+    /// Stepped relaxation of the acceptable tier while the expected tier has
+    /// not arrived. Turning this off restores the plain window behaviour.
+    static let steppedRelaxationEnabled = true
+    /// How long the expected tier is waited for before the floor first drops.
+    static let relaxFirstStep: TimeInterval = 1
+    /// How often the floor drops one more tier after that.
+    static let relaxStepInterval: TimeInterval = 0.5
 
     /// When a race stops waiting for a better tier. It can be pulled in, never
     /// pushed out. A race nested in another (the custom sources inside
@@ -352,6 +369,60 @@ enum QualityRace {
         }
     }
 
+    /// A track-change guard bound to one playback resolution: the owner
+    /// creates one generation per resolution, every race that resolution
+    /// runs (the outer race and the custom sources' nested rounds alike)
+    /// shares it, and starting the next playback resolution `advance()`s
+    /// the previous one. Advancing retires the generation for good: a race
+    /// that starts after the advance snapshots the new value yet is still
+    /// not current, so a superseded resolution can never submit a winner,
+    /// not even from a retry race it starts late. A race with no shared
+    /// generation makes its own private one and advances that when the
+    /// race task is cancelled; cancelling a race never advances a shared
+    /// generation, so calling off a nested round (an outer winner, a
+    /// timeout) cannot poison the resolution's other races or its retry.
+    final class Generation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        private var retired = false
+
+        func snapshot() -> Int {
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return self.value
+        }
+
+        func advance() {
+            self.lock.lock()
+            self.value += 1
+            self.retired = true
+            self.lock.unlock()
+        }
+
+        func isCurrent(_ snapshot: Int) -> Bool {
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return !self.retired && self.value == snapshot
+        }
+    }
+
+    /// The generation of the playback resolution running in this task, set
+    /// by `PlaybackSourceResolver` around the whole resolution. Child
+    /// tasks inherit it, so the custom sources' nested races share the
+    /// resolution's generation without it being threaded through every
+    /// resolver in between. Nil outside a playback resolution (prefetch
+    /// binds its own, unshared one the same way).
+    @TaskLocal static var boundGeneration: Generation?
+
+    /// The lowest tier rank a relaxed race accepts `elapsed` seconds in:
+    /// the needed rank until `relaxFirstStep`, then one rank lower every
+    /// `relaxStepInterval`, never below the lowest tier.
+    private static func relaxedFloor(neededRank: Int, elapsed: TimeInterval) -> Int {
+        guard elapsed >= Self.relaxFirstStep else { return neededRank }
+        let stepsDown = 1 + Int((elapsed - Self.relaxFirstStep) / Self.relaxStepInterval)
+        return max(0, neededRank - stepsDown)
+    }
+
     enum Answer<T: Sendable>: Sendable {
         case found(T, AudioQuality?)
         /// The reason, and whatever the source returned that still matters.
@@ -380,12 +451,18 @@ enum QualityRace {
                         spatial: settings.preferSpatialAudio)
         }
 
+        /// The lowest tier rank that meets this goal's tier: the wanted tier
+        /// itself when strict, otherwise no higher than high-resolution
+        /// lossless, where custom sources top out.
+        var neededRank: Int {
+            let wantedRank = DownloadSourceSearch.rank(self.wanted)
+            return self.strict ? wantedRank : min(wantedRank, DownloadSourceSearch.rank(.hires))
+        }
+
         /// The tier alone; the spatial mix is judged separately.
         func meetsTier(_ served: AudioQuality?) -> Bool {
             guard let served else { return false }
-            let wantedRank = DownloadSourceSearch.rank(wanted)
-            let needed = strict ? wantedRank : min(wantedRank, DownloadSourceSearch.rank(.hires))
-            return DownloadSourceSearch.rank(served) >= needed
+            return DownloadSourceSearch.rank(served) >= self.neededRank
         }
 
         /// Wins at once: the spatial mix when it is wanted, else the tier.
@@ -405,6 +482,28 @@ enum QualityRace {
         case hedge(Int)
         /// A slow answer has waited long enough for a quick one.
         case graceEnded
+        /// The acceptable floor drops one more tier.
+        case relax
+    }
+
+    /// Set from a race's cancellation handler, which may run on another
+    /// thread, and read once the race has joined its entries: a cancelled
+    /// race submits no winner, without advancing a shared generation.
+    private final class CancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+
+        func set() {
+            lock.lock()
+            value = true
+            lock.unlock()
+        }
+
+        var isSet: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
     }
 
     /// Collects race events from unstructured tasks into a stream.
@@ -432,10 +531,11 @@ enum QualityRace {
         initial: Int = .max,
         hedge: TimeInterval? = nil,
         slowGrace: TimeInterval = QualityRace.slowGrace,
-        isSlow: (@Sendable (T) -> Bool)? = nil
+        isSlow: (@Sendable (T) -> Bool)? = nil,
+        generation: Generation? = nil
     ) async -> (winner: Int?, answers: [Answer<T>?]) {
         await run(entries, goal: Goal(wanted: wanted), window: window, initial: initial, hedge: hedge,
-                  slowGrace: slowGrace, isSlow: isSlow)
+                  slowGrace: slowGrace, isSlow: isSlow, generation: generation)
     }
 
     /// When nothing wins at once: the spatial mix if it was wanted and came,
@@ -447,6 +547,13 @@ enum QualityRace {
     ///   - catchUp: once the first `lead` entries have all answered and one
     ///     of them has a stream, the others have at most `seconds` more to
     ///     beat it, rather than the rest of the window.
+    ///   - generation: the owning resolution's generation, advanced by
+    ///     the owner when the next playback resolution supersedes it; a
+    ///     race whose generation has moved on submits no winner. Without
+    ///     one, the task's `boundGeneration` is shared the same way, and
+    ///     with neither the race makes a private generation that
+    ///     cancelling the race task advances. Cancelling a race never
+    ///     advances a shared generation.
     static func run<T: Sendable>(
         _ entries: [@Sendable () async -> Answer<T>],
         goal: Goal,
@@ -456,10 +563,27 @@ enum QualityRace {
         hedge: TimeInterval? = nil,
         catchUp: (lead: Int, seconds: TimeInterval)? = nil,
         slowGrace: TimeInterval = QualityRace.slowGrace,
-        isSlow: (@Sendable (T) -> Bool)? = nil
+        isSlow: (@Sendable (T) -> Bool)? = nil,
+        generation: Generation? = nil
     ) async -> (winner: Int?, answers: [Answer<T>?]) {
         guard !entries.isEmpty else { return (nil, []) }
         let deadline = shared ?? Deadline(after: window)
+        // An explicit generation wins over the bound one; either is shared
+        // with the owning resolution and must survive this race being
+        // called off. Only a generation made here is private to the race.
+        let sharedGeneration = generation ?? Self.boundGeneration
+        let activeGeneration = sharedGeneration ?? Generation()
+        let generationSnapshot = activeGeneration.snapshot()
+        // The owning resolution was already superseded: ask nobody.
+        guard activeGeneration.isCurrent(generationSnapshot) else {
+            return (nil, Array(repeating: nil, count: entries.count))
+        }
+        let cancelled = CancelFlag()
+        let raceStart = ContinuousClock.now
+        // Stepped relaxation applies to the tier alone; the spatial goal
+        // keeps its spatial window, and a goal already at the lowest tier
+        // has nothing to relax to.
+        let relaxes = Self.steppedRelaxationEnabled && !goal.spatial && goal.neededRank > 0
         // Unstructured tasks feeding a stream, not a task group: group
         // child-result delivery can abort in newer-compiler builds.
         let sink = EventSink<T>()
@@ -468,6 +592,20 @@ enum QualityRace {
         func spawn(_ work: @escaping @Sendable () async -> Event<T>) {
             pending += 1
             sink.spawn(work)
+        }
+        // One relaxation tick at a time, until the floor reaches the lowest
+        // tier; the tick only wakes the race, the floor itself is judged
+        // from the elapsed time, so an answer landing after a drop wins on
+        // arrival rather than at the next tick.
+        var relaxStep = 0
+        func spawnRelaxTick() {
+            guard relaxes, relaxStep < goal.neededRank else { return }
+            let delay = relaxStep == 0 ? QualityRace.relaxFirstStep : QualityRace.relaxStepInterval
+            relaxStep += 1
+            spawn {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+                return .relax
+            }
         }
         var started = 0
         var hedgeRound = 0
@@ -493,10 +631,11 @@ enum QualityRace {
             }
             return .windowEnded
         }
+        spawnRelaxTick()
 
         var answers: [Answer<T>?] = Array(repeating: nil, count: entries.count)
         var remaining = entries.count
-        var best: (index: Int, rank: Int)?
+        var best: (index: Int, rank: Int, tierRank: Int?)?
         var windowEnded = false
         var graceStarted = false
         var graceEnded = false
@@ -506,6 +645,8 @@ enum QualityRace {
         await withTaskCancellationHandler {
             race: for await event in stream {
                 pending -= 1
+                // The track moved on: submit nothing from this race.
+                guard activeGeneration.isCurrent(generationSnapshot) else { break race }
                 var startNext = 0
                 switch event {
                 case .answered(let index, let answer):
@@ -522,7 +663,9 @@ enum QualityRace {
                         var rank = goal.meets(served) ? 200 : goal.meetsTier(served) ? 100
                             : (served.map(DownloadSourceSearch.rank) ?? -1) * 2
                         if !slow { rank += 1 }
-                        if best == nil || rank > best!.rank { best = (index, rank) }
+                        if best == nil || rank > best!.rank {
+                            best = (index, rank, served.map(DownloadSourceSearch.rank))
+                        }
                         if slow, goal.meets(served), !graceStarted {
                             graceStarted = true
                             spawn {
@@ -541,8 +684,23 @@ enum QualityRace {
                     graceEnded = true
                 case .hedge(let round):
                     startNext = round == hedgeRound ? 1 : 0
+                case .relax:
+                    spawnRelaxTick()
                 }
                 if graceEnded, let best, best.rank >= 200 { outcome = (best.index, answers); break race }
+                // Stepped relaxation: the best answer so far wins once it
+                // reaches the dropped floor, without waiting out the window
+                // or starting further entries. A goal-meeting answer (rank
+                // 200, the slow one still in its grace) never wins this way.
+                if relaxes, let best, best.rank < 200, let tierRank = best.tierRank {
+                    let elapsed = raceStart.duration(to: ContinuousClock.now).components
+                    let seconds = TimeInterval(elapsed.seconds)
+                        + TimeInterval(elapsed.attoseconds) / 1_000_000_000_000_000_000
+                    if tierRank >= QualityRace.relaxedFloor(neededRank: goal.neededRank, elapsed: seconds) {
+                        outcome = (best.index, answers)
+                        break race
+                    }
+                }
                 if let catchUp, !caughtUp, best != nil, leadAnswered >= min(catchUp.lead, entries.count) {
                     caughtUp = true
                     deadline.pull(to: ContinuousClock.now + .seconds(max(0, catchUp.seconds)))
@@ -567,6 +725,14 @@ enum QualityRace {
         } onCancel: {
             // Only end the stream here: onCancel can run on another thread,
             // and the post-loop finish() cancels the tasks on this thread.
+            // The flag keeps this race from submitting a winner. A private
+            // generation is advanced as well; a shared one is not, since
+            // this race being called off (an outer winner, a timeout) says
+            // nothing about the owning resolution, whose other races and
+            // retry must stay current. Only the owner advances a shared
+            // generation, when the next playback resolution supersedes it.
+            cancelled.set()
+            if sharedGeneration == nil { activeGeneration.advance() }
             sink.continuation?.finish()
         }
         sink.finish()
@@ -577,6 +743,9 @@ enum QualityRace {
         // promptly: they check cancellation per step and their waits
         // resume on cancel.
         for task in sink.tasks { await task.value }
+        // Submit the winner only if this race was not called off and its
+        // generation is still the current one.
+        guard !cancelled.isSet, activeGeneration.isCurrent(generationSnapshot) else { return (nil, answers) }
         return outcome ?? (best?.index, answers)
     }
 }

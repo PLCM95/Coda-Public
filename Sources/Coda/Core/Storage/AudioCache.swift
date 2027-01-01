@@ -141,6 +141,13 @@ actor AudioCache {
     }
 
     private var leases: [UUID: URL] = [:]
+    /// Bytes each active write has reserved against the budget, keyed by
+    /// session id. A writer reserves its file's total length before
+    /// downloading fill chunks, so concurrent writers cannot each pass
+    /// a size check and together exceed the limit; the reservation is
+    /// released on commit/discard. Unreserved active partials still
+    /// count at their allocated size in `enforce`.
+    private var writeReservations: [UUID: Int64] = [:]
     private var clearAfterRelease: Set<URL> = []
     private var maximumSizeMB = AudioCache.defaultMaximumSizeMB
     private var index: [Int: IndexedEntry]?
@@ -377,6 +384,7 @@ actor AudioCache {
         }
         guard byteCount > 0 else {
             activeWrites.removeValue(forKey: session.id)
+            writeReservations.removeValue(forKey: session.id)
             clearAfterWrite.remove(session.id)
             try removePartialFile(at: session.partialFileURL)
             throw AudioCacheError.emptyFile
@@ -388,6 +396,7 @@ actor AudioCache {
             return .rejectedForCurrentLimit
         }
         activeWrites.removeValue(forKey: session.id)
+        writeReservations.removeValue(forKey: session.id)
         clearAfterWrite.remove(session.id)
 
         try ensureDirectories()
@@ -470,8 +479,65 @@ actor AudioCache {
         return .retained(entry: entry, leaseID: leaseID)
     }
 
+    /// Reserves `totalBytes` of the budget for an active write before it
+    /// downloads fill chunks. Completed entries, other writes'
+    /// reservations and unreserved active partials all count; unleased
+    /// LRU entries are evicted to make room, leased (playing / standby /
+    /// rollback-protected) files never are. False when it cannot fit:
+    /// the caller must not start the download, and the failed attempt
+    /// leaves no reservation behind — any reservation the session
+    /// already held is restored, so a ghost claim never eats budget
+    /// that later writes could have used. Re-reserving the same
+    /// session replaces its reservation only on success.
+    func reserveWrite(_ session: AudioCacheWriteSession, totalBytes: Int64,
+                      maximumSizeMB: Int) -> Bool {
+        guard activeWrites[session.id] != nil, totalBytes > 0 else { return false }
+        self.maximumSizeMB = max(maximumSizeMB, 0)
+        let maximumBytes = Int64(self.maximumSizeMB) * 1_000_000
+        guard totalBytes <= maximumBytes else { return false }
+        // No suspension points below (actor-isolated, synchronous), so
+        // nothing can interleave between writing the tentative
+        // reservation and rolling it back on failure.
+        let previousReservation = writeReservations[session.id]
+        writeReservations[session.id] = totalBytes
+        do {
+            try enforce(maximumBytes: maximumBytes, protecting: session.id)
+        } catch {
+            // Without a completed enforce the budget is unproven
+            // (the index may not even be built), so fail closed
+            // instead of trusting a partial byte count.
+            print("Audio cache could not enforce its size limit for a reservation: \(error)")
+            writeReservations[session.id] = previousReservation
+            return false
+        }
+        guard budgetBytes(excludingReservation: nil) <= maximumBytes else {
+            // Assigning nil removes the key: a first-time failure
+            // leaves no reservation, a failed re-reservation keeps
+            // the claim that was already in force.
+            writeReservations[session.id] = previousReservation
+            return false
+        }
+        return true
+    }
+
+    /// Completed indexed bytes plus every active write's claim: its
+    /// reservation when it has one, otherwise its partial file's
+    /// allocated size. `.part` files are never free.
+    private func budgetBytes(excludingReservation excluded: UUID?) -> Int64 {
+        var bytes = totalIndexedBytes
+        for (id, session) in activeWrites {
+            if let reserved = writeReservations[id] {
+                if id != excluded { bytes += reserved }
+            } else {
+                bytes += (try? allocatedSize(of: session.partialFileURL)) ?? 0
+            }
+        }
+        return bytes
+    }
+
     func discard(_ session: AudioCacheWriteSession) throws {
         activeWrites.removeValue(forKey: session.id)
+        writeReservations.removeValue(forKey: session.id)
         clearAfterWrite.remove(session.id)
         try removePartialFile(at: session.partialFileURL)
     }
@@ -509,12 +575,21 @@ actor AudioCache {
         }
     }
 
-    private func enforce(maximumBytes: Int64) throws {
+    private func enforce(maximumBytes: Int64, protecting protectedSession: UUID? = nil) throws {
         let map = try ensureIndex()
-        guard totalIndexedBytes > maximumBytes else { return }
-        var bytes = totalIndexedBytes
+        // Active writes count too: reservations at their reserved total,
+        // unreserved partials at allocated size. Leased files (playing,
+        // standby, rollback-protected) are never evicted; if only leased
+        // files and active writes remain over budget, they stay and the
+        // next reservation simply fails.
+        var bytes = budgetBytes(excludingReservation: nil)
+        guard bytes > maximumBytes else { return }
         for item in map.values.sorted(by: { $0.modifiedAt < $1.modifiedAt }) where bytes > maximumBytes {
             guard !leases.values.contains(item.entry.fileURL) else { continue }
+            // Never evict the reserving track's own existing copy to make
+            // room for its replacement; commit supersedes it atomically.
+            if let protectedSession,
+               activeWrites[protectedSession]?.trackID == item.entry.metadata.trackID { continue }
             try removeEntry(item.entry)
             bytes -= item.allocatedBytes
         }

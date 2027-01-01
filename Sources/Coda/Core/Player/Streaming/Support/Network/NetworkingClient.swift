@@ -62,6 +62,9 @@ final class NetworkingClient {
     weak var delegate: NetworkSessionDelegate?
     let networkQueue: DispatchQueue
     private let httpDataSink: ((HTTPAudioDataChunk) -> Void)?
+    /// The same cache sink, for the segmented playback stream, which
+    /// runs its own session and feeds chunks as they arrive.
+    var segmentedSink: ((HTTPAudioDataChunk) -> Void)? { httpDataSink }
     let cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)?
 
     var tasksLock = UnfairLock()

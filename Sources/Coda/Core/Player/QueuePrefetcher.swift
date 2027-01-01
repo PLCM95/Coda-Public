@@ -165,8 +165,7 @@ final class QueuePrefetcher {
                         continuation.resume(throwing: URLError(.badServerResponse))
                         return
                     }
-                    let kept = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(UUID().uuidString)
+                    let kept = TemporaryFiles.scratchFileURL()
                     do {
                         try FileManager.default.moveItem(at: url, to: kept)
                         continuation.resume(returning: (kept, response))
@@ -512,7 +511,7 @@ final class QueuePrefetcher {
         if source.url.isFileURL {
             // A decrypted copy is already on disk; the cache keeps its own,
             // since the decrypted copies are pruned on their own schedule.
-            temporary = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            temporary = TemporaryFiles.scratchFileURL()
             try fileManager.copyItem(at: source.url, to: temporary)
             contentType = nil
         } else {
@@ -552,7 +551,7 @@ final class QueuePrefetcher {
             }
             if let lock {
                 defer { try? fileManager.removeItem(at: downloaded) }
-                let plain = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                let plain = TemporaryFiles.scratchFileURL()
                 let decrypt = Task.detached(priority: .utility) { try lock.decryptFile(downloaded, to: plain) }
                 let container = try await withTaskCancellationHandler { try await decrypt.value } onCancel: { decrypt.cancel() }
                 temporary = plain
@@ -619,8 +618,9 @@ final class QueuePrefetcher {
         return CachingAudioResourceLoader.resourceContentType(for: value) == nil ? nil : value
     }
 
-    /// The stream playback would choose for the song (`PlaybackSourceResolver`),
-    /// without Qishui, which downloads whole files. Trial fragments are left
+    /// The stream playback would choose for the song (`PlaybackSourceResolver`).
+    /// A Qishui winner only warms its header (inside the resolve) and is
+    /// not downloaded into the cache. Trial fragments are left
     /// to playback, which knows how to fall back. An encrypted custom-source
     /// file arrives as its decrypted local copy, which the cache takes as it is.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
@@ -648,6 +648,12 @@ final class QueuePrefetcher {
         let resolution = await CustomSourcePriority.$current.withValue(.prefetch) {
             await PlaybackSourceResolver.resolve(track, excluding: excluded, purpose: .prefetch,
                                                  goalOverride: goalOverride)
+        }
+        // Qishui: header already warmed by the resolve; prefetch never
+        // downloads the whole encrypted file into the cache.
+        if let resolvedURL = resolution.external?.url ?? resolution.url,
+           ContentDecryption.scheme(of: resolvedURL) == .qishui {
+            return nil
         }
         if let source = resolution.external {
             let byteCount = source.url.isFileURL
@@ -937,8 +943,7 @@ private final class PrefetchTransfer: NSObject, URLSessionDataDelegate, @uncheck
         default:
             // Let the caller see the refusal status; no body is kept.
             completionHandler(.cancel)
-            let empty = FileManager.default.temporaryDirectory
-                .appendingPathComponent(UUID().uuidString)
+            let empty = TemporaryFiles.scratchFileURL()
             FileManager.default.createFile(atPath: empty.path, contents: nil)
             finish(.success((empty, http)))
         }
@@ -999,8 +1004,7 @@ private final class PrefetchTransfer: NSObject, URLSessionDataDelegate, @uncheck
             : HTTPURLResponse(url: http.url ?? request.url ?? partialURL, statusCode: 200,
                               httpVersion: nil,
                               headerFields: http.mimeType.map { ["Content-Type": $0] }) ?? http
-        let kept = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
+        let kept = TemporaryFiles.scratchFileURL()
         do {
             try FileManager.default.moveItem(at: partialURL, to: kept)
             try? FileManager.default.removeItem(at: metadataURL)

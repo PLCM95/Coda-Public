@@ -1465,8 +1465,8 @@ final class DownloadManager: ObservableObject {
         }
         #endif
 
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cached-import-\(UUID().uuidString).\(cached.format.rawValue)")
+        let tempURL = TemporaryFiles.scratchFileURL(
+            name: "cached-import-\(UUID().uuidString).\(cached.format.rawValue)")
         defer {
             if FileManager.default.fileExists(atPath: tempURL.path) {
                 try? FileManager.default.removeItem(at: tempURL)

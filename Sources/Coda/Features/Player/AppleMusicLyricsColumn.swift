@@ -1,4 +1,5 @@
 import Combine
+import Foundation
 import SwiftUI
 
 private struct NowPlayingLyricsPresentedKey: EnvironmentKey {
@@ -43,6 +44,146 @@ extension EnvironmentValues {
 }
 #endif
 
+/// Traditional → Simplified conversion for lyric *display* only, shared by
+/// the three lyric renderers (this column, `LyricsPanel`, desktop lyrics).
+///
+/// The stored lyrics are never touched: each renderer asks for a converted
+/// copy of the line it is about to draw, so the lyrics cache, the
+/// lock-screen line (`NowPlayingManager` reads `player.lyrics` directly)
+/// and the island keep the original text. Results are memoised by source
+/// string — rows re-render on every line change and must not re-run the
+/// ICU transform each time — with the same lock-plus-cap shape as
+/// `AudioPlaybackFormat`'s cache.
+enum LyricSimplifiedDisplay {
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cache: [String: String] = [:]
+    private nonisolated(unsafe) static var cacheBytes = 0
+    /// A song is a few hundred short lines, so 512 entries / 256 KiB of
+    /// key+value text is several songs' worth; both caps only guard a
+    /// long session hopping between many traditional-lyric tracks.
+    private static let cacheLimit = 512
+    private static let cacheByteLimit = 256 * 1024
+
+    /// Japanese text must not be Simplified-converted: its kanji would
+    /// be rewritten (愛→爱). ParsedLyrics carries no language metadata,
+    /// so kana presence is the signal — hiragana, katakana, halfwidth
+    /// katakana and the prolonged sound mark.
+    static func containsKana(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x3040...0x30FF).contains(scalar.value)
+                || (0x31F0...0x31FF).contains(scalar.value)
+                || (0xFF66...0xFF9D).contains(scalar.value)
+        }
+    }
+
+    static func text(_ original: String, enabled: Bool) -> String {
+        guard enabled, !original.isEmpty, !containsKana(original) else { return original }
+        cacheLock.lock()
+        let cached = cache[original]
+        cacheLock.unlock()
+        if let cached { return cached }
+        let converted = original.applyingTransform(
+            StringTransform("Traditional-Simplified"), reverse: false) ?? original
+        cacheLock.lock()
+        let entryBytes = original.utf8.count + converted.utf8.count
+        if cache.count >= cacheLimit || cacheBytes + entryBytes > cacheByteLimit {
+            cache.removeAll(keepingCapacity: true)
+            cacheBytes = 0
+        }
+        if entryBytes <= cacheByteLimit {
+            if let replaced = cache[original] {
+                cacheBytes -= original.utf8.count + replaced.utf8.count
+            }
+            cache[original] = converted
+            cacheBytes += entryBytes
+        }
+        cacheLock.unlock()
+        return converted
+    }
+
+    /// Whether converting would change anything on screen for these lyrics.
+    /// Drives the 「歌词转简体」 button's visibility the way `hasTranslation`
+    /// drives the translation button: no traditional text, no button.
+    /// Independent of the setting, so the button stays reachable to switch
+    /// conversion back on.
+    static func hasTraditionalText(_ lyrics: ParsedLyrics?) -> Bool {
+        guard let lyrics else { return false }
+        // A Japanese song (kana anywhere) never converts, so no button.
+        if lyrics.lines.contains(where: { containsKana($0.text) }) { return false }
+        return lyrics.lines.contains { line in
+            Self.text(line.text, enabled: true) != line.text
+                || (line.translation.map { Self.text($0, enabled: true) != $0 } ?? false)
+                || (line.background.map { Self.text($0.text, enabled: true) != $0.text } ?? false)
+        }
+    }
+
+    /// A display copy of `line` with its sung text, translation and
+    /// background vocals converted. Romaji is latin already and rides along
+    /// untouched; furigana base text converts with the line so the ruby
+    /// renderer cannot resurrect the original glyphs. Returns `line` itself
+    /// when conversion is off or changes nothing, keeping row identity (and
+    /// the equatable-row fast path) intact.
+    static func line(_ line: LyricLine, enabled: Bool) -> LyricLine {
+        // Furigana ruby or kana anywhere in the line marks it Japanese:
+        // leave the whole line (kanji included) untouched.
+        guard enabled, line.furigana == nil, !containsKana(line.text),
+              !(line.translation.map(containsKana) ?? false),
+              !(line.background.map { containsKana($0.text) } ?? false)
+        else { return line }
+        let convertedText = Self.text(line.text, enabled: true)
+        let convertedTranslation = line.translation.map { Self.text($0, enabled: true) }
+        let convertedBackground = line.background.map { Self.convertedBackground($0) }
+        guard convertedText != line.text || convertedTranslation != line.translation
+                || convertedBackground != line.background else { return line }
+        return LyricLine(
+            id: line.id, time: line.time, text: convertedText,
+            translation: convertedTranslation, romaji: line.romaji,
+            furigana: line.furigana?.map {
+                RubySegment(Self.text($0.text, enabled: true), ruby: $0.ruby)
+            },
+            words: Self.words(line.words, originalText: line.text, convertedText: convertedText),
+            background: convertedBackground, agent: line.agent)
+    }
+
+    private static func convertedBackground(_ background: LyricBackground) -> LyricBackground {
+        let convertedText = Self.text(background.text, enabled: true)
+        let convertedTranslation = background.translation.map { Self.text($0, enabled: true) }
+        guard convertedText != background.text
+                || convertedTranslation != background.translation else { return background }
+        return LyricBackground(
+            text: convertedText,
+            words: Self.words(background.words, originalText: background.text,
+                              convertedText: convertedText),
+            translation: convertedTranslation)
+    }
+
+    /// Karaoke timings for the converted text. The transform is
+    /// character-for-character in practice, so when the counts line up the
+    /// converted line is sliced by each word's character count — the words
+    /// then join back to exactly the displayed text, which the wipe's
+    /// per-character alphas rely on. Any mismatch falls back to converting
+    /// each word on its own.
+    private static func words(
+        _ words: [LyricWord]?, originalText: String, convertedText: String
+    ) -> [LyricWord]? {
+        guard let words else { return nil }
+        guard convertedText.count == originalText.count,
+              words.map(\.text).joined() == originalText else {
+            return words.map {
+                LyricWord(text: Self.text($0.text, enabled: true),
+                          start: $0.start, duration: $0.duration)
+            }
+        }
+        var index = convertedText.startIndex
+        return words.map { word in
+            let end = convertedText.index(index, offsetBy: word.text.count)
+            defer { index = end }
+            return LyricWord(text: String(convertedText[index..<end]),
+                             start: word.start, duration: word.duration)
+        }
+    }
+}
+
 /// Playback following uses the MeloX line-position cascade. The native scroll
 /// view still owns browsing, hit testing and accessibility.
 struct AppleMusicLyricsColumn: View {
@@ -52,7 +193,15 @@ struct AppleMusicLyricsColumn: View {
     /// (and diff every row) on unrelated updates such as volume or buffering.
     private var player: PlayerService { .shared }
     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
-    @ObservedObject private var blurGate = LyricBlurGate.shared
+    /// Plain reference, not observed: the column only reads `suppressed`
+    /// at follow time and writes `lyricsPresented`. Observing the gate
+    /// re-ran this whole body on every held/suppressed flip; rows still
+    /// observe it for their blur, as in beta3.
+    private var blurGate: LyricBlurGate { .shared }
+    /// Built on appear / lyrics change, never in `init`: the parent
+    /// recreates this struct often and an eager build would run each
+    /// time even though `@State` keeps only the first value.
+    @State private var rowCache: LyricRowCache?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nowPlayingLyricsPresented) private var isPresented
     #if os(iOS)
@@ -195,8 +344,19 @@ struct AppleMusicLyricsColumn: View {
     var body: some View {
         GeometryReader { viewport in
             let fontSize = primaryFontSize(width: viewport.size.width)
-            let interlude = LyricInterlude.window(
-                lines: lyrics.lines, activeIndex: cursor.activeIndex)
+            // Precomputed rows (line + interlude window above it + focus
+            // time), rebuilt only when the lyrics change; the body just
+            // slices the cache instead of re-enumerating every line and
+            // re-deriving the interlude window per render.
+            let rows: [LyricColumnRowData]
+            if let rowCache, rowCache.matches(lyrics) {
+                rows = rowCache.rows
+            } else {
+                rows = LyricRowCache(lyrics: lyrics).rows
+            }
+            let interlude: LyricInterludeWindow? = cursor.activeIndex.flatMap { active in
+                rows.indices.contains(active + 1) ? rows[active + 1].interludeAbove : nil
+            } ?? (cursor.activeIndex == nil ? rows.first?.interludeAbove : nil)
             // Duet overlap: another active voice still singing into the
             // gap suppresses the dots until it finishes.
             let interludeSuppressedUntil = interlude.map { window in
@@ -209,7 +369,9 @@ struct AppleMusicLyricsColumn: View {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 25 * fontSize / 36) {
                         Color.clear.frame(height: anchorY(height: viewport.size.height) + overscan)
-                        ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
+                        ForEach(rows, id: \.line.id) { row in
+                            let index = row.index
+                            let line = row.line
                             AppleMusicLyricRow(
                                 line: line,
                                 isActive: (isPresented ? cursor.activeIndices : displayedActiveIndices).contains(index),
@@ -406,6 +568,9 @@ struct AppleMusicLyricsColumn: View {
                     if reduced { movement = nil }
                 }
                 .onAppear {
+                    if !(rowCache?.matches(lyrics) ?? false) {
+                        rowCache = LyricRowCache(lyrics: lyrics)
+                    }
                     blurGate.lyricsPresented = isPresented
                     activeIndex = cursor.activeIndex
                     displayedActiveIndices = cursor.activeIndices
@@ -468,7 +633,8 @@ struct AppleMusicLyricsColumn: View {
                     seekFeedback = nil
                     follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
                 }
-                .onChange(of: lyrics) { _ in
+                .onChange(of: lyrics) { newLyrics in
+                    rowCache = LyricRowCache(lyrics: newLyrics)
                     seekFeedback = nil
                     if isPresented {
                         positionOnEntry(proxy: proxy, height: viewport.size.height)
@@ -721,6 +887,53 @@ struct AppleMusicLyricsColumn: View {
                 try await Task.sleep(for: .seconds(min(max(remaining, 0.05), 0.5)))
             } catch { return }
         }
+    }
+}
+
+/// One precomputed lyric row: the line, the interlude window whose dots
+/// sit above it (if the gap before it is long enough), and its focus
+/// time. Built once per lyrics change, not per body render.
+private struct LyricColumnRowData {
+    let index: Int
+    let line: LyricLine
+    let interludeAbove: LyricInterludeWindow?
+    let focusTime: TimeInterval
+}
+
+private struct LyricRowCache {
+    let rows: [LyricColumnRowData]
+    private let fingerprint: [Double]
+
+    init(lyrics: ParsedLyrics) {
+        rows = lyrics.lines.enumerated().map { index, line in
+            LyricColumnRowData(
+                index: index, line: line,
+                interludeAbove: LyricInterlude.window(
+                    lines: lyrics.lines, activeIndex: index == 0 ? nil : index - 1),
+                focusTime: line.time)
+        }
+        fingerprint = Self.fingerprint(of: lyrics)
+    }
+
+    func matches(_ lyrics: ParsedLyrics) -> Bool {
+        fingerprint == Self.fingerprint(of: lyrics)
+    }
+
+    /// Cheap identity for the cache: line count, edge ids/times and the
+    /// summed line times. A same-shape lyrics swap that also preserved
+    /// all of these would still be caught by the column's
+    /// `onChange(of: lyrics)` rebuild one tick later.
+    private static func fingerprint(of lyrics: ParsedLyrics) -> [Double] {
+        [
+            Double(lyrics.lines.count),
+            Double(lyrics.lines.first?.id ?? -1),
+            lyrics.lines.first?.time ?? -1,
+            Double(lyrics.lines.last?.id ?? -1),
+            lyrics.lines.last?.time ?? -1,
+            lyrics.lines.reduce(0) { $0 + $1.time },
+            lyrics.hasTranslation ? 1 : 0,
+            lyrics.hasRomaji ? 1 : 0,
+        ]
     }
 }
 
@@ -1174,10 +1387,11 @@ private struct AppleMusicLyricRow: View, Equatable {
     private var scaleAnchor: UnitPoint { isTrailing ? .trailing : .leading }
 
     /// TTML background vocals: the same karaoke renderer at a smaller size,
-    /// dimmer than the lead so the two parts read apart.
+    /// dimmer than the lead so the two parts read apart. Takes the row's
+    /// display line so the background converts with the lead.
     @ViewBuilder
-    private var backgroundVocal: some View {
-        if let background = line.background {
+    private func backgroundVocal(_ displayLine: LyricLine) -> some View {
+        if let background = displayLine.background {
             VStack(alignment: horizontalAlignment, spacing: 0) {
                 LyricMainText(
                     line: background.line(id: line.id, time: line.time, agent: line.agent), isActive: isActive,
@@ -1197,23 +1411,29 @@ private struct AppleMusicLyricRow: View, Equatable {
     }
 
     var body: some View {
-        Button(action: seek) {
+        // Display copy only: `line` (and the stored lyrics behind it) keep
+        // the original text for the lock screen and the cache. Observing
+        // `settings` is what re-runs this body when the toggle flips, the
+        // same path the translation/verbatim switches already rely on.
+        let displayLine = LyricSimplifiedDisplay.line(
+            line, enabled: settings.lyricsToSimplified)
+        return Button(action: seek) {
             VStack(alignment: horizontalAlignment, spacing: 0) {
                 romanization
                 // Keep the typesetting constant and animate a transform instead
                 // of changing the font size: wrapping stays stable on line changes.
                 LyricMainText(
-                    line: line, isActive: isActive, size: fontSize, weight: .bold,
+                    line: displayLine, isActive: isActive, size: fontSize, weight: .bold,
                     verbatim: settings.verbatimLyrics, alignment: nsTextAlignment, inactiveOpacity: 1
                 )
-                if settings.showLyricsTranslation, let translation = line.translation {
+                if settings.showLyricsTranslation, let translation = displayLine.translation {
                     Text(translation)
                         .font(annotationFont)
                         .padding(.top, 7)
                         .padding(.bottom, 4)
                         .foregroundStyle(annotationColor)
                 }
-                backgroundVocal
+                backgroundVocal(displayLine)
             }
             .foregroundStyle(.white)
             .multilineTextAlignment(textAlignment)
@@ -1258,6 +1478,20 @@ private struct LyricInterludeDots: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        // Native CALayer dots (see LyricInterludeDotsNativeView): the
+        // per-frame work leaves SwiftUI entirely; this wrapper only
+        // forwards parameters when they change.
+        LyricInterludeDotsNativeView(
+            window: window, fontSize: fontSize,
+            suppressedUntil: suppressedUntil,
+            playing: player.isPlaying, reduceMotion: reduceMotion)
+            .frame(
+                width: Self.diameter(fontSize: fontSize) * 3 + fontSize * 0.22 * 2,
+                height: Self.diameter(fontSize: fontSize))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        #else
         Group {
             if reduceMotion {
                 if player.isPlaying {
@@ -1272,30 +1506,40 @@ private struct LyricInterludeDots: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        #endif
     }
 
+    #if os(macOS)
     private var dots: some View {
         let time = PlayerService.shared.lyricsCursor.playbackTime
         let diameter = Self.diameter(fontSize: fontSize)
         let fadeIn = min(max((time - window.start) / 0.3, 0), 1)
         let fadeOut = min(max((window.end - 0.05 - time) / 0.35, 0), 1)
         let visible = time >= suppressedUntil ? min(fadeIn, fadeOut) : 0
-        // All three lit by the time the fade-out begins.
-        let progress = min(max(
-            (time - window.start) / max(window.end - 0.4 - window.start, 0.1), 0), 1)
+        // Timing aligned to beta3's motion profile (constants verified
+        // in its binary): each dot lights over 0.8s starting about 1s
+        // into its third of the gap, staggered 0.06s per dot, from a
+        // quiet 0.1 opacity. Fixed size, no glow: the breathing feel
+        // comes from timing and space, not from the dots swelling.
+        let total = max(window.end - 0.4 - window.start, 0.1)
+        let segment = total / 3
+        let leadIn = min(1.0, segment * 0.5)
+        let rise = min(0.8, segment * 0.45)
         return HStack(spacing: fontSize * 0.22) {
             ForEach(0..<3, id: \.self) { index in
-                let lit = min(max(progress * 3 - Double(index), 0), 1)
+                let start = window.start + leadIn
+                    + segment * Double(index) + 0.06 * Double(index)
+                let raw = min(max((time - start) / rise, 0), 1)
+                let lit = raw * raw * (3 - 2 * raw)
                 Circle()
                     .fill(.white)
                     .frame(width: diameter, height: diameter)
-                    .opacity(0.25 + 0.75 * lit)
-                    .scaleEffect(reduceMotion ? 1 : 0.82 + 0.18 * lit)
-                    .shadow(color: .white.opacity(0.35 * lit), radius: 5)
+                    .opacity(0.1 + 0.9 * lit)
             }
         }
         .opacity(visible)
     }
+    #endif
 }
 
 /// Button's native pressed state yields to scroll gestures and supports

@@ -128,6 +128,8 @@ enum EncryptedAudio {
     struct QishuiStreamContext: Sendable {
         let decryptor: QishuiAudio.StreamDecryptor
         let initialData: Data
+        /// Whole-file length learned from the header fetch, when known.
+        let totalLength: Int?
     }
 
     private final class QishuiStreamCache: @unchecked Sendable {
@@ -177,7 +179,8 @@ enum EncryptedAudio {
         if let cached = qishuiStreamCache.get(id) { return cached }
         guard let header = await QishuiAudio.fetchStreamHeader(plainURL, session: session, agent: CustomAudioSource.lxUserAgent),
               let decryptor = try? QishuiAudio.StreamDecryptor(header: header, key: key) else { return nil }
-        let context = QishuiStreamContext(decryptor: decryptor, initialData: header.data)
+        let context = QishuiStreamContext(decryptor: decryptor, initialData: header.data,
+                                          totalLength: header.totalLength)
         qishuiStreamCache.set(id, context: context)
         return context
     }

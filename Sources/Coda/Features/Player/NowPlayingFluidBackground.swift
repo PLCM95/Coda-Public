@@ -1,3 +1,4 @@
+import Combine
 import CoreImage
 import MetalKit
 import QuartzCore
@@ -16,7 +17,10 @@ struct NowPlayingFluidBackground: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var visibility = MainWindowVisibility.shared
-    @ObservedObject private var blurGate = LyricBlurGate.shared
+    /// Only `held` matters here; subscribing to that one publisher
+    /// keeps suppressed flips (and vice versa) from re-running this
+    /// body, where observing the whole gate fanned out to everything.
+    @State private var blurGateHeld = LyricBlurGate.shared.held
 
     private var allowsAnimation: Bool {
         #if os(iOS)
@@ -35,12 +39,15 @@ struct NowPlayingFluidBackground: View {
     var body: some View {
         FluidBackgroundSurface(artwork: artwork, artworkKey: artworkKey, colors: colors,
             running: playing && !reduceMotion && allowsAnimation && visibility.isVisible,
-            frozen: blurGate.held,
+            frozen: blurGateHeld,
             dark: colorScheme == .dark, increasedContrast: contrast == .increased,
             reduceMotion: reduceMotion)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .ignoresSafeArea()
+            .onReceive(LyricBlurGate.shared.$held.removeDuplicates()) { held in
+                blurGateHeld = held
+            }
     }
 }
 

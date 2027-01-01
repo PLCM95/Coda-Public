@@ -172,6 +172,95 @@ final class AudioPlaybackEngine {
         stopClock()
     }
 
+    // MARK: Same-song replacement (seamless source switch)
+
+    /// A replacement source is prepared on the standby deck, or its
+    /// commit crossfade is running. The standby deck's events stay
+    /// filtered out by `bindDecks` until the commit flips it active,
+    /// exactly as for an AutoMix preparation.
+    var hasPreparedReplacement: Bool { controller.hasPreparedReplacement }
+
+    func prepareReplacement(_ source: PlaybackSource, identifier: Int,
+                            startAt: TimeInterval,
+                            httpDataSink: ((HTTPAudioDataChunk) -> Void)?,
+                            cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)? = nil,
+                            sampleSink: ((AVAudioPCMBuffer) -> Void)?)
+        async -> AutoMixDeckTransitionController.PreparedReplacement? {
+        await controller.prepareReplacement(
+            source, identifier: identifier, startAt: startAt,
+            httpDataSink: httpDataSink,
+            cachedChunkReader: cachedChunkReader,
+            sampleSink: sampleSink)
+    }
+
+    @discardableResult
+    func commitReplacement(
+        _ prepared: AutoMixDeckTransitionController.PreparedReplacement,
+        crossfade: TimeInterval = 0.06,
+        wantsPlayback: Bool,
+        onCompleted: (@MainActor () -> Void)? = nil
+    ) -> Bool {
+        let committed = controller.commitReplacement(
+            prepared, crossfade: crossfade,
+            wantsPlayback: wantsPlayback, onCompleted: onCompleted)
+        if committed { self.wantsPlayback = wantsPlayback }
+        return committed
+    }
+
+    @discardableResult
+    func rollbackReplacementFade() -> Bool {
+        controller.rollbackReplacementFade()
+    }
+
+    func cancelReplacement(
+        _ prepared: AutoMixDeckTransitionController.PreparedReplacement? = nil
+    ) {
+        controller.cancelReplacement(prepared)
+    }
+
+    @discardableResult
+    func seekStandby(
+        _ prepared: AutoMixDeckTransitionController.PreparedReplacement,
+        to seconds: TimeInterval
+    ) -> Bool {
+        controller.seekStandby(prepared, to: seconds)
+    }
+
+    func standbyPlaybackTime(
+        _ prepared: AutoMixDeckTransitionController.PreparedReplacement
+    ) -> TimeInterval? {
+        controller.standbyPlaybackTime(prepared)
+    }
+
+    func replacementIsReady(
+        _ prepared: AutoMixDeckTransitionController.PreparedReplacement
+    ) -> Bool {
+        controller.replacementIsReady(prepared)
+    }
+
+    /// Starts the prepared standby deck rendering muted at the aligned
+    /// position for the pre-commit buffer proof; the active deck keeps
+    /// playing untouched. See the controller for the full contract.
+    @discardableResult
+    func beginReplacementBufferProof(
+        _ prepared: AutoMixDeckTransitionController.PreparedReplacement
+    ) -> Bool {
+        controller.beginReplacementBufferProof(prepared)
+    }
+
+    func replacementStandbyState(
+        _ prepared: AutoMixDeckTransitionController.PreparedReplacement
+    ) -> AudioPlaybackState? {
+        controller.replacementStandbyState(prepared)
+    }
+
+    func replacementBufferSignal(
+        _ prepared: AutoMixDeckTransitionController.PreparedReplacement
+    ) -> (sequence: Int,
+          signal: AutoMixDeckTransitionController.ReplacementBufferSignal)? {
+        controller.replacementBufferSignal(prepared)
+    }
+
     // MARK: Wiring
 
     /// Polls the hand-over start only while a dual-deck prepared transition is
@@ -213,8 +302,17 @@ final class AudioPlaybackEngine {
                 self.onStateChanged?()
             }
             deck.onBufferEvent = { [weak self, weak deck] event in
-                guard let self, let deck, self.isActive(deck) else { return }
-                self.onBufferEvent?(event)
+                guard let self, let deck else { return }
+                if self.isActive(deck) {
+                    self.onBufferEvent?(event)
+                } else {
+                    // A standby deck's buffer health never reaches the
+                    // player (it must not close the playing song's
+                    // prefetch gate), but the controller records the
+                    // prepared replacement's own signals for the
+                    // seamless switch's pre-commit buffer proof.
+                    self.controller.noteBufferEvent(event, fromDeck: index)
+                }
             }
             deck.onSeekCompleted = { [weak self, weak deck] generation in
                 // Only the active deck may finish the player's seek: the

@@ -211,6 +211,18 @@ enum PlaybackSourceResolver {
         }
     }
 
+    /// The generations of the playback resolutions in flight, by track.
+    /// A playback resolution for another track advances (retires) them, so a
+    /// resolution superseded by a track change submits nothing: its races
+    /// stop handing out winners (`QualityRace.Generation`), its result is
+    /// dropped below instead of returned, and it never reaches the cache.
+    /// A same-track resolution (a retry, a quality switch) joins it
+    /// without retiring the previous one, whose caller still guards on
+    /// its own generation. Prefetch binds a fresh, unshared generation
+    /// instead, so warming the next track neither retires the playing
+    /// resolution nor is retired by it.
+    private static var activePlayback: [(trackID: Int, generation: QualityRace.Generation)] = []
+
     /// - Parameter official: the platform's answer when the caller already has
     ///   it; pass a failed one to go straight to the other sources.
     ///
@@ -222,6 +234,43 @@ enum PlaybackSourceResolver {
                         excluding excluded: Set<AudioSourceID> = [],
                         purpose: AudioSourceResolver.Purpose = .playback,
                         goalOverride: QualityRace.Goal? = nil) async -> Resolution {
+        let generation = QualityRace.Generation()
+        if purpose == .playback {
+            // A track change retires every resolution still in flight
+            // for another track, however many same-track ones overlap.
+            for active in activePlayback where active.trackID != track.id {
+                active.generation.advance()
+            }
+            activePlayback.removeAll { $0.trackID != track.id }
+            activePlayback.append((track.id, generation))
+        }
+        let snapshot = generation.snapshot()
+        // Bound for the whole resolution: the outer race, the custom
+        // sources' nested rounds and any decrypt retry all share this
+        // generation through task-local inheritance.
+        let resolution = await QualityRace.$boundGeneration.withValue(generation) {
+            await resolveBound(track, official: known, excluding: excluded,
+                               purpose: purpose, goalOverride: goalOverride,
+                               generation: generation, snapshot: snapshot)
+        }
+        if purpose == .playback {
+            activePlayback.removeAll { $0.generation === generation }
+        }
+        // Superseded (or cancelled) while resolving: submit nothing. The
+        // caller already guards on its own track generation; this keeps a
+        // stale answer from being returned or cached at all.
+        guard generation.isCurrent(snapshot), !Task.isCancelled else {
+            return cancelledResolution(track)
+        }
+        return resolution
+    }
+
+    private static func resolveBound(_ track: Track, official known: Official?,
+                                     excluding excluded: Set<AudioSourceID>,
+                                     purpose: AudioSourceResolver.Purpose,
+                                     goalOverride: QualityRace.Goal?,
+                                     generation: QualityRace.Generation,
+                                     snapshot: Int) async -> Resolution {
         let goal = goalOverride ?? QualityRace.Goal.current
         let wanted = goal.wanted
         let mode = SettingsManager.shared.playbackSourceMode
@@ -258,6 +307,12 @@ enum PlaybackSourceResolver {
         // encrypted MP4, Bodian's mflac): QMC and fast-start Qishui streams
         // decrypt on the fly; non-fast-start Qishui falls back to a local copy.
         if resolution.external == nil, let officialURL = resolution.url, ContentDecryption.isEncrypted(officialURL) {
+            if purpose == .prefetch, ContentDecryption.scheme(of: officialURL) == .qishui {
+                // Prefetch warms the Qishui header only; never the
+                // whole-file fallback, and QueuePrefetcher will not
+                // download the file into the cache either.
+                _ = await EncryptedAudio.resolveQishuiStream(for: officialURL)
+            } else {
             do {
                 resolution.url = try await ContentDecryption.prepareForPlayback(officialURL)
             } catch {
@@ -287,11 +342,17 @@ enum PlaybackSourceResolver {
                     }
                 }
             }
+            }
         }
         // A custom source's encrypted file plays from a decrypted copy; one
         // that cannot be decrypted is set aside and the custom sources are
         // asked again without it.
         if let external = resolution.external, ContentDecryption.isEncrypted(external.url) {
+            if purpose == .prefetch, ContentDecryption.scheme(of: external.url) == .qishui {
+                // Header warming only (see the official branch above);
+                // a non-fast-start file simply stays unwarmed.
+                _ = await EncryptedAudio.resolveQishuiStream(for: external.url)
+            } else {
             do {
                 let playable = try await external.playable()
                 resolution.external = playable
@@ -316,6 +377,7 @@ enum PlaybackSourceResolver {
                     }
                 }
             }
+            }
         }
         let chosen: String
         if let external = resolution.external {
@@ -328,7 +390,8 @@ enum PlaybackSourceResolver {
         }
         PlaybackDiagnostics.note("resolve end \(track.id) -> \(chosen) in \(String(format: "%.1f", Date().timeIntervalSince(start)))s "
             + "attempted=\(resolution.attemptedSources.map(\.rawValue).sorted()) failures=\(resolution.failure.lines)")
-        if purpose == .playback, resolution.url != nil, !Task.isCancelled {
+        if purpose == .playback, resolution.url != nil, !Task.isCancelled,
+           generation.isCurrent(snapshot) {
             storeResolution(resolution, for: cacheKey)
         }
         return resolution
@@ -440,6 +503,19 @@ enum PlaybackSourceResolver {
                                             reason: PlaybackFailure.describe(CancellationError())))
     }
 
+    /// A Qishui candidate that answered has its 64 KB header fetched
+    /// into the stream cache right away, detached: the race keeps its
+    /// exact semantics (relaxation, winner choice), a losing candidate
+    /// costs one small header already cached for a later play, and a
+    /// winner no longer waits for the header after the race. Failure
+    /// is silent; prepare-for-playback retries on the winning path.
+    private static func prewarmQishuiHeaderIfNeeded(_ url: URL) {
+        guard ContentDecryption.scheme(of: url) == .qishui else { return }
+        Task.detached(priority: .utility) {
+            _ = await EncryptedAudio.resolveQishuiStream(for: url)
+        }
+    }
+
     /// Prefers the track's own platform first: if it returns a full stream that
     /// satisfies `goal`, plays it immediately without querying other platforms
     /// or custom sources. Otherwise (failed, trial-only, or below `goal`),
@@ -481,7 +557,9 @@ enum PlaybackSourceResolver {
             {
                 switch await AudioSourceResolver.attempt(source, query: query, quality: wanted,
                                                          timeout: AudioSourceResolver.timeout(for: source.id)) {
-                case .found(let stream): return .found(.other(source.id, stream), stream.quality)
+                case .found(let stream):
+                    Self.prewarmQishuiHeaderIfNeeded(stream.url)
+                    return .found(.other(source.id, stream), stream.quality)
                 case .failed(let reason): return .failed(reason, nil)
                 }
             }
@@ -501,6 +579,7 @@ enum PlaybackSourceResolver {
                     try await custom.resolve(query, goal: goal, store: .shared, within: deadline)
                 }
                 guard let stream else { return .failed(AudioSourceMiss.noMatch.localizedDescription, nil) }
+                Self.prewarmQishuiHeaderIfNeeded(stream.url)
                 return .found(.other(.custom, stream), stream.quality)
             } catch {
                 return .failed(PlaybackFailure.describe(error), nil)

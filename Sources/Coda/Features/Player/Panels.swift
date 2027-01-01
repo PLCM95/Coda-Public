@@ -154,7 +154,12 @@ struct LyricsPanel: View {
     }
 
     private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
-        Button {
+        // Display copy only; the stored line keeps its original text.
+        // The panel observes `settings`, so flipping the toggle re-runs
+        // this and the rows redraw converted (or back).
+        let displayLine = LyricSimplifiedDisplay.line(
+            line, enabled: settings.lyricsToSimplified)
+        return Button {
             Haptics.fire(.lyricSeek)
             player.seek(to: line.time - player.lyricsTimeOffset)
         } label: {
@@ -165,14 +170,14 @@ struct LyricsPanel: View {
                         .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                 }
                 LyricText(
-                    line: line,
+                    line: displayLine,
                     size: isActive ? 16 : 14,
                     weight: isActive ? .bold : .medium,
                     // Core Text needs a resolved colour, so the hierarchical
                     // styles the other rows use are spelled out here.
                     color: isActive ? .primary : .secondary
                 )
-                if settings.showLyricsTranslation, let translation = line.translation {
+                if settings.showLyricsTranslation, let translation = displayLine.translation {
                     Text(translation)
                         .font(.system(size: isActive ? 13 : 12))
                         .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))

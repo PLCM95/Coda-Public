@@ -95,6 +95,16 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         clear()
         let id = UUID()
         itemID = id
+        // Ogg containers cannot be decoded by the stream parser; fail at
+        // once through the ordinary failure path so the caller switches
+        // source instead of waiting out the no-data timeout. Opus in an
+        // m4a container plays fine and is not rejected here.
+        if ["ogg", "oga"].contains(source.pathExtension.lowercased()) {
+            itemIdentifier = identifier
+            self.source = source
+            failStart(URLError(.unsupportedURL), stopsPlayer: false)
+            return false
+        }
         if let startTimeout {
             startingID = id
             Task { [weak self] in
@@ -112,7 +122,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         initialSeek = startAt > 0 ? startAt : nil
         isSeeking = startAt > 0
         transition(to: .loading)
-        let format = await AudioPlaybackFormat.load(from: source)
+        let format = await AudioPlaybackFormat.load(from: source, identifier: identifier)
         // The start deadline may have passed while the format was read.
         guard itemID == id, error == nil, !Task.isCancelled else { return false }
         let player = AudioPlayer(
