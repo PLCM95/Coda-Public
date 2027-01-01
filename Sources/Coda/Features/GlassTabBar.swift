@@ -83,6 +83,12 @@ struct GlassTabBar: View {
     /// Finger x (in content space) while actively dragging the pill; nil at rest.
     @State private var dragX: CGFloat?
     @State private var isDragging = false
+    /// Pill edges in content space, seeded on appear and driven by
+    /// separate springs on selection change so the capsule stretches
+    /// in the direction of travel instead of translating rigidly.
+    /// Nil until first layout; the rest frame shows meanwhile.
+    @State private var pillLeadingX: CGFloat?
+    @State private var pillTrailingX: CGFloat?
 
     private let innerInset: CGFloat = 4
     private let contentHeight: CGFloat = 56
@@ -99,13 +105,15 @@ struct GlassTabBar: View {
             let pillX = isDragging
                 ? min(max(dragX ?? restX, cellW / 2), geo.size.width - cellW / 2)
                 : restX
+            // While dragging the pill tracks the finger rigidly; at
+            // rest its edges ride their own springs (drivePillEdges).
+            let leadingX = isDragging ? pillX - cellW / 2 : (pillLeadingX ?? restX - cellW / 2)
+            let trailingX = isDragging ? pillX + cellW / 2 : (pillTrailingX ?? restX + cellW / 2)
 
             ZStack(alignment: .leading) {
                 selectionPill
-                    .frame(width: cellW, height: contentHeight)
-                    .position(x: pillX, y: geo.size.height / 2)
-                    .animation(isDragging ? nil : settle, value: selection)
-                    .animation(settle, value: isDragging)
+                    .frame(width: max(trailingX - leadingX, 0), height: contentHeight)
+                    .position(x: (leadingX + trailingX) / 2, y: geo.size.height / 2)
 
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     Button {
@@ -130,6 +138,29 @@ struct GlassTabBar: View {
             }
             .contentShape(Rectangle())
             .simultaneousGesture(dragGesture(cellW: cellW, count: count))
+            .onAppear {
+                if pillLeadingX == nil {
+                    pillLeadingX = restX - cellW / 2
+                    pillTrailingX = restX + cellW / 2
+                }
+            }
+            .onChange(of: selection) { newSelection in
+                // Dragging switches selection live under the finger;
+                // the edges settle once, on release. Index comes from
+                // the delivered value, never a captured body local.
+                guard !isDragging else { return }
+                let index = items.firstIndex { $0.tab == newSelection } ?? 0
+                drivePillEdges(toIndex: index, cellW: cellW)
+            }
+            .onChange(of: geo.size.width) { newWidth in
+                // Rotation/resize: edge coordinates are in the old
+                // width's space, snap to the rest frame.
+                guard !isDragging else { return }
+                let newCellW = max(newWidth, 1) / CGFloat(count)
+                let index = items.firstIndex { $0.tab == selection } ?? 0
+                pillLeadingX = newCellW * CGFloat(index)
+                pillTrailingX = newCellW * CGFloat(index + 1)
+            }
         }
         .frame(height: contentHeight)
         .padding(innerInset)
@@ -161,13 +192,50 @@ struct GlassTabBar: View {
             }
             .onEnded { value in
                 guard isDragging, !items.isEmpty else { return }
-                let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
+                let targetIndex = index(for: value.location.x, cellW: cellW, count: count)
+                let tab = items[targetIndex].tab
                 if selection != tab { selection = tab }
-                withAnimation(settle) {
-                    dragX = nil
-                    isDragging = false
-                }
+                // Seed the edges at the finger frame, then let the
+                // edge springs settle them into the target cell.
+                let centerX = min(max(value.location.x, cellW / 2),
+                                  cellW * CGFloat(count) - cellW / 2)
+                pillLeadingX = centerX - cellW / 2
+                pillTrailingX = centerX + cellW / 2
+                dragX = nil
+                isDragging = false
+                drivePillEdges(toIndex: targetIndex, cellW: cellW)
             }
+    }
+
+    /// Settle the pill into a cell with the front edge on a quicker
+    /// spring than the back edge, so the capsule stretches along the
+    /// travel and relaxes to cell width on arrival (beta3's liquid
+    /// deformation). Damping matches the verified settle spring
+    /// (0.35 response, 0.82); the 0.32/0.38 split around it is an
+    /// estimate, not reverse-engineered. Reduce Motion keeps the
+    /// beta3 easeOut 0.15 on both edges (rigid slide).
+    private func drivePillEdges(toIndex: Int, cellW: CGFloat) {
+        let targetLeading = cellW * CGFloat(toIndex)
+        let targetTrailing = targetLeading + cellW
+        guard let leading = pillLeadingX, let trailing = pillTrailingX else {
+            pillLeadingX = targetLeading
+            pillTrailingX = targetTrailing
+            return
+        }
+        if reduceMotion {
+            withAnimation(.easeOut(duration: 0.15)) {
+                pillLeadingX = targetLeading
+                pillTrailingX = targetTrailing
+            }
+            return
+        }
+        let forward = (targetLeading + targetTrailing) >= (leading + trailing)
+        withAnimation(.spring(response: forward ? 0.38 : 0.32, dampingFraction: 0.82)) {
+            pillLeadingX = targetLeading
+        }
+        withAnimation(.spring(response: forward ? 0.32 : 0.38, dampingFraction: 0.82)) {
+            pillTrailingX = targetTrailing
+        }
     }
 }
 
@@ -205,9 +273,10 @@ struct TabBarItemLabel: View {
                     .lineLimit(1)
             }
         }
-        .foregroundStyle(isSelected
-                         ? AnyShapeStyle(Theme.accent)
-                         : AnyShapeStyle(Color.primary.opacity(0.8)))
+        // Direct Color, not AnyShapeStyle: the type-erased switch is
+        // discrete, so the tint snapped instead of cross-fading on
+        // the settle spring.
+        .foregroundStyle(isSelected ? Theme.accent : Color.primary.opacity(0.8))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
     }

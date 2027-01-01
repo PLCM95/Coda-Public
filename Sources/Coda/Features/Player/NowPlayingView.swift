@@ -686,7 +686,7 @@ struct NowPlayingView: View {
             // Annotation buttons live outside the moving panel: riding
             // its 300pt exit push carried them down into the control
             // bar while still visible. Anchored here they only fade,
-            // on the panel's own opacity clock (0.2s out, delayed in).
+            // on the panel's own opacity clock (0.045s out, delayed in).
             // Keyed to the displayed page for the same reason: mounting
             // on the instantaneous selection popped the buttons in at
             // full opacity over the outgoing comments/queue list.
@@ -788,8 +788,7 @@ struct NowPlayingView: View {
             }
         }
         .onChange(of: showsFullControls) { showsFull in
-            drivePortraitControlsPresentation(showsFullControls: showsFull,
-                                              returningToArtwork: portraitShowsArtwork)
+            drivePortraitControlsPresentation(showsFullControls: showsFull)
         }
         .onChange(of: lyricsVisible) { visible in
             drivePortraitPanelOpacity(visible: visible)
@@ -865,9 +864,15 @@ struct NowPlayingView: View {
             portraitPanelOpacity = visible ? 1 : 0
             return
         }
-        // beta3 panel timing: easeInOut 0.24 in (delay keeps the cover
-        // sequencing), easeInOut 0.2 out — not the old 0.045s snap.
-        withAnimation(visible ? .easeInOut(duration: 0.24).delay(0.14) : .easeInOut(duration: 0.2)) {
+        // Container clock, not the in-panel page crossfade (that one
+        // keeps beta3's easeInOut 0.24/0.2 in unifiedPageTransition).
+        // Exit must stay near-instant: drivePortraitPageMotion pushes
+        // the panel 300pt down into the control bar over 0.10s, so a
+        // slow 0.2s exit leaves list/lyric rows visibly stacked over
+        // the scrubber and transport (fix70/71 regression; the fast
+        // exit is the fix67/fix69 verified sequencing). Entry keeps
+        // the 0.14s delay so the offset snap-back stays invisible.
+        withAnimation(visible ? .easeOut(duration: 0.20).delay(0.14) : .easeOut(duration: 0.045)) {
             portraitPanelOpacity = visible ? 1 : 0
         }
     }
@@ -883,8 +888,7 @@ struct NowPlayingView: View {
     /// panel fades in after its 0.14s delay — a crossfade around the
     /// resident utility bar, never controls stacked on a list and
     /// never a hole. State-driven, so rapid reversals retarget.
-    private func drivePortraitControlsPresentation(showsFullControls: Bool,
-                                                   returningToArtwork: Bool = false) {
+    private func drivePortraitControlsPresentation(showsFullControls: Bool) {
         portraitControlsPresentationGeneration += 1
         let generation = portraitControlsPresentationGeneration
         portraitControlsPresentationTarget = showsFullControls
@@ -910,18 +914,12 @@ struct NowPlayingView: View {
                     portraitUpperControlsOffsetY = 16
                 }
             }
-            // Returning from a panel to the artwork, the outgoing list
-            // now exits on the slower easeInOut 0.2 clock; hold the
-            // controls (lyric line, scrubber, transport) back 0.14s so
-            // they fade in over a mostly-gone panel instead of stacking
-            // on it. Panel -> lyrics page and first entry keep 0.06s.
-            let entryDelay = returningToArtwork ? 0.14 : 0.06
-            withAnimation(.easeOut(duration: 0.14).delay(entryDelay)) {
+            withAnimation(.easeOut(duration: 0.14).delay(0.06)) {
                 portraitUpperControlsOpacity = 1
                 portraitUpperControlsOffsetY = 0
             }
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(returningToArtwork ? 260 : 180))
+                try? await Task.sleep(for: .milliseconds(180))
                 guard generation == portraitControlsPresentationGeneration,
                       iPadPanel == .lyrics, playlistTrack == nil else { return }
                 portraitUpperControlsInteractive = true

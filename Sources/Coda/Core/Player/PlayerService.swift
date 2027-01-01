@@ -1381,6 +1381,13 @@ final class PlayerService: ObservableObject {
         let scope = offlineAccountScope
         isSwitchingAudioQuality = true
         defer { isSwitchingAudioQuality = false }
+        // The tier this switch is after, for the auto-retry below: the
+        // capsule path (`persistPreference: false`) never writes it to
+        // Settings, so `QualityRace.Goal.current` would race for the
+        // wrong tier.
+        let switchGoal = QualityRace.Goal(
+            wanted: quality ?? settings.preferredPlaybackQuality,
+            strict: !alwaysHighest, spatial: settings.preferSpatialAudio)
         do {
             var url: URL
             let served: String?
@@ -1420,6 +1427,13 @@ final class PlayerService: ObservableObject {
                     guard !Task.isCancelled, generation == resolveGeneration,
                           currentTrack?.id == track.id, scope == offlineAccountScope else { return }
                     guard let resolved = resolution.source else {
+                        if choice == nil,
+                           await retrySeamlessSwitchWithOtherSources(
+                               track, generation: generation, scope: scope,
+                               goal: switchGoal, failedExternal: nil,
+                               failedSourceID: sourceID) {
+                            return
+                        }
                         if choice != nil {
                             let reason = resolution.failures.first?.reason ?? String(localized: "没有找到这首歌")
                             ToastCenter.shared.show(String(localized: "该音源暂时无法播放：\(reason)"))
@@ -1456,6 +1470,12 @@ final class PlayerService: ObservableObject {
                        DownloadSourceSearch.rank(requestedQuality) > DownloadSourceSearch.rank(currentActual) {
                         recordOfficialQualityCap(currentActual, for: track.id, sourceID: nil)
                     }
+                    if choice == nil,
+                       await retrySeamlessSwitchWithOtherSources(
+                           track, generation: generation, scope: scope,
+                           goal: switchGoal, failedExternal: nil) {
+                        return
+                    }
                     ToastCenter.shared.show("当前歌曲或账号暂不支持此音质，继续原音质播放")
                     return
                 }
@@ -1464,6 +1484,12 @@ final class PlayerService: ObservableObject {
                        let currentActual = servedQuality.flatMap(AudioQuality.init(rawValue:)),
                        DownloadSourceSearch.rank(requestedQuality) > DownloadSourceSearch.rank(currentActual) {
                         recordOfficialQualityCap(currentActual, for: track.id, sourceID: nil)
+                    }
+                    if choice == nil,
+                       await retrySeamlessSwitchWithOtherSources(
+                           track, generation: generation, scope: scope,
+                           goal: switchGoal, failedExternal: nil) {
+                        return
                     }
                     ToastCenter.shared.show("此音质仅可试听，继续原音质完整播放")
                     return
@@ -1556,6 +1582,18 @@ final class PlayerService: ObservableObject {
             case .failedKeepCurrent:
                 guard generation == resolveGeneration,
                       currentTrack?.id == track.id else { return }
+                // A tier switch (no source pinned by hand) that the
+                // standby deck could not carry tries the other sources
+                // at the same tier while the current one keeps playing,
+                // instead of just giving up on the tier.
+                if choice == nil,
+                   await retrySeamlessSwitchWithOtherSources(
+                       track, generation: generation, scope: scope,
+                       goal: switchGoal, failedExternal: external) {
+                    return
+                }
+                guard generation == resolveGeneration,
+                      currentTrack?.id == track.id else { return }
                 ToastCenter.shared.show("音质切换失败，继续原音源")
                 return
             case .superseded:
@@ -1591,11 +1629,18 @@ final class PlayerService: ObservableObject {
             // engine so a late load cannot start playing, and end
             // the spinner. The abandoned flow's generation guard
             // makes it return without touching state again.
-            let coldFlag = SeamlessCommitFlag()
+            var coldFlag = SeamlessCommitFlag()
             let coldStartedAt = Date()
-            Task { @MainActor [weak self] in
+            // Armed once for the cold load and again for the
+            // auto-retry + rollback below, so each leg gets its own
+            // 20 s bound instead of the retry inheriting a nearly
+            // spent one.
+            func armColdWatchdog() {
+                let flag = SeamlessCommitFlag()
+                coldFlag = flag
+                Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(20))
-                guard let self, !coldFlag.coldSwitchFinished,
+                guard let self, !flag.coldSwitchFinished,
                       generation == self.resolveGeneration,
                       self.currentTrack?.id == track.id else { return }
                 RunLog.warning(.playback, "切音质冷切换超时 track=\(track.id) "
@@ -1617,7 +1662,9 @@ final class PlayerService: ObservableObject {
                 self.isReplacingQualityStream = false
                 self.isSwitchingAudioQuality = false
                 ToastCenter.shared.show("音质切换超时，请重试播放")
+                }
             }
+            armColdWatchdog()
             defer {
                 coldFlag.coldSwitchFinished = true
                 isReplacingQualityStream = false
@@ -1660,6 +1707,39 @@ final class PlayerService: ObservableObject {
                     ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
                 }
             } else if let previousURL {
+                // A tier switch whose cold load failed races the other
+                // sources at the same tier before rolling back: the
+                // failed source is excluded, local copies are skipped
+                // (playing one would silently drop the tier), and an
+                // all-sources failure falls through to the rollback
+                // below instead of skipping the song.
+                if choice == nil {
+                    await excludeFailedSwitchSource(external, track: track)
+                    guard generation == resolveGeneration,
+                          currentTrack?.id == track.id else { return }
+                    coldFlag.coldSwitchFinished = true
+                    armColdWatchdog()
+                    ToastCenter.shared.show(String(localized: "该音源暂时无法播放，正在查找其他音源"))
+                    if await resolveAndLoad(track, generation: generation,
+                                            skipsLocalCopies: true, resumeAt: position,
+                                            goalOverride: switchGoal,
+                                            rollbackOnFailure: true) {
+                        guard generation == resolveGeneration,
+                              currentTrack?.id == track.id else { return }
+                        if currentExternalSourceID == nil { pinnedSource = nil }
+                        scheduleLyricsResync()
+                        persistState()
+                        let actualName = externalSource ?? String(localized: "官方音源")
+                        let actualQuality = servedQuality
+                            .flatMap(AudioQuality.init(rawValue:))?.displayName
+                            ?? String(localized: "未知音质")
+                        ToastCenter.shared.show(String(
+                            localized: "已自动切换到\(actualName)（\(actualQuality)）"))
+                        return
+                    }
+                    guard generation == resolveGeneration,
+                          currentTrack?.id == track.id else { return }
+                }
                 servedQuality = previousQuality
                 servedQishuiQualityOption = previousQishuiQualityOption
                 reportingBitrate = previousBitrate
@@ -1721,6 +1801,104 @@ final class PlayerService: ObservableObject {
             guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
             ToastCenter.shared.show("音质切换失败，继续原音质播放")
         }
+    }
+
+    /// Rules the source a manual tier switch just failed on out of the
+    /// auto-retry race, so the race cannot hand the same dead stream
+    /// back. An external source goes through the ordinary stream-
+    /// failure bookkeeping (a custom pin is marked unplayable for this
+    /// song, other scripts stay available); the official stream rules
+    /// the track's own platform out, which is how the race knows not
+    /// to ask it again.
+    private func excludeFailedSwitchSource(_ external: ResolvedAudioSource?,
+                                           sourceID: AudioSourceID? = nil,
+                                           track: Track) async {
+        if let external {
+            await attempts.streamFailed(external.id, pin: external.pin,
+                                        track: track, error: engine.error)
+        } else if let sourceID {
+            attempts.resolved([sourceID])
+        } else if let ownID = AudioSourceID(platform: track.provider) {
+            attempts.resolved([ownID])
+        }
+    }
+
+    /// After a seamless tier switch proved the chosen source cannot
+    /// carry the song: race the other sources at the same tier and
+    /// seamless-preload the winner, up to three candidates, while the
+    /// current source keeps playing untouched. Only a candidate above
+    /// the tier already playing is worth moving to — the race picked
+    /// its best, so an equal-or-lower answer ends the retry — and the
+    /// toast names the actual source and tier that landed, never a
+    /// silent downgrade. Returns true when the caller should stop
+    /// (committed, or superseded); false keeps the old failure toast.
+    private func retrySeamlessSwitchWithOtherSources(
+        _ track: Track, generation: Int, scope: String?,
+        goal: QualityRace.Goal,
+        failedExternal: ResolvedAudioSource?,
+        failedSourceID: AudioSourceID? = nil) async -> Bool {
+        await excludeFailedSwitchSource(failedExternal, sourceID: failedSourceID,
+                                        track: track)
+        guard generation == resolveGeneration,
+              currentTrack?.id == track.id,
+              scope == offlineAccountScope else { return true }
+        ToastCenter.shared.show(String(localized: "该音源暂时无法播放，正在查找其他音源"))
+        let currentRank = AudioCache.rank(servedQuality)
+        for _ in 0..<3 {
+            let resolution = await PlaybackSourceResolver.resolve(
+                track, excluding: attempts.excluded, goalOverride: goal)
+            guard generation == resolveGeneration,
+                  currentTrack?.id == track.id,
+                  scope == offlineAccountScope else { return true }
+            attempts.resolved(resolution.attemptedSources)
+            guard let url = resolution.url, !resolution.isTrial,
+                  url != engine.sourceURL else { break }
+            let candidate = resolution.external
+            let candidateServed = candidate?.quality?.rawValue
+                ?? resolution.data?.resolvedAudioQuality?.rawValue
+                ?? resolution.data?.level
+            guard AudioCache.rank(candidateServed) > currentRank else { break }
+            let state = SeamlessSwitchState(
+                servedQuality: candidateServed,
+                qishuiQualityOption: candidate == nil
+                    && track.platformSong?.source == .qishui
+                    ? resolution.data?.qishuiQualityOption : nil,
+                reportingBitrate: candidate?.bitrate.map { $0 / 1000 }
+                    ?? resolution.data.flatMap { $0.br > 0 ? $0.br / 1000 : nil },
+                externalSourceName: candidate?.displayName,
+                externalQualityTitle: candidate?.title,
+                externalBitrate: candidate?.bitrate,
+                externalSourceID: candidate?.id,
+                streamOrigin: AudioCacheOrigin(sourceID: candidate?.id,
+                                               pin: candidate?.pin),
+                pinnedSource: candidate?.pin.map {
+                    PinnedPlaybackSource(trackID: track.id, pin: $0)
+                })
+            switch await installResolvedAssetSeamless(
+                track, url: url, durationMS: resolution.data?.time,
+                generation: generation, scope: scope,
+                replacesLoading: false, trial: false, state: state) {
+            case .committed:
+                guard generation == resolveGeneration,
+                      currentTrack?.id == track.id else { return true }
+                ToastCenter.shared.show(PlaybackSourceChoice.switchedMessage(
+                    external: candidate,
+                    served: candidateServed.flatMap(AudioQuality.init(rawValue:))))
+                return true
+            case .failedKeepCurrent:
+                await excludeFailedSwitchSource(candidate, track: track)
+                guard generation == resolveGeneration,
+                      currentTrack?.id == track.id else { return true }
+                continue
+            case .fallback:
+                // Seamless conditions no longer hold; do not tear the
+                // playing source down to cold-open a retry.
+                return false
+            case .superseded:
+                return true
+            }
+        }
+        return false
     }
 
     private func finishSeek(generation: UInt?) {
@@ -1838,7 +2016,11 @@ final class PlayerService: ObservableObject {
         stall.awake += min(stall.lastTick.duration(to: now), .milliseconds(500))
         stall.lastTick = now
         playbackStall = stall
-        guard stall.began.duration(to: now) >= .seconds(90), stall.awake >= .seconds(8) else { return }
+        // 20 s of silence is a stuck source, not buffering: a single
+        // load already fails at the 12 s no-data timeout and moves to
+        // the next source, so what is left here is a frozen request or
+        // callback. The awake floor keeps a suspension from counting.
+        guard stall.began.duration(to: now) >= .seconds(20), stall.awake >= .seconds(8) else { return }
         playbackStall = nil
         let count = stallRecoveries?.trackID == track.id ? stallRecoveries!.count : 0
         let resumeAt = progress
@@ -2316,11 +2498,20 @@ final class PlayerService: ObservableObject {
     /// - Parameter skipsLocalCopies: set when the downloaded or cached copy
     ///   just failed to play, so the reload fetches the song again instead
     ///   of the same file.
+    /// - Parameter goalOverride: race for this tier instead of the
+    ///   Settings tier (a manual switch's target).
+    /// - Parameter rollbackOnFailure: the caller still holds the
+    ///   previous source to restore, so an all-sources failure returns
+    ///   false instead of the unplayable path that skips the song.
+    /// - Returns: whether a stream was handed to the engine.
+    @discardableResult
     private func resolveAndLoad(_ track: Track, generation: Int,
                                 localLease: OfflinePlaybackLease? = nil,
                                 skipsLocalCopies: Bool = false,
-                                resumeAt: TimeInterval = 0) async {
-        let goal = QualityRace.Goal.current
+                                resumeAt: TimeInterval = 0,
+                                goalOverride: QualityRace.Goal? = nil,
+                                rollbackOnFailure: Bool = false) async -> Bool {
+        let goal = goalOverride ?? QualityRace.Goal.current
         let cacheEnabled = SettingsManager.shared.enableAudioCache && !skipsLocalCopies
         // A stream found by a fresh resolution is the best the sources had
         // for the goal; one found after a source failed may not be.
@@ -2332,53 +2523,58 @@ final class PlayerService: ObservableObject {
         // tier it is, never gated behind the quality goal or the source race.
         if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease) {
             await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
-            return
+            return true
         }
-        guard generation == resolveGeneration else { return }
+        guard generation == resolveGeneration else { return false }
 
         if cacheEnabled, !usesOfflineQueue, let cached = await goodCachedCopy(of: track, goal: goal) {
-            guard generation == resolveGeneration else { return }
+            guard generation == resolveGeneration else { return false }
             await playCachedCopy(cached, for: track, generation: generation, resumeAt: resumeAt)
-            return
+            return true
         }
-        guard generation == resolveGeneration else { return }
+        guard generation == resolveGeneration else { return false }
 
         // Without a network, the cache is the last place to look.
         if usesOfflineQueue {
-            if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
-            guard generation == resolveGeneration else { return }
+            if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return true }
+            guard generation == resolveGeneration else { return false }
+            if rollbackOnFailure { return false }
             unavailableOffline(track, generation: generation)
-            return
+            return false
         }
 
         // The same chain for every platform: every enabled source at once,
         // then a local copy of any tier, then the platform's preview.
         guard let resolution = await openResolvedSource(track, official: nil, generation: generation,
-                                                        prefersLocalCopy: !skipsLocalCopies, resumeAt: resumeAt) else { return }
+                                                        prefersLocalCopy: !skipsLocalCopies, resumeAt: resumeAt,
+                                                        goalOverride: goalOverride) else { return true }
         if resolution.url == nil || resolution.isTrial {
             // No full stream anywhere: any local copy beats a preview.
             if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation) {
                 await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
-                return
+                return true
             }
-            guard generation == resolveGeneration else { return }
-            if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
-            guard generation == resolveGeneration else { return }
+            guard generation == resolveGeneration else { return false }
+            if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return true }
+            guard generation == resolveGeneration else { return false }
         }
         // Playback-state commit point: a superseded resolution must not
         // relabel the new track, toast, or start a load under it. (Cache
         // resources the old task completed stay registered to their own
         // track id in AudioCache; they are never adopted here.)
-        guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+        guard generation == resolveGeneration, currentTrack?.id == track.id else { return false }
+        // A preview is not a replacement for the source being rolled
+        // back to.
+        if rollbackOnFailure, resolution.isTrial { return false }
         guard let url = resolution.url else {
-            handleUnplayable(track)
-            return
+            if !rollbackOnFailure { handleUnplayable(track) }
+            return false
         }
         let data = resolution.data
         streamOrigin = AudioCacheOrigin(bestFor: streamOrigin.bestFor)
         if !skipsLocalCopies, !resolution.isTrial,
            await playBetterLocalCopy(track, than: data?.resolvedAudioQuality?.rawValue ?? data?.level,
-                                     generation: generation, resumeAt: resumeAt) { return }
+                                     generation: generation, resumeAt: resumeAt) { return true }
 
         servedQuality = data?.resolvedAudioQuality?.rawValue ?? data?.level
         servedQishuiQualityOption = track.platformSong?.source == .qishui ? data?.qishuiQualityOption : nil
@@ -2387,7 +2583,10 @@ final class PlayerService: ObservableObject {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
-        _ = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation, resumeAt: resumeAt)
+        let loaded = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation, resumeAt: resumeAt)
+        // The ordinary path leaves a failed official load to the
+        // engine-error recovery; a rollback caller needs the verdict.
+        return rollbackOnFailure ? loaded == .loaded : true
     }
 
     /// The song's cached copy when it is good enough for `goal`: it serves the
@@ -2437,7 +2636,8 @@ final class PlayerService: ObservableObject {
         generation: Int,
         requiresActivePlayback: Bool = false,
         prefersLocalCopy: Bool = false,
-        resumeAt: TimeInterval = 0
+        resumeAt: TimeInterval = 0,
+        goalOverride: QualityRace.Goal? = nil
     ) async -> PlaybackSourceResolver.Resolution? {
         var official = official
         var pass = 0
@@ -2447,7 +2647,8 @@ final class PlayerService: ObservableObject {
             if pass > 0 { streamOrigin.bestFor = nil }
             pass += 1
             let fresh = official == nil ? streamOrigin.bestFor : nil
-            let resolution = await PlaybackSourceResolver.resolve(track, official: official, excluding: attempts.excluded)
+            let resolution = await PlaybackSourceResolver.resolve(track, official: official, excluding: attempts.excluded,
+                                                                 goalOverride: goalOverride)
             guard generation == resolveGeneration, !requiresActivePlayback || isPlaying else { return nil }
             attempts.resolved(resolution.attemptedSources)
             official = official ?? resolution.official
