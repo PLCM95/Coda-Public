@@ -2778,6 +2778,10 @@ final class PlayerService: ObservableObject {
             writer?.cancel()
             return outcome
         }
+        func fail(_ reason: String) -> SeamlessSwitchOutcome {
+            RunLog.warning(.playback, "切音质失败保留当前源 track=\(track.id) servedQuality=\(state.servedQuality ?? "nil") reason=\(reason)")
+            return abort(.failedKeepCurrent)
+        }
         let deadline = ContinuousClock.now + .seconds(25)
 
         // The replacement's cache writer and spectrum channel are built
@@ -2865,7 +2869,7 @@ final class PlayerService: ObservableObject {
             // no current source left to keep, so cold-open the new one
             // the old way. A mere preload failure keeps the old source.
             if engine.error != nil { return abort(.fallback) }
-            return abort(.failedKeepCurrent)
+            return fail("prepareReplacement nil")
         }
         guard isCurrent() else { return abort(.superseded) }
         if engine.error != nil { return abort(.fallback) }
@@ -2881,14 +2885,14 @@ final class PlayerService: ObservableObject {
             guard isCurrent() else { return abort(.superseded) }
             if engine.error != nil { return abort(.fallback) }
             guard engine.replacementIsReady(prepared) else {
-                return abort(.failedKeepCurrent)
+                return fail("alignment replacementIsReady false")
             }
             guard ContinuousClock.now < deadline else {
-                return abort(.failedKeepCurrent)
+                return fail("alignment deadline 25s")
             }
             let live = engine.currentPlaybackTime ?? progress
             guard duration - live >= 1 else {
-                return abort(.failedKeepCurrent)
+                return fail("alignment duration left <1s")
             }
             if let standby = engine.standbyPlaybackTime(prepared) {
                 seekSettleDeadline = nil
@@ -2916,13 +2920,13 @@ final class PlayerService: ObservableObject {
                 }
             }
             guard realignments < 2 else {
-                return abort(.failedKeepCurrent)
+                return fail("realignments exhausted")
             }
             realignments += 1
             let target = playingMode ? live + lead : live
             guard duration - target >= 0.5,
                   engine.seekStandby(prepared, to: target) else {
-                return abort(.failedKeepCurrent)
+                return fail("seekStandby false or target too close to end")
             }
             seekSettleDeadline = ContinuousClock.now
                 + .seconds(playURL.isFileURL ? 2 : 6)
@@ -2950,10 +2954,10 @@ final class PlayerService: ObservableObject {
         if playingMode {
             guard duration - (engine.currentPlaybackTime ?? progress)
                     >= Self.seamlessBufferProofSeconds + 1 else {
-                return abort(.failedKeepCurrent)
+                return fail("buffer proof duration left insufficient")
             }
             guard engine.beginReplacementBufferProof(prepared) else {
-                return abort(isCurrent() ? .failedKeepCurrent : .superseded)
+                return isCurrent() ? fail("beginReplacementBufferProof false") : abort(.superseded)
             }
             let proofStart = ContinuousClock.now
             let proofDeadline = min(
@@ -2973,19 +2977,15 @@ final class PlayerService: ObservableObject {
                 guard engine.replacementIsReady(prepared),
                       engine.replacementStandbyState(prepared) != .loading
                 else {
-                    PlaybackDiagnostics.note(
-                        "seamless switch \(track.id) buffer proof waiting")
-                    return abort(.failedKeepCurrent)
+                    return fail("buffer proof waiting/not ready")
                 }
                 let now = ContinuousClock.now
                 guard now < proofDeadline else {
-                    PlaybackDiagnostics.note(
-                        "seamless switch \(track.id) buffer proof timeout")
-                    return abort(.failedKeepCurrent)
+                    return fail("buffer proof timeout")
                 }
                 let live = engine.currentPlaybackTime ?? progress
                 guard duration - live >= 1 else {
-                    return abort(.failedKeepCurrent)
+                    return fail("buffer proof duration left <1s")
                 }
                 if let report = engine.replacementBufferSignal(prepared),
                    report.sequence != lastSignalSequence {
@@ -2994,9 +2994,7 @@ final class PlayerService: ObservableObject {
                     case .rebufferBegan, .rebufferEnded:
                         // It actually stalled while muted; the old
                         // deck is still primary, so simply abandon.
-                        PlaybackDiagnostics.note(
-                            "seamless switch \(track.id) buffer proof rebuffer")
-                        return abort(.failedKeepCurrent)
+                        return fail("buffer proof rebuffer")
                     case let .lowWater(bufferedSeconds):
                         if !sawLowWater {
                             PlaybackDiagnostics.note(
@@ -3025,9 +3023,7 @@ final class PlayerService: ObservableObject {
                 // would land the fade audibly off the old deck.
                 if elapsed >= .milliseconds(300), let standby,
                    abs(standby - live) > 0.3 {
-                    PlaybackDiagnostics.note(
-                        "seamless switch \(track.id) buffer proof drift")
-                    return abort(.failedKeepCurrent)
+                    return fail("buffer proof drift >0.3s")
                 }
                 if !sawLowWater {
                     if elapsed >= .seconds(Self.seamlessBufferProofSeconds),
@@ -3069,7 +3065,7 @@ final class PlayerService: ObservableObject {
                     && liveAtCommit >= standbyAtCommit - 0.25
                     && liveAtCommit <= standbyAtCommit + 0.25)
                 : abs(standbyAtCommit - liveAtCommit) <= 0.5 else {
-            return abort(isCurrent() ? .failedKeepCurrent : .superseded)
+            return isCurrent() ? fail("final commit check (ready/aligned/duration)") : abort(.superseded)
         }
         let committed = engine.commitReplacement(
             prepared, crossfade: playingMode ? 0.06 : 0,
@@ -3083,7 +3079,7 @@ final class PlayerService: ObservableObject {
                 flag.fadeContinuation = nil
                 _ = self
             })
-        guard committed else { return abort(.failedKeepCurrent) }
+        guard committed else { return fail("commitReplacement false") }
         flag.committed = true
 
         // Takeover, same turn as the deck flip: the old leases/writer

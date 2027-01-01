@@ -11,7 +11,8 @@ import UIKit
 /// fill lead-in 1.0s, fill 0.8s, stagger 0.06s, inactive opacity 0.1,
 /// cue lead 1.8s, cue peak scale 1.2 over 1.0s, cue fade 0.3s,
 /// terminal scale 0.2 over 0.5s, breath scale 0.9–1.2 after a 0.2s
-/// delay ramping in over 0.4s. Dot size keeps the column's existing
+/// delay ramping in over 0.4s, all three dots swelling in sync on a
+/// shared clock (only the fill lighting is staggered). Dot size keeps the column's existing
 /// fontSize proportion (beta3's 12pt dot / 8pt margin at its own font
 /// scale), so the on-screen size sun approved does not change.
 struct LyricInterludeDotsNativeView: UIViewRepresentable {
@@ -168,6 +169,22 @@ struct LyricInterludeDotsNativeView: UIViewRepresentable {
             let peak = smoothstep((time - cueStart) / max(peakDuration, 0.01))
             let terminal = smoothstep((time - (window.end - 0.55)) / 0.5)
 
+            // Breath: all three dots swell together on one shared
+            // clock (beta3's look, device-verified against its video):
+            // after the first dot lights and a short delay, scale
+            // eases into a synchronized 0.9–1.2 swell. Only the
+            // lighting (opacity) keeps the per-dot fill stagger.
+            var breathScale = 1.0
+            let breathTime = time - (window.start + leadIn + rise + 0.2)
+            if breathTime > 0 {
+                let ramp = min(breathTime / 0.4, 1) * (1 - terminal)
+                let phase = 2 * Double.pi * breathTime / 2.4
+                breathScale = 1 + ramp * (0.05 + 0.15 * sin(phase))
+            }
+            let cueScale = (1 + 0.2 * peak) * (1 - terminal)
+                + 0.2 * terminal
+            let finalScale = CGFloat(breathScale * cueScale)
+
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.opacity = Float(visible)
@@ -181,19 +198,6 @@ struct LyricInterludeDotsNativeView: UIViewRepresentable {
                     continue
                 }
                 dot.opacity = Float(0.1 + 0.9 * lit)
-                // Breath: after lighting and a short delay, scale
-                // eases into a 0.9–1.2 swell, staggered per dot.
-                var scale = 1.0
-                let breathTime = time - (start + rise + 0.2)
-                if breathTime > 0, lit >= 1 {
-                    let ramp = min(breathTime / 0.4, 1) * (1 - terminal)
-                    let phase = 2 * Double.pi * breathTime / 2.4
-                        - Double(index) * 0.55
-                    scale = 1 + ramp * (0.05 + 0.15 * sin(phase))
-                }
-                let cueScale = (1 + 0.2 * peak) * (1 - terminal)
-                    + 0.2 * terminal
-                let finalScale = CGFloat(scale * cueScale)
                 dot.transform = CATransform3DMakeScale(finalScale, finalScale, 1)
             }
             CATransaction.commit()

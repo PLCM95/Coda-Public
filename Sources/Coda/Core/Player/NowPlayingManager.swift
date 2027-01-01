@@ -26,6 +26,16 @@ final class NowPlayingManager {
     /// now-playing assignment entirely.
     private var appliedLyricLine: String?
     private var appliedLyricTrackID: Int?
+    /// Lyric payload deferred while the app is active. Lock-screen
+    /// lyrics are only visible once the app leaves the foreground, and
+    /// rewriting now-playing metadata every line in the foreground is
+    /// the prime suspect for resetting the auto-lock dim timer
+    /// (beta3, same settings, dims normally). The pending line is
+    /// flushed the moment the app resigns active, so the lock screen
+    /// always shows the current line.
+    private var pendingLyric: (activeIndex: Int?, lyrics: ParsedLyrics?,
+                               enabled: Bool, simplified: Bool)?
+    private var screenObservers: [NSObjectProtocol] = []
     #endif
 
     private init() {}
@@ -35,11 +45,17 @@ final class NowPlayingManager {
     /// artwork/animated-artwork/lyric writes land long after the pause
     /// that set `.paused`), and rate 0 + unknown is treated as stopped:
     /// Bluetooth/AVRCP then reports no song at all while the app sits
-    /// paused in the background. Re-asserting the state from `lastRate`
-    /// after each write keeps the paused item queryable.
+    /// paused in the background. So the state is corrected from
+    /// `lastRate` whenever the centre disagrees — but only then.
+    /// Re-asserting `.playing` on every lyric-line write is avoided:
+    /// together with the whole-dict rewrite it is the prime suspect
+    /// for the screen never auto-locking while music plays.
     private func publishInfo() {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = lastRate > 0 ? .playing : .paused
+        let desired: MPNowPlayingPlaybackState = lastRate > 0 ? .playing : .paused
+        if MPNowPlayingInfoCenter.default().playbackState != desired {
+            MPNowPlayingInfoCenter.default().playbackState = desired
+        }
     }
 
     func attach(to player: PlayerService) {
@@ -166,11 +182,47 @@ final class NowPlayingManager {
         )
         .sink { [weak self] activeIndex, lyrics, enabled, simplified in
             MainActor.assumeIsolated {
-                self?.refreshLockScreenLyric(activeIndex: activeIndex, lyrics: lyrics,
-                                             enabled: enabled, simplified: simplified)
+                guard let self else { return }
+                // Foreground: defer. The line is not visible anywhere
+                // the user is looking (in-app lyrics render separately)
+                // and per-line metadata writes must not reset the
+                // auto-lock timer. Flushed on resign-active below.
+                // protectedDataWillBecomeUnavailable is deliberately
+                // NOT a pause trigger: it fires at lock, while the
+                // lock screen is lit and lyrics are being read, and on
+                // passcode-less devices it never fires at all.
+                if UIApplication.shared.applicationState == .active {
+                    self.pendingLyric = (activeIndex, lyrics, enabled, simplified)
+                    return
+                }
+                self.refreshLockScreenLyric(activeIndex: activeIndex, lyrics: lyrics,
+                                            enabled: enabled, simplified: simplified)
             }
         }
         .store(in: &playbackStateCancellables)
+
+        // Flush the deferred line as soon as the app leaves the
+        // foreground (lock, Home, app switch): the lock screen then
+        // shows the current line and keeps receiving flips while
+        // backgrounded. willResignActive also fires for transient
+        // interruptions (call banner, Control Centre); flushing then
+        // is harmless — one write, and deferral resumes on active.
+        let screenCenter = NotificationCenter.default
+        screenObservers.forEach { screenCenter.removeObserver($0) }
+        screenObservers = [
+            screenCenter.addObserver(forName: UIApplication.willResignActiveNotification,
+                                     object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flushPendingLyric(reason: "resignActive") }
+            },
+            screenCenter.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                     object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flushPendingLyric(reason: "background") }
+            },
+            screenCenter.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+                                     object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flushPendingLyric(reason: "unlock") }
+            },
+        ]
         #endif
     }
 
@@ -207,6 +259,7 @@ final class NowPlayingManager {
         // willSet-time payload.
         appliedLyricLine = nil
         appliedLyricTrackID = nil
+        pendingLyric = nil
         refreshLockScreenLyric(activeIndex: player?.surfaceLyricsCursor.activeIndex,
                                lyrics: player?.lyrics,
                                enabled: SettingsManager.shared.lockScreenLyrics,
@@ -265,6 +318,14 @@ final class NowPlayingManager {
     /// the throttled elapsed updates. Line flips are driven by the
     /// cursor's own transition task and the engine sampler; each flip
     /// arrives here with its index, so no boundary timer is needed.
+    private func flushPendingLyric(reason: String) {
+        guard let pending = pendingLyric else { return }
+        pendingLyric = nil
+        RunLog.info(.playback, "锁屏歌词补写 reason=\(reason)")
+        refreshLockScreenLyric(activeIndex: pending.activeIndex, lyrics: pending.lyrics,
+                               enabled: pending.enabled, simplified: pending.simplified)
+    }
+
     private func refreshLockScreenLyric(activeIndex: Int?, lyrics: ParsedLyrics?, enabled: Bool, simplified: Bool) {
         guard let player, let track = player.currentTrack, !info.isEmpty else { return }
         let line = enabled ? Self.lyricLineText(activeIndex: activeIndex, lyrics: lyrics, simplified: simplified) : nil
@@ -281,10 +342,23 @@ final class NowPlayingManager {
             info[MPMediaItemPropertyArtist] = track.artistNames
             info[MPMediaItemPropertyAlbumTitle] = track.album.name
         }
+        // Only re-anchor elapsed on real drift (same 0.85s window as
+        // updateElapsed): the system extrapolates progress from the
+        // last elapsed+rate, so rewriting both on every line flip is
+        // churn that may keep the display awake. The info dict is
+        // mutated in place, so artwork objects are never re-created
+        // or re-inserted on a lyric write.
         let elapsed = player.livePlaybackTime
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
-        info[MPNowPlayingInfoPropertyPlaybackRate] = lastRate
-        elapsedAnchor = (elapsed, lastRate, ProcessInfo.processInfo.systemUptime)
+        let now = ProcessInfo.processInfo.systemUptime
+        let projected = elapsedAnchor.map {
+            $0.elapsed + max(0, now - $0.uptime) * $0.rate
+        }
+        if projected == nil || abs((projected ?? elapsed) - elapsed) >= 0.85 {
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+            info[MPNowPlayingInfoPropertyPlaybackRate] = lastRate
+            elapsedAnchor = (elapsed, lastRate, now)
+        }
+        RunLog.info(.playback, "锁屏歌词写入 track=\(track.id) line=\(line == nil ? "无" : "有") state=\(UIApplication.shared.applicationState.rawValue)")
         publishInfo()
     }
 
@@ -311,6 +385,7 @@ final class NowPlayingManager {
         #if os(iOS)
         appliedLyricLine = nil
         appliedLyricTrackID = nil
+        pendingLyric = nil
         #endif
         #if os(iOS)
         animatedArtworkTask?.cancel()

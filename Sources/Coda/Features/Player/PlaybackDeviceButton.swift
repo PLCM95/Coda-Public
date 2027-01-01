@@ -15,6 +15,9 @@ struct CurrentPlaybackDeviceButton: View {
     var controlWidth: CGFloat = 44
     var controlHeight: CGFloat = 44
     var iconHorizontalOffset: CGFloat? = nil
+    /// Fixed glyph (e.g. "airplayaudio") instead of the per-device symbol;
+    /// the current device name stays in the accessibility label.
+    var symbolOverride: String? = nil
     @State private var deviceName = ""
     @State private var deviceSymbol = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
     #if targetEnvironment(simulator)
@@ -22,12 +25,12 @@ struct CurrentPlaybackDeviceButton: View {
     #endif
 
     private var resolvedOffset: CGFloat {
-        iconHorizontalOffset ?? (showsName ? 0 : 4)
+        iconHorizontalOffset ?? (symbolOverride != nil ? 0 : (showsName ? 0 : 4))
     }
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: deviceSymbol)
+            Image(systemName: symbolOverride ?? deviceSymbol)
                 .frame(width: min(24, controlWidth))
                 .font(.system(size: iconSize, weight: .medium))
                 // Balance visible gaps beside the wider transport glyphs unless overridden.
@@ -513,17 +516,20 @@ struct CurrentPlaybackDeviceButton: View {
     var controlWidth: CGFloat = 44
     var controlHeight: CGFloat = 44
     var iconHorizontalOffset: CGFloat? = nil
+    /// Fixed glyph (e.g. "airplayaudio") instead of the per-device symbol;
+    /// the current device name stays in the accessibility label.
+    var symbolOverride: String? = nil
     @ObservedObject private var controller = AudioOutputController.shared
     @State private var isPresented = false
 
     private var resolvedOffset: CGFloat {
-        iconHorizontalOffset ?? (showsName ? 0 : 4)
+        iconHorizontalOffset ?? (symbolOverride != nil ? 0 : (showsName ? 0 : 4))
     }
 
     var body: some View {
         Button { isPresented.toggle() } label: {
             HStack(spacing: 8) {
-                Image(systemName: controller.currentDevice?.symbolName ?? "hifispeaker")
+                Image(systemName: symbolOverride ?? controller.currentDevice?.symbolName ?? "hifispeaker")
                     .frame(width: min(24, controlWidth))
                     .font(.system(size: iconSize, weight: .medium))
                     .offset(x: resolvedOffset)

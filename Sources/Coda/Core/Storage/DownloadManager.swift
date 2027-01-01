@@ -1698,24 +1698,88 @@ final class DownloadManager: ObservableObject {
         monitor.pathUpdateHandler = { [weak self] path in
             let value = DownloadNetworkState(connected: Self.isPathConnected(path), expensive: Self.isCellular(path),
                                              constrained: path.isConstrained)
+            RunLog.info(.settings, "网络路径更新：\(Self.describePath(path)) 判定计费=\(value.expensive)")
             Task { @MainActor in self?.setNetwork(value) }
         }
         monitor.start(queue: queue)
         let initial = monitor.currentPath
         if initial.status != .requiresConnection {
-            let value = DownloadNetworkState(connected: Self.isPathConnected(initial), expensive: initial.isExpensive, constrained: initial.isConstrained)
+            // Same judgement as the handler (physical interface first).
+            let value = DownloadNetworkState(connected: Self.isPathConnected(initial), expensive: Self.isCellular(initial), constrained: initial.isConstrained)
+            RunLog.info(.settings, "网络路径初始：\(Self.describePath(initial)) 判定计费=\(value.expensive)")
             setNetwork(value)
         }
         self.monitor = monitor
+        // The launch snapshot can predate Wi-Fi association settling
+        // (metered verdict, then no path event ever corrects it).
+        // The handler's first report usually fixes that; one delayed
+        // re-read covers the case where it does not fire.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let self, let monitor = self.monitor else { return }
+            let path = monitor.currentPath
+            guard path.status != .requiresConnection else { return }
+            let value = DownloadNetworkState(connected: Self.isPathConnected(path), expensive: Self.isCellular(path), constrained: path.isConstrained)
+            RunLog.info(.settings, "网络路径复查：\(Self.describePath(path)) 判定计费=\(value.expensive)")
+            self.setNetwork(value)
+        }
     }
 
-    /// Cellular or a personal hotspot. A VPN tunnel can hide both from
-    /// `isExpensive`, so the physical interface it runs over decides too.
+    /// Interface types only, never addresses: enough to tell a VPN
+    /// tunnel over Wi-Fi from real cellular in a user log.
+    nonisolated private static func describePath(_ path: NWPath) -> String {
+        let types = path.availableInterfaces.map { iface -> String in
+            switch iface.type {
+            case .wifi: return "wifi"
+            case .cellular: return "cellular"
+            case .wiredEthernet: return "wired"
+            case .loopback: return "loopback"
+            case .other: return "other"
+            @unknown default: return "unknown"
+            }
+        }.joined(separator: "+")
+        // Gateway count only, never the addresses: zero gateways on a
+        // Wi-Fi path is the local-only AP signature (car dashboard).
+        return "status=\(path.status) interfaces=[\(types)] gateways=\(path.gateways.count) isExpensive=\(path.isExpensive) isConstrained=\(path.isConstrained)"
+    }
+
+    /// The physical interface in use decides, not `isExpensive` alone:
+    /// at launch the flag can report metered on plain home Wi-Fi (no
+    /// VPN involved) and no later path event corrects it. Trade-off:
+    /// a personal hotspot also arrives over the Wi-Fi interface with
+    /// `isExpensive` set, and NWPath cannot tell it from a metered
+    /// Wi-Fi network, so hotspot use is judged unmetered here (Low
+    /// Data Mode still meters via `isConstrained` in setNetwork).
+    /// Home-Wi-Fi correctness wins; hotspot high-quality playback is
+    /// the accepted cost.
+    ///
+    /// Dashboard guard: driving, the phone joins the car dashboard's
+    /// Wi-Fi AP, which has no internet. iOS then normally routes
+    /// traffic over cellular, so the first branch already meters it.
+    /// But a path can still report Wi-Fi in use with no gateway at
+    /// all (local-only AP); that must not read as home Wi-Fi and
+    /// unlock the Hi-Res tier on a weak road connection. No gateway
+    /// plus cellular available means the internet leg is cellular.
     nonisolated private static func isCellular(_ path: NWPath) -> Bool {
-        if path.isExpensive || path.usesInterfaceType(.cellular) { return true }
-        guard path.usesInterfaceType(.other) else { return false }
-        let physical = path.availableInterfaces.first { $0.type != .other && $0.type != .loopback }
-        return physical?.type == .cellular
+        if path.usesInterfaceType(.cellular) { return true }
+        let cellularAvailable = path.availableInterfaces.contains { $0.type == .cellular }
+        if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) {
+            if !path.gateways.isEmpty { return false }
+            // Local-only AP (dashboard): metered if cellular can
+            // carry the internet leg, else trust the flag.
+            return cellularAvailable || path.isExpensive
+        }
+        // Tunnel (VPN) path: the interface underneath decides, with
+        // the same no-gateway dashboard guard on top.
+        if path.usesInterfaceType(.other) {
+            let physical = path.availableInterfaces.first { $0.type != .other && $0.type != .loopback }
+            if let physical {
+                if physical.type == .cellular { return true }
+                if path.gateways.isEmpty && cellularAvailable { return true }
+                return false
+            }
+        }
+        return path.isExpensive
     }
 
     private func current(_ job: DownloadJob) -> Bool {

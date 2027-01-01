@@ -1153,12 +1153,13 @@ struct NowPlayingView: View {
     }
 
     private func portraitUtilityBar(allowsArtwork: Bool) -> some View {
+        // Four equal slots: AirPlay + comments / queue / lyrics, evenly
+        // spread like Apple Music's bottom row.
         HStack(spacing: 0) {
-            CurrentPlaybackDeviceButton()
-                .layoutPriority(-1)
-            Spacer(minLength: 12)
-            HStack(spacing: Theme.Spacing.small) {
-                iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
+            CurrentPlaybackDeviceButton(showsName: false, iconSize: 21,
+                                        symbolOverride: "airplayaudio")
+                .frame(maxWidth: .infinity)
+                iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil, iconSize: 20) {
                     Haptics.fire(.panel)
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
@@ -1167,14 +1168,17 @@ struct NowPlayingView: View {
                     playlistTrack = nil
                 }
                 .disabled(player.currentTrack == nil)
-                iPadPanelButton("list.bullet", label: "待播清单", selected: iPadPanel == .queue && playlistTrack == nil) {
+                .frame(maxWidth: .infinity)
+                iPadPanelButton("list.bullet", label: "待播清单", selected: iPadPanel == .queue && playlistTrack == nil, iconSize: 20) {
                     Haptics.fire(.panel)
                     iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
                     playlistTrack = nil
                 }
+                .frame(maxWidth: .infinity)
                 iPadPanelButton("quote.bubble", label: "歌词",
                                 selected: iPadPanel == .lyrics && playlistTrack == nil
-                                    && (!allowsArtwork || showsSingleColumnLyrics)) {
+                                    && (!allowsArtwork || showsSingleColumnLyrics),
+                                iconSize: 20) {
                     Haptics.fire(.panel)
                     // Only the resident page layers animate. Do not propagate
                     // a layout animation into the lyric glyphs or volume slider.
@@ -1194,9 +1198,9 @@ struct NowPlayingView: View {
                     && (!allowsArtwork || showsSingleColumnLyrics) ? "已显示" : "已收起")
                 .accessibilityHint(allowsArtwork ? "切换歌词与大封面" : "显示歌词")
                 .accessibilityIdentifier("portraitLyricsToggle")
-            }
-            .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity)
         }
+        .frame(height: 48)
     }
 
     #endif
@@ -1437,9 +1441,11 @@ struct NowPlayingView: View {
         #endif
     }
 
+    /// The three panel buttons as sibling slots of the caller's row, so
+    /// AirPlay + these three divide the row into four equal columns.
+    @ViewBuilder
     private func playbackPanelButtons(singleColumn: Bool = false) -> some View {
-        HStack(spacing: Theme.Spacing.small) {
-                iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
+                iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil, iconSize: 20) {
                     Haptics.fire(.panel)
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
@@ -1448,12 +1454,14 @@ struct NowPlayingView: View {
                     playlistTrack = nil
                 }
                 .disabled(player.currentTrack == nil)
-                iPadPanelButton("list.bullet", label: "播放队列", selected: iPadPanel == .queue && playlistTrack == nil) {
+                .frame(maxWidth: .infinity)
+                iPadPanelButton("list.bullet", label: "播放队列", selected: iPadPanel == .queue && playlistTrack == nil, iconSize: 20) {
                     Haptics.fire(.panel)
                     iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
                     playlistTrack = nil
                 }
-                iPadPanelButton("quote.bubble", label: "歌词", selected: lyricsPanelSelected(singleColumn: singleColumn)) {
+                .frame(maxWidth: .infinity)
+                iPadPanelButton("quote.bubble", label: "歌词", selected: lyricsPanelSelected(singleColumn: singleColumn), iconSize: 20) {
                     Haptics.fire(.panel)
                     #if os(macOS)
                     // A second tap returns the single-column player to its large artwork.
@@ -1464,7 +1472,7 @@ struct NowPlayingView: View {
                     playlistTrack = nil
                     iPadPanel = .lyrics
                 }
-        }
+                .frame(maxWidth: .infinity)
     }
 
     private var splitLyricsAnnotationButtons: some View {
@@ -1538,6 +1546,7 @@ struct NowPlayingView: View {
 
     private func iPadPanelButton(_ icon: String, label: String, selected: Bool,
                                  customIcon: Image? = nil,
+                                 iconSize: CGFloat = 16,
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Group {
@@ -1547,7 +1556,7 @@ struct NowPlayingView: View {
                         .frame(width: 22, height: 16)
                 } else {
                     Image(systemName: icon)
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: iconSize, weight: .medium))
                 }
             }
                 .foregroundStyle(.white.opacity(selected ? 1 : 0.65))
@@ -1596,13 +1605,13 @@ struct NowPlayingView: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(width: controlsWidth)
             Spacer(minLength: NowPlayingSplitColumnPlan.minimumFooterGap)
-            HStack {
-                CurrentPlaybackDeviceButton()
-                    .layoutPriority(-1)
-                Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                CurrentPlaybackDeviceButton(showsName: false, iconSize: 21,
+                                            symbolOverride: "airplayaudio")
+                    .frame(maxWidth: .infinity)
                 playbackPanelButtons()
             }
-            .frame(width: controlsWidth, height: 44)
+            .frame(width: controlsWidth, height: 48)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("splitPlayerLeftFooter")
         }
@@ -1696,11 +1705,13 @@ struct NowPlayingView: View {
                 .frame(width: width)
             PlayerTransportControls(width: width)
             volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
-            HStack {
-                CurrentPlaybackDeviceButton(showsName: false)
-                Spacer()
+            HStack(spacing: 0) {
+                CurrentPlaybackDeviceButton(showsName: false, iconSize: 21,
+                                            symbolOverride: "airplayaudio")
+                    .frame(maxWidth: .infinity)
                 playbackPanelButtons(singleColumn: true)
             }
+            .frame(height: 48)
         }
         .frame(width: width)
         .padding(.top, 34)

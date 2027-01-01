@@ -169,6 +169,12 @@ struct IOSSystemVolumeSlider: View {
         }
 
         @objc private func sliderTouchDown() {
+            // Re-evaluate HUD suppression before the drag changes volume:
+            // MPVolumeView samples ancestor hidden/alpha shortly after it
+            // enters the hierarchy and latches the result, so a mount
+            // during the page-switch fade (upperOpacity < 1) can leave it
+            // believing it is invisible and let the system HUD through.
+            refreshHUDSuppression()
             setExpanded(true)
             if let slider = volumeSlider {
                 tickBucket = Int((normalised(slider) * 20).rounded())
@@ -191,7 +197,54 @@ struct IOSSystemVolumeSlider: View {
 
         override func willMove(toWindow newWindow: UIWindow?) {
             super.willMove(toWindow: newWindow)
-            if newWindow == nil { resetDragState() }
+            if newWindow == nil {
+                resetDragState()
+                hudSuppressor?.removeFromSuperview()
+                hudSuppressor = nil
+            }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard let window else { return }
+            installHUDSuppressor(in: window)
+            // The page-switch fade may still be running at mount; refresh
+            // once it has settled so the latched visibility is the final
+            // one. Touch-down refreshes again as a backstop.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.refreshHUDSuppression()
+            }
+        }
+
+        /// Forces MPVolumeView to re-sample whether it is visible (the
+        /// check that decides system-HUD suppression) by replaying the
+        /// superview-move callbacks it hooks. No hierarchy change.
+        private func refreshHUDSuppression() {
+            guard window != nil, let superview else { return }
+            willMove(toSuperview: superview)
+            didMoveToSuperview()
+        }
+
+        /// Resident off-screen MPVolumeView for as long as the slider is
+        /// in a window. Its ancestors (the window) are never hidden or
+        /// faded, so suppression cannot latch off during transitions the
+        /// way the in-page slider's can. alpha stays above the ~0.05
+        /// visibility threshold MPVolumeView samples; alpha 0 / hidden
+        /// would disable suppression. Frame is off-screen so nothing
+        /// renders. Removed with the slider, so hardware-button HUD
+        /// outside the playback page is unaffected.
+        private var hudSuppressor: MPVolumeView?
+
+        private func installHUDSuppressor(in window: UIWindow) {
+            guard hudSuppressor == nil else { return }
+            let suppressor = MPVolumeView(
+                frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+            suppressor.alpha = 0.1
+            suppressor.showsRouteButton = false
+            suppressor.isUserInteractionEnabled = false
+            suppressor.accessibilityElementsHidden = true
+            window.insertSubview(suppressor, at: 0)
+            hudSuppressor = suppressor
         }
 
         private func setExpanded(_ value: Bool) {
